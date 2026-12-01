@@ -3,6 +3,9 @@ use alloc::vec::Vec;
 use mochi_user_platform::service::ExecutionClass;
 
 pub(crate) const SERVICE_READY_TIMEOUT_TICKS: u64 = 5_000;
+// A cold desktop must present its background and first shell frame.
+// Give Binder 30 seconds at the 500 Hz TimeNow rate.
+pub(crate) const BINDER_READY_TIMEOUT_TICKS: u64 = 15_000;
 // Input loads and validates the system IME dictionary before accepting events.
 // Measured cold loads reach ~43 seconds. At the current 500 Hz TimeNow rate,
 // allow 60 seconds for I/O plus parsing, without extending other services.
