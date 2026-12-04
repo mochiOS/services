@@ -584,6 +584,7 @@ pub(crate) fn handle_request(
                 resize_edges: edges,
                 width,
                 height,
+                compositor_owned: false,
             });
         }
         OP_DECOR_MINIMIZE | OP_DECOR_TOGGLE_MAXIMIZE => {

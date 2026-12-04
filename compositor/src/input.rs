@@ -7,7 +7,7 @@ use crate::protocol::{
     DECOR_EVENT_POINTER_BUTTON, DECOR_EVENT_POINTER_LEAVE, DECOR_EVENT_POINTER_MOTION,
     EVENT_APPEARANCE_CHANGED, EVENT_FOCUS_GAINED, EVENT_FOCUS_LOST, EVENT_KEY,
     EVENT_POINTER_BUTTON, EVENT_POINTER_ENTER, EVENT_POINTER_LEAVE, EVENT_POINTER_MOTION,
-    EVENT_POINTER_SCROLL, put_i32, put_u32, put_u64,
+    EVENT_POINTER_SCROLL, WINDOW_STATE_NORMAL, put_i32, put_u32, put_u64,
 };
 use crate::state::{MAX_DIMENSION, ModalSession};
 use crate::surface::surface_extent;
@@ -41,6 +41,7 @@ pub(crate) struct PointerGrab {
     pub(crate) resize_edges: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) compositor_owned: bool,
 }
 
 fn find_service(name: &str) -> Option<u64> {
@@ -188,6 +189,65 @@ pub(crate) fn clear_focus_for_surface(
 
 fn hit_test(surfaces: &[Surface], windows: &[Window], x: i32, y: i32) -> Option<usize> {
     hit_test_except(surfaces, windows, x, y, None)
+}
+
+fn frame_resize_grab(
+    surfaces: &[Surface],
+    windows: &[Window],
+    target: Option<usize>,
+    x: i32,
+    y: i32,
+) -> Option<PointerGrab> {
+    let surface = surfaces.get(target?)?;
+    let window = &windows[window_index_by_id(windows, surface.window)?];
+    if !window.resizable || window.state != WINDOW_STATE_NORMAL || window.decoration.is_none() {
+        return None;
+    }
+    let content = &surfaces[content_surface_index_for_window(surfaces, window)?];
+    let frame = window_frame_rect(content, window);
+    let last_x = frame.x.saturating_add(frame.width as i32);
+    let last_y = frame.y.saturating_add(frame.height as i32);
+    if x < frame.x || x >= last_x || y < frame.y || y >= last_y {
+        return None;
+    }
+    let controls_width = window.controls_width.max(metrics::physical_pixels(
+        metrics::CONTROLS_WIDTH,
+        window.decoration_scale,
+    ));
+    let titlebar = window.titlebar_height.max(window.insets.top);
+    if y < frame.y.saturating_add(titlebar as i32)
+        && x >= last_x.saturating_sub(controls_width as i32)
+    {
+        return None;
+    }
+    let inset = metrics::physical_pixels(4, window.decoration_scale).max(1) as i32;
+    let horizontal = if x < frame.x.saturating_add(inset) {
+        1
+    } else if x >= last_x.saturating_sub(inset) {
+        2
+    } else {
+        0
+    };
+    let vertical = if y < frame.y.saturating_add(inset) {
+        4
+    } else if y >= last_y.saturating_sub(inset) {
+        8
+    } else {
+        0
+    };
+    let edges = horizontal | vertical;
+    let (width, height) = crate::window::configured_content_extent(content, window);
+    (edges != 0).then_some(PointerGrab {
+        window: window.id,
+        pointer_x: x,
+        pointer_y: y,
+        content_x: content.x,
+        content_y: content.y,
+        resize_edges: edges,
+        width,
+        height,
+        compositor_owned: true,
+    })
 }
 
 fn hit_test_except(
@@ -771,9 +831,20 @@ pub(crate) fn handle_input_event(
             )
         }
         platform::input::EVENT_KIND_POINTER_BUTTON => {
-            let raw_target = button_target.or_else(|| captured_pointer_target(surfaces))
+            let primary = event.detail == 1;
+            let pressed = event.flags & platform::input::FLAG_PRESS != 0;
+            let released = event.flags & platform::input::FLAG_RELEASE != 0;
+            if primary && released && pointer_grab.is_some_and(|grab| grab.compositor_owned) {
+                *pointer_grab = None;
+                dispatch_pointer_motion(
+                    surfaces, windows, modal_sessions, *pointer_x, *pointer_y, pointer_focus,
+                );
+                return None;
+            }
+            let capture = captured_pointer_target(surfaces);
+            let raw_target = button_target.or(capture)
                 .or_else(|| hit_test(surfaces, windows, *pointer_x, *pointer_y));
-            if event.detail == 1 && event.flags & platform::input::FLAG_RELEASE != 0 {
+            if primary && released {
                 for surface in surfaces.iter() {
                     surface.pointer_captured.set(false);
                 }
@@ -795,26 +866,34 @@ pub(crate) fn handle_input_event(
             let target = raw_target;
             if context_menu.capture_pointer_button(
                 target.map(|index| surfaces[index].owner),
-                event.flags & platform::input::FLAG_PRESS != 0,
+                pressed,
             ) {
                 return None;
             }
+            let resize = if primary && pressed && pointer_grab.is_none()
+                && button_target.is_none()
+                && capture.is_none()
+            {
+                frame_resize_grab(surfaces, windows, target, *pointer_x, *pointer_y)
+            } else {
+                None
+            };
             let mut needs_window_redraw = false;
-            if event.detail == 1 {
-                if event.flags & platform::input::FLAG_PRESS != 0 {
+            if primary {
+                if pressed {
                     for surface in surfaces.iter() {
                         surface.pointer_captured.set(false);
                     }
-                    if let Some(index) = target {
+                    if resize.is_none() && let Some(index) = target {
                         surfaces[index].pointer_captured.set(true);
                     }
-                } else if event.flags & platform::input::FLAG_RELEASE != 0 {
+                } else if released {
                     for surface in surfaces.iter() {
                         surface.pointer_captured.set(false);
                     }
                 }
             }
-            if event.flags & platform::input::FLAG_PRESS != 0 {
+            if pressed {
                 let previous_focus = *keyboard_focus;
                 let focus =
                     pointer_keyboard_focus_target(surfaces, windows, target, previous_focus);
@@ -844,6 +923,13 @@ pub(crate) fn handle_input_event(
                     raise_window(surfaces, windows, next_z, window);
                     needs_window_redraw |= window != WindowId(0);
                 }
+            }
+            if let Some(grab) = resize {
+                for record in pointer_serials.iter_mut() {
+                    record.used = true;
+                }
+                *pointer_grab = Some(grab);
+                return needs_window_redraw.then_some(Rect::full(display_width, display_height));
             }
             if let Some(index) = target {
                 let surface = &surfaces[index];
@@ -1114,6 +1200,7 @@ mod tests {
             resize_edges: 0,
             width: 0,
             height: 0,
+            compositor_owned: false,
         });
 
         for (x, y, frame_x, frame_y) in [(120, 20, 100, 0), (0, 0, -20, -20)] {
@@ -1401,6 +1488,9 @@ pub(crate) fn finish_pointer_motion(
     pointer_focus: &mut Option<usize>,
 ) -> Option<Rect> {
     let damage = apply_pointer_grab(surfaces, windows, pointer_grab, pointer_x, pointer_y);
+    if pointer_grab.is_some_and(|grab| grab.compositor_owned) {
+        return damage;
+    }
     dispatch_pointer_motion(
         surfaces,
         windows,
@@ -1453,6 +1543,9 @@ fn apply_pointer_grab(
         return None;
     };
     let window = &mut windows[window_index];
+    if grab.compositor_owned && window.state != WINDOW_STATE_NORMAL {
+        return None;
+    }
     if grab.resize_edges != 0 {
         let dx = pointer_x.saturating_sub(grab.pointer_x);
         let dy = pointer_y.saturating_sub(grab.pointer_y);
@@ -1582,6 +1675,54 @@ mod integrated_decoration_tests {
 #[cfg(test)]
 mod integrated_resize_tests {
     use super::*;
+
+    #[test]
+    fn native_frame_resize_owns_the_border_and_leaves_window_actions_clickable() {
+        let mut content = Surface::empty();
+        content.live = true;
+        content.visible = true;
+        content.role = SurfaceRole::Toplevel;
+        content.handle = SurfaceHandle(1);
+        content.token = 1;
+        content.window = WindowId(7);
+        content.x = 80;
+        content.y = 140;
+        content.width = 640;
+        content.height = 480;
+        let mut decoration = Surface::empty();
+        decoration.live = true;
+        decoration.is_decoration = true;
+        decoration.handle = SurfaceHandle(2);
+        decoration.window = content.window;
+        let surfaces = [content, decoration];
+        let mut window = Window::empty();
+        window.live = true;
+        window.id = WindowId(7);
+        window.content = SurfaceHandle(1);
+        window.decoration = Some(SurfaceHandle(2));
+        window.resizable = true;
+        window.insets.top = 40;
+        let mut windows = [window];
+
+        let right = frame_resize_grab(&surfaces, &windows, Some(0), 717, 400).unwrap();
+        assert!(right.compositor_owned);
+        assert_eq!(
+            (right.resize_edges, right.width, right.height),
+            (2, 640, 480)
+        );
+        let corner = frame_resize_grab(&surfaces, &windows, Some(0), 82, 618).unwrap();
+        assert_eq!(corner.resize_edges, 1 | 8);
+        assert!(frame_resize_grab(&surfaces, &windows, Some(0), 710, 400).is_none());
+        assert!(frame_resize_grab(&surfaces, &windows, Some(0), 721, 400).is_none());
+        assert!(frame_resize_grab(&surfaces, &windows, Some(1), 717, 102).is_none());
+
+        windows[0].resizable = false;
+        assert!(frame_resize_grab(&surfaces, &windows, Some(0), 717, 400).is_none());
+        windows[0].resizable = true;
+        windows[0].state = crate::protocol::WINDOW_STATE_MAXIMIZED;
+        assert!(frame_resize_grab(&surfaces, &windows, Some(0), 717, 400).is_none());
+    }
+
     #[test]
     fn interactive_resize_preserves_opposite_edges_and_system_minimum_dimensions() {
         let mut content = Surface::empty();
@@ -1611,6 +1752,7 @@ mod integrated_resize_tests {
             resize_edges: 5,
             width: 640,
             height: 480,
+            compositor_owned: false,
         });
         assert!(apply_pointer_grab(&mut surfaces, &mut windows, &grab, 200, 200).is_some());
         assert_eq!(
