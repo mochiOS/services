@@ -39,6 +39,7 @@ pub(crate) struct Window {
     pub(crate) decorator_endpoint: u64,
     pub(crate) insets: Insets,
     pub(crate) state: u32,
+    state_before_minimize: u32,
     pub(crate) resizable: bool,
     pub(crate) integrated: bool,
     pub(crate) titlebar_height: u32,
@@ -81,19 +82,21 @@ impl Window {
         let remaining = u32::from(255 - self.opening.opacity());
         ((self.reveal_travel() * remaining + 127) / 255) as i32
     }
-    pub(crate) fn restore_for_activation(&mut self) {
+    pub(crate) fn minimize(&mut self) {
         if self.state != crate::protocol::WINDOW_STATE_MINIMIZED {
-            return;
+            self.state_before_minimize = self.state;
+            self.state = crate::protocol::WINDOW_STATE_MINIMIZED;
         }
-        if self.presentation.is_none() {
-            self.opening = mochios_viewkit_gpu_protocol::window_motion::Opening::pending();
-            self.decoration_wait_started_at = None;
+    }
+
+    pub(crate) fn restore_for_activation(&mut self) {
+        if self.state == crate::protocol::WINDOW_STATE_MINIMIZED {
+            self.state = if self.presentation.is_some() {
+                crate::protocol::WINDOW_STATE_MAXIMIZED
+            } else {
+                self.state_before_minimize
+            };
         }
-        self.state = if self.presentation.is_some() {
-            crate::protocol::WINDOW_STATE_MAXIMIZED
-        } else {
-            WINDOW_STATE_NORMAL
-        };
     }
     pub(crate) fn corner_radius(&self) -> f32 {
         if self.state == crate::protocol::WINDOW_STATE_MAXIMIZED {
@@ -155,6 +158,7 @@ impl Window {
                 bottom: 0,
             },
             state: WINDOW_STATE_NORMAL,
+            state_before_minimize: WINDOW_STATE_NORMAL,
             resizable: true,
             integrated: false,
             titlebar_height: metrics::TITLE_BAR_HEIGHT,
@@ -229,17 +233,7 @@ pub(crate) fn send_window_metadata(window: &Window, surfaces: &[Surface], endpoi
         return;
     };
     let content = &surfaces[content_index];
-    let (current_width, current_height) = surface_extent(content);
-    let content_width = if window.configured_width == 0 {
-        current_width
-    } else {
-        window.configured_width
-    };
-    let content_height = if window.configured_height == 0 {
-        current_height
-    } else {
-        window.configured_height
-    };
+    let (content_width, content_height) = configured_content_extent(content, window);
     if content_width == 0 || content_height == 0 {
         return;
     }
@@ -384,28 +378,23 @@ pub(crate) fn window_reveal_source_clip(mut viewport: Rect) -> Rect {
     viewport
 }
 
-pub(crate) fn window_frame_rect(content: &Surface, window: &Window) -> Rect {
+pub(crate) fn configured_content_extent(content: &Surface, window: &Window) -> (u32, u32) {
     let (width, height) = surface_extent(content);
-    // The client buffer cannot erase or move protected controls by presenting
-    // a smaller frame or delaying its response to an interactive configure.
-    let (width, height) = if window.integrated {
-        (
-            if window.configured_width != 0 {
-                window.configured_width
-            } else {
-                width
-            }
-            .max(window.controls_width),
-            if window.configured_height != 0 {
-                window.configured_height
-            } else {
-                height
-            }
-            .max(window.titlebar_height),
-        )
-    } else {
-        (width, height)
-    };
+    (
+        if window.configured_width == 0 { width } else { window.configured_width },
+        if window.configured_height == 0 { height } else { window.configured_height },
+    )
+}
+
+pub(crate) fn window_frame_rect(content: &Surface, window: &Window) -> Rect {
+    // Clip the last committed buffer to the current window geometry while the
+    // application is still handling a resize. This also keeps input and the
+    // decoration aligned with the compositor's current bounds.
+    let (mut width, mut height) = configured_content_extent(content, window);
+    if window.integrated {
+        width = width.max(window.controls_width);
+        height = height.max(window.titlebar_height);
+    }
     Rect {
         x: content.x.saturating_sub(window.insets.left as i32),
         y: content.y.saturating_sub(window.insets.top as i32),
@@ -539,6 +528,38 @@ mod opening_tests {
         surface.current_height = 4;
         surface.current_stride = 4;
         surface.current.resize(16, 0xffcc_cccc);
+    }
+
+    #[test]
+    fn restore_clips_an_old_maximized_buffer_to_the_current_frame() {
+        let (mut window, mut surfaces) = new_window();
+        surfaces[0].x = 30;
+        surfaces[0].y = 72;
+        surfaces[0].current_width = 1280;
+        surfaces[0].current_height = 768;
+        window.configured_width = 1040;
+        window.configured_height = 700;
+        window.insets.top = 32;
+        window.opening = Opening::visible();
+        let frame = window_frame_rect(&surfaces[0], &window);
+        assert_eq!((frame.x, frame.y, frame.width, frame.height), (30, 40, 1040, 732));
+        assert!(point_inside_window_frame(&surfaces, &[window], &surfaces[0], 1060, 300));
+        assert!(!point_inside_window_frame(&surfaces, &[window], &surfaces[0], 1100, 300));
+    }
+
+    #[test]
+    fn reactivation_retains_geometry_and_does_not_restart_first_opening() {
+        for state in [WINDOW_STATE_NORMAL, crate::protocol::WINDOW_STATE_MAXIMIZED] {
+            let (mut window, _) = new_window();
+            window.state = state;
+            window.opening = Opening::visible();
+            window.minimize();
+            window.minimize();
+            assert_eq!(window.state, crate::protocol::WINDOW_STATE_MINIMIZED);
+            window.restore_for_activation();
+            assert_eq!(window.state, state);
+            assert_eq!(window.opening.opacity(), 255);
+        }
     }
 
     #[test]

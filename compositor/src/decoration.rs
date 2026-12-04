@@ -590,14 +590,15 @@ pub(crate) fn handle_request(
                 return reply;
             }
             if opcode == OP_DECOR_MINIMIZE {
-                windows[window_index].state = WINDOW_STATE_MINIMIZED;
+                windows[window_index].minimize();
             } else {
                 let maximizing = windows[window_index].state != WINDOW_STATE_MAXIMIZED;
                 if let Some(content_index) =
                     content_surface_index_for_window(surfaces, &windows[window_index])
                 {
-                    let (current_width, current_height) =
-                        crate::surface::surface_extent(&surfaces[content_index]);
+                    let (current_width, current_height) = crate::window::configured_content_extent(
+                        &surfaces[content_index], &windows[window_index],
+                    );
                     if maximizing {
                         windows[window_index].normal_x = surfaces[content_index].x;
                         windows[window_index].normal_y = surfaces[content_index].y;
