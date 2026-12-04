@@ -1716,6 +1716,21 @@ pub(crate) fn handle_request(
                 surface.pending_buffer = None;
                 surface.awaiting_buffer = false;
             }
+            if !surfaces[index].is_decoration {
+                let window_id = surfaces[index].window;
+                if let Some(window_index) = window_index_by_id(windows, window_id) {
+                    let window = &mut windows[window_index];
+                    let restored = window.content == surfaces[index].handle
+                        && window.finish_integrated_restore(&mut surfaces[index]);
+                    if restored {
+                        crate::window::reposition_window_surfaces(surfaces, window);
+                    }
+                    if restored || !window.metadata_sent || old_bounds.is_some() {
+                        window.metadata_sent = true;
+                        notify_decorators(clients, windows, surfaces, window_index);
+                    }
+                }
+            }
             *needs_present = true;
             let screen_damage = Rect {
                 x: surfaces[index].x.saturating_add(pending_damage.x),
@@ -1726,15 +1741,6 @@ pub(crate) fn handle_request(
             *present_damage = merge_damage(*present_damage, screen_damage);
             if let Some(old_bounds) = old_bounds {
                 *present_damage = merge_damage(*present_damage, old_bounds);
-            }
-            if !surfaces[index].is_decoration {
-                let window_id = surfaces[index].window;
-                if let Some(window_index) = window_index_by_id(windows, window_id) {
-                    if !windows[window_index].metadata_sent || old_bounds.is_some() {
-                        windows[window_index].metadata_sent = true;
-                        notify_decorators(clients, windows, surfaces, window_index);
-                    }
-                }
             }
             put_u32(&mut reply, 0, 0);
         }

@@ -159,6 +159,9 @@ pub(crate) fn handle_request(
             windows[index].titlebar_separator = flags & 1 != 0;
             windows[index].resizable = flags & 2 != 0;
             windows[index].integrated = mode == 1;
+            if !windows[index].integrated {
+                windows[index].pending_integrated_restore = false;
+            }
             windows[index].decoration_scale = scale;
             windows[index].titlebar_height =
                 height.max(metrics::physical_pixels(metrics::TITLE_BAR_HEIGHT, scale));
@@ -622,6 +625,26 @@ pub(crate) fn handle_request(
                     } else {
                         let width = windows[window_index].normal_width.max(1);
                         let height = windows[window_index].normal_height.max(1);
+                        let surface = &surfaces[content_index];
+                        let window = &mut windows[window_index];
+                        if window.integrated
+                            && window.presentation.is_none()
+                            && surface.event_endpoint != 0
+                            && crate::surface::surface_extent(surface) != (width, height)
+                        {
+                            // Integrated controls have a fixed width. Move them with the
+                            // application only after the restored viewport has committed.
+                            if !send_window_configure(surface, width, height) {
+                                put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EAGAIN));
+                                return reply;
+                            }
+                            window.pending_integrated_restore = true;
+                            put_u32(&mut reply, 4, window.controls_width);
+                            put_u32(&mut reply, 8, window.state);
+                            put_u32(&mut reply, 12, window.decoration_generation);
+                            return reply;
+                        }
+                        window.pending_integrated_restore = false;
                         surfaces[content_index].x = windows[window_index].normal_x;
                         surfaces[content_index].y = windows[window_index].normal_y;
                         windows[window_index].configured_width = width;

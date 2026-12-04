@@ -55,6 +55,7 @@ pub(crate) struct Window {
     pub(crate) normal_y: i32,
     pub(crate) normal_width: u32,
     pub(crate) normal_height: u32,
+    pub(crate) pending_integrated_restore: bool,
     pub(crate) title_len: u8,
     pub(crate) title: [u8; MAX_WINDOW_TITLE_BYTES],
     pub(crate) presentation: Option<crate::window_management::Presentation>,
@@ -97,6 +98,33 @@ impl Window {
                 self.state_before_minimize
             };
         }
+    }
+
+    pub(crate) fn finish_integrated_restore(&mut self, content: &mut Surface) -> bool {
+        use crate::protocol::{WINDOW_STATE_MAXIMIZED, WINDOW_STATE_MINIMIZED};
+
+        if !self.pending_integrated_restore || self.presentation.is_some() || !self.integrated {
+            return false;
+        }
+        let minimized = self.state == WINDOW_STATE_MINIMIZED;
+        let visible_state = if minimized { self.state_before_minimize } else { self.state };
+        let (width, height) = (self.normal_width.max(1), self.normal_height.max(1));
+        if visible_state != WINDOW_STATE_MAXIMIZED || surface_extent(content) != (width, height) {
+            return false;
+        }
+
+        self.pending_integrated_restore = false;
+        content.x = self.normal_x;
+        content.y = self.normal_y;
+        self.configured_width = width;
+        self.configured_height = height;
+        if minimized {
+            self.state_before_minimize = WINDOW_STATE_NORMAL;
+        } else {
+            self.state = WINDOW_STATE_NORMAL;
+        }
+        self.decoration_generation = self.decoration_generation.saturating_add(1);
+        true
     }
     pub(crate) fn corner_radius(&self) -> f32 {
         if self.state == crate::protocol::WINDOW_STATE_MAXIMIZED {
@@ -174,6 +202,7 @@ impl Window {
             normal_y: 0,
             normal_width: 0,
             normal_height: 0,
+            pending_integrated_restore: false,
             title_len: 0,
             title: [0; MAX_WINDOW_TITLE_BYTES],
             presentation: None,
@@ -266,16 +295,16 @@ pub(crate) fn send_window_metadata(window: &Window, surfaces: &[Surface], endpoi
     let _ = platform::ipc::send(endpoint, &event);
 }
 
-pub(crate) fn send_window_configure(surface: &Surface, width: u32, height: u32) {
+pub(crate) fn send_window_configure(surface: &Surface, width: u32, height: u32) -> bool {
     if surface.event_endpoint == 0 || width == 0 || height == 0 {
-        return;
+        return false;
     }
     let mut event = [0u8; 24];
     put_u32(&mut event, 0, EVENT_CONFIGURE);
     put_i32(&mut event, 4, width as i32);
     put_i32(&mut event, 8, height as i32);
     put_u64(&mut event, 16, surface.token);
-    let _ = platform::ipc::send(surface.event_endpoint, &event);
+    platform::ipc::send(surface.event_endpoint, &event).is_ok()
 }
 
 pub(crate) fn notify_decorators(
@@ -528,6 +557,45 @@ mod opening_tests {
         surface.current_height = 4;
         surface.current_stride = 4;
         surface.current.resize(16, 0xffcc_cccc);
+    }
+
+    #[test]
+    fn integrated_restore_keeps_the_maximized_frame_until_the_new_content_commits() {
+        use crate::protocol::{WINDOW_STATE_MAXIMIZED, WINDOW_STATE_MINIMIZED};
+
+        for minimize_during_restore in [false, true] {
+            let (mut window, mut surfaces) = new_window();
+            window.integrated = true;
+            window.state = WINDOW_STATE_MAXIMIZED;
+            window.configured_width = 1280;
+            window.configured_height = 800;
+            window.normal_x = 32;
+            window.normal_y = 40;
+            window.normal_width = 1040;
+            window.normal_height = 732;
+            window.pending_integrated_restore = true;
+            let content = &mut surfaces[0];
+            content.current_width = 1280;
+            content.current_height = 800;
+            assert!(!window.finish_integrated_restore(content));
+            assert!(window_frame_rect(content, &window) == Rect::full(1280, 800));
+            assert_eq!(window.state, WINDOW_STATE_MAXIMIZED);
+            assert_eq!(window.decoration_generation, 0);
+
+            if minimize_during_restore {
+                window.minimize();
+            }
+            content.current_width = 1040;
+            content.current_height = 732;
+            assert!(window.finish_integrated_restore(content));
+            assert_eq!(window.state == WINDOW_STATE_MINIMIZED, minimize_during_restore);
+            window.restore_for_activation();
+            assert_eq!(window.state, WINDOW_STATE_NORMAL);
+            let frame = window_frame_rect(content, &window);
+            assert_eq!((frame.x, frame.y, frame.width, frame.height), (32, 40, 1040, 732));
+            assert_eq!(window.decoration_generation, 1);
+            assert!(!window.finish_integrated_restore(content));
+        }
     }
 
     #[test]

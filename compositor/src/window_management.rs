@@ -485,6 +485,7 @@ fn present(
     });
     lease.bounds = command.bounds;
     window.presentation = Some(lease);
+    window.pending_integrated_restore = false;
     window.insets = Insets::default();
     let visible = command.flags & wire::VISIBLE != 0;
     window.state = if visible {
