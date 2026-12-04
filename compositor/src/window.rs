@@ -44,6 +44,7 @@ pub(crate) struct Window {
     pub(crate) titlebar_height: u32,
     pub(crate) controls_width: u32,
     pub(crate) decoration_scale: u32,
+    pub(crate) decoration_generation: u32,
     pub(crate) titlebar_background: u32,
     pub(crate) titlebar_separator: bool,
     pub(crate) metadata_sent: bool,
@@ -159,6 +160,7 @@ impl Window {
             titlebar_height: metrics::TITLE_BAR_HEIGHT,
             controls_width: metrics::CONTROLS_WIDTH,
             decoration_scale: metrics::SCALE_UNIT,
+            decoration_generation: 0,
             titlebar_background: 0,
             titlebar_separator: true,
             metadata_sent: false,
@@ -241,7 +243,7 @@ pub(crate) fn send_window_metadata(window: &Window, surfaces: &[Surface], endpoi
     if content_width == 0 || content_height == 0 {
         return;
     }
-    let mut event = [0u8; 136];
+    let mut event = [0u8; 140];
     put_u32(&mut event, 0, DECOR_EVENT_WINDOW);
     put_u64(&mut event, 4, window.token);
     put_u32(&mut event, 12, content_width);
@@ -266,6 +268,7 @@ pub(crate) fn send_window_metadata(window: &Window, surfaces: &[Surface], endpoi
     put_u32(&mut event, 124, window.titlebar_background);
     put_u32(&mut event, 128, u32::from(window.titlebar_separator));
     put_u32(&mut event, 132, window.decoration_scale);
+    put_u32(&mut event, 136, window.decoration_generation);
     let _ = platform::ipc::send(endpoint, &event);
 }
 

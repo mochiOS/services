@@ -629,6 +629,18 @@ pub(crate) fn handle_request(
                         windows[window_index].state = WINDOW_STATE_NORMAL;
                     }
                     reposition_window_surfaces(surfaces, &windows[window_index]);
+                    let window = &mut windows[window_index];
+                    window.decoration_generation = window.decoration_generation.saturating_add(1);
+                    // The initiating decorator receives the exact new geometry
+                    // even if its asynchronous event queue is temporarily full.
+                    let width = if window.integrated {
+                        window.controls_width
+                    } else {
+                        window.configured_width
+                    };
+                    put_u32(&mut reply, 4, width);
+                    put_u32(&mut reply, 8, window.state);
+                    put_u32(&mut reply, 12, window.decoration_generation);
                     notify_decorators(clients, windows, surfaces, window_index);
                 }
             }
