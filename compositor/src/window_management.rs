@@ -485,7 +485,10 @@ fn present(
     });
     lease.bounds = command.bounds;
     window.presentation = Some(lease);
-    window.pending_integrated_restore = false;
+    window.pending_restore = false;
+    if let Some(index) = decoration_surface_index_for_window(surfaces, window) {
+        surfaces[index].staged_restore_caption = None;
+    }
     window.insets = Insets::default();
     let visible = command.flags & wire::VISIBLE != 0;
     window.state = if visible {

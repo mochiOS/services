@@ -16,7 +16,7 @@ use crate::state::{MAX_DIMENSION, MAX_SHARED_BYTES, PAGE_SIZE, getrandom_u64};
 use crate::window::{
     MAX_WINDOW_TITLE_BYTES, Window, WindowId, content_surface_index_for_window,
     decoration_surface_index_for_window, generate_window_token, notify_decorators,
-    window_index_by_id,
+    reposition_window_surfaces, send_window_configure, window_frame_rect, window_index_by_id,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -168,6 +168,7 @@ pub(crate) struct Surface {
     pub(crate) awaiting_buffer: bool,
     pub(crate) pending_damage: Option<Rect>,
     pub(crate) pending_buffer: Option<SurfaceBuffer>,
+    pub(crate) staged_restore_caption: Option<SurfaceBuffer>,
     pub(crate) pending: Vec<u32>,
     pub(crate) current_width: u32,
     pub(crate) current_height: u32,
@@ -222,6 +223,7 @@ impl Surface {
             awaiting_buffer: false,
             pending_damage: None,
             pending_buffer: None,
+            staged_restore_caption: None,
             pending: Vec::new(),
             current_width: 0,
             current_height: 0,
@@ -269,6 +271,7 @@ impl Surface {
         self.awaiting_buffer = false;
         self.pending_damage = None;
         self.pending_buffer = None;
+        self.staged_restore_caption = None;
         self.pending.clear();
         self.current_width = 0;
         self.current_height = 0;
@@ -280,6 +283,52 @@ impl Surface {
         self.content_generation = 0;
         self.z = 0;
     }
+
+    fn stage_restore_caption(&mut self) {
+        self.staged_restore_caption = self.pending_buffer.take();
+        self.pending_width = 0;
+        self.pending_height = 0;
+        self.pending_stride = 0;
+        self.pending_format = PIXEL_FORMAT_XRGB8888;
+        self.pending_len = 0;
+        self.pending_bytes_received = 0;
+        self.pending_damage = None;
+    }
+
+    fn present_restored_caption(&mut self, buffer: SurfaceBuffer) {
+        self.current_width = buffer.width;
+        self.current_height = buffer.height;
+        self.current_stride = buffer.stride;
+        self.current_format = buffer.format;
+        self.current_buffer = Some(buffer);
+        self.current.clear();
+        self.gpu = None;
+        self.content_generation = self.content_generation.wrapping_add(1).max(1);
+    }
+}
+
+fn finish_window_restore(surfaces: &mut [Surface], index: usize, window: &mut Window) -> Option<Rect> {
+    if window.content != surfaces[index].handle || !window.pending_restore {
+        return None;
+    }
+    let caption = if window.integrated {
+        None
+    } else {
+        let caption = decoration_surface_index_for_window(surfaces, window)?;
+        surfaces[caption].staged_restore_caption.as_ref()?;
+        Some(caption)
+    };
+    let old_frame = window_frame_rect(&surfaces[index], window);
+    if !window.finish_restore_geometry(&mut surfaces[index]) {
+        return None;
+    }
+    if let Some(caption) = caption
+        && let Some(buffer) = surfaces[caption].staged_restore_caption.take()
+    {
+        surfaces[caption].present_restored_caption(buffer);
+    }
+    reposition_window_surfaces(surfaces, window);
+    Some(old_frame)
 }
 
 pub(crate) fn surface_index_for(
@@ -1635,6 +1684,32 @@ pub(crate) fn handle_request(
                 put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EINVAL));
                 return reply;
             }
+            if surfaces[index].is_decoration
+                && let Some(window_index) = window_index_by_id(windows, surfaces[index].window)
+            {
+                let window = &windows[window_index];
+                if window.pending_restore
+                    && !window.integrated
+                    && window.decoration == Some(handle)
+                    && pending_width == window.normal_width
+                    && pending_height == window.titlebar_height
+                    && pending_format == PIXEL_FORMAT_XRGB8888
+                    && surfaces[index].pending_buffer.is_some()
+                {
+                    if surfaces[index].staged_restore_caption.is_none() {
+                        let configured = content_surface_index_for_window(surfaces, window)
+                            .is_some_and(|content| send_window_configure(
+                                &surfaces[content], window.normal_width, window.normal_height,
+                            ));
+                        if !configured {
+                            put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EAGAIN));
+                            return reply;
+                        }
+                    }
+                    surfaces[index].stage_restore_caption();
+                    return reply;
+                }
+            }
             {
                 let surface = &mut surfaces[index];
                 if pending_format == PIXEL_FORMAT_GPU_SCENE {
@@ -1720,12 +1795,12 @@ pub(crate) fn handle_request(
                 let window_id = surfaces[index].window;
                 if let Some(window_index) = window_index_by_id(windows, window_id) {
                     let window = &mut windows[window_index];
-                    let restored = window.content == surfaces[index].handle
-                        && window.finish_integrated_restore(&mut surfaces[index]);
-                    if restored {
-                        crate::window::reposition_window_surfaces(surfaces, window);
+                    let restore_damage = finish_window_restore(surfaces, index, window);
+                    if let Some(old_frame) = restore_damage {
+                        *present_damage = merge_damage(*present_damage, old_frame);
+                        *present_damage = merge_damage(*present_damage, window_frame_rect(&surfaces[index], window));
                     }
-                    if restored || !window.metadata_sent || old_bounds.is_some() {
+                    if restore_damage.is_some() || !window.metadata_sent || old_bounds.is_some() {
                         window.metadata_sent = true;
                         notify_decorators(clients, windows, surfaces, window_index);
                     }
@@ -1872,6 +1947,57 @@ pub(crate) fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_chrome_and_body_switch_to_restored_bounds_in_one_commit() {
+        let mut surfaces = [Surface::empty(), Surface::empty()];
+        let mut window = Window::empty();
+        window.state = WINDOW_STATE_MAXIMIZED;
+        window.content = SurfaceHandle(1);
+        window.decoration = Some(SurfaceHandle(2));
+        window.configured_width = 1280;
+        window.configured_height = 768;
+        window.insets.top = 32;
+        window.normal_x = 32;
+        window.normal_y = 72;
+        window.normal_width = 1040;
+        window.normal_height = 700;
+        window.pending_restore = true;
+
+        for (surface, handle) in surfaces.iter_mut().zip(1..=2) {
+            surface.live = true;
+            surface.handle = SurfaceHandle(handle);
+            surface.token = handle;
+            surface.current_width = 1280;
+        }
+        surfaces[0].y = 32;
+        surfaces[0].current_height = 768;
+        surfaces[1].is_decoration = true;
+        surfaces[1].current_height = 32;
+        surfaces[1].pending_buffer = Some(SurfaceBuffer {
+            _mapping: None,
+            mapped_addr: 0,
+            byte_len: 1040 * 32 * 4,
+            width: 1040,
+            height: 32,
+            stride: 1040,
+            pixels: 1040 * 32,
+            format: PIXEL_FORMAT_XRGB8888,
+        });
+        surfaces[1].stage_restore_caption();
+        assert!(finish_window_restore(&mut surfaces, 0, &mut window).is_none());
+        assert_eq!(surfaces[1].current_width, 1280);
+        assert_eq!(window.state, WINDOW_STATE_MAXIMIZED);
+
+        surfaces[0].current_width = 1040;
+        surfaces[0].current_height = 700;
+        assert!(finish_window_restore(&mut surfaces, 0, &mut window) == Some(Rect::full(1280, 800)));
+        assert_eq!(window.state, WINDOW_STATE_NORMAL);
+        assert_eq!(window.decoration_generation, 1);
+        assert_eq!((surfaces[0].x, surfaces[0].y), (32, 72));
+        assert_eq!((surfaces[1].x, surfaces[1].y, surfaces[1].current_width), (32, 40, 1040));
+        assert!(surfaces[1].staged_restore_caption.is_none());
+    }
 
     #[test]
     fn input_regions_require_surface_ownership_and_commit_rights_and_validate_atomically() {

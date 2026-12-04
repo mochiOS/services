@@ -158,10 +158,14 @@ pub(crate) fn handle_request(
             }
             windows[index].titlebar_separator = flags & 1 != 0;
             windows[index].resizable = flags & 2 != 0;
-            windows[index].integrated = mode == 1;
-            if !windows[index].integrated {
-                windows[index].pending_integrated_restore = false;
+            let integrated = mode == 1;
+            if windows[index].integrated != integrated {
+                windows[index].pending_restore = false;
+                if let Some(caption) = decoration_surface_index_for_window(surfaces, &windows[index]) {
+                    surfaces[caption].staged_restore_caption = None;
+                }
             }
+            windows[index].integrated = integrated;
             windows[index].decoration_scale = scale;
             windows[index].titlebar_height =
                 height.max(metrics::physical_pixels(metrics::TITLE_BAR_HEIGHT, scale));
@@ -469,7 +473,11 @@ pub(crate) fn handle_request(
                 put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EACCES));
                 return reply;
             }
+            if let Some(index) = decoration_surface_index_for_window(surfaces, &windows[window_index]) {
+                surfaces[index].staged_restore_caption = None;
+            }
             windows[window_index].decoration = None;
+            windows[window_index].pending_restore = false;
             windows[window_index].decorator = ClientId(0);
             windows[window_index].decorator_endpoint = 0;
             put_u32(&mut reply, 0, 0);
@@ -625,26 +633,39 @@ pub(crate) fn handle_request(
                     } else {
                         let width = windows[window_index].normal_width.max(1);
                         let height = windows[window_index].normal_height.max(1);
+                        let system_caption_needs_resize = decoration_surface_index_for_window(surfaces, &windows[window_index])
+                            .is_some_and(|index| {
+                                let caption = &surfaces[index];
+                                caption.current_buffer.is_some()
+                                    && caption.current_format == PIXEL_FORMAT_XRGB8888
+                                    && caption.current_width != width
+                            });
                         let surface = &surfaces[content_index];
                         let window = &mut windows[window_index];
-                        if window.integrated
+                        if (window.integrated || system_caption_needs_resize)
                             && window.presentation.is_none()
                             && surface.event_endpoint != 0
                             && crate::surface::surface_extent(surface) != (width, height)
                         {
-                            // Integrated controls have a fixed width. Move them with the
-                            // application only after the restored viewport has committed.
-                            if !send_window_configure(surface, width, height) {
+                            // System chrome submits a full-width caption first. Both old
+                            // surfaces remain visible until the application completes the resize.
+                            if window.integrated && !send_window_configure(surface, width, height) {
                                 put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EAGAIN));
                                 return reply;
                             }
-                            window.pending_integrated_restore = true;
-                            put_u32(&mut reply, 4, window.controls_width);
-                            put_u32(&mut reply, 8, window.state);
-                            put_u32(&mut reply, 12, window.decoration_generation);
+                            window.pending_restore = true;
+                            if window.integrated {
+                                put_u32(&mut reply, 4, window.controls_width);
+                                put_u32(&mut reply, 8, window.state);
+                                put_u32(&mut reply, 12, window.decoration_generation);
+                            } else {
+                                put_u32(&mut reply, 4, width);
+                                put_u32(&mut reply, 8, WINDOW_STATE_NORMAL);
+                                put_u32(&mut reply, 12, window.decoration_generation.saturating_add(1));
+                            }
                             return reply;
                         }
-                        window.pending_integrated_restore = false;
+                        window.pending_restore = false;
                         surfaces[content_index].x = windows[window_index].normal_x;
                         surfaces[content_index].y = windows[window_index].normal_y;
                         windows[window_index].configured_width = width;

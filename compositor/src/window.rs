@@ -55,7 +55,7 @@ pub(crate) struct Window {
     pub(crate) normal_y: i32,
     pub(crate) normal_width: u32,
     pub(crate) normal_height: u32,
-    pub(crate) pending_integrated_restore: bool,
+    pub(crate) pending_restore: bool,
     pub(crate) title_len: u8,
     pub(crate) title: [u8; MAX_WINDOW_TITLE_BYTES],
     pub(crate) presentation: Option<crate::window_management::Presentation>,
@@ -100,10 +100,10 @@ impl Window {
         }
     }
 
-    pub(crate) fn finish_integrated_restore(&mut self, content: &mut Surface) -> bool {
+    pub(crate) fn finish_restore_geometry(&mut self, content: &mut Surface) -> bool {
         use crate::protocol::{WINDOW_STATE_MAXIMIZED, WINDOW_STATE_MINIMIZED};
 
-        if !self.pending_integrated_restore || self.presentation.is_some() || !self.integrated {
+        if !self.pending_restore || self.presentation.is_some() {
             return false;
         }
         let minimized = self.state == WINDOW_STATE_MINIMIZED;
@@ -113,7 +113,7 @@ impl Window {
             return false;
         }
 
-        self.pending_integrated_restore = false;
+        self.pending_restore = false;
         content.x = self.normal_x;
         content.y = self.normal_y;
         self.configured_width = width;
@@ -202,7 +202,7 @@ impl Window {
             normal_y: 0,
             normal_width: 0,
             normal_height: 0,
-            pending_integrated_restore: false,
+            pending_restore: false,
             title_len: 0,
             title: [0; MAX_WINDOW_TITLE_BYTES],
             presentation: None,
@@ -573,11 +573,11 @@ mod opening_tests {
             window.normal_y = 40;
             window.normal_width = 1040;
             window.normal_height = 732;
-            window.pending_integrated_restore = true;
+            window.pending_restore = true;
             let content = &mut surfaces[0];
             content.current_width = 1280;
             content.current_height = 800;
-            assert!(!window.finish_integrated_restore(content));
+            assert!(!window.finish_restore_geometry(content));
             assert!(window_frame_rect(content, &window) == Rect::full(1280, 800));
             assert_eq!(window.state, WINDOW_STATE_MAXIMIZED);
             assert_eq!(window.decoration_generation, 0);
@@ -587,14 +587,14 @@ mod opening_tests {
             }
             content.current_width = 1040;
             content.current_height = 732;
-            assert!(window.finish_integrated_restore(content));
+            assert!(window.finish_restore_geometry(content));
             assert_eq!(window.state == WINDOW_STATE_MINIMIZED, minimize_during_restore);
             window.restore_for_activation();
             assert_eq!(window.state, WINDOW_STATE_NORMAL);
             let frame = window_frame_rect(content, &window);
             assert_eq!((frame.x, frame.y, frame.width, frame.height), (32, 40, 1040, 732));
             assert_eq!(window.decoration_generation, 1);
-            assert!(!window.finish_integrated_restore(content));
+            assert!(!window.finish_restore_geometry(content));
         }
     }
 
