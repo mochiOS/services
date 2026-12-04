@@ -9,12 +9,13 @@ use crate::protocol::{
 };
 use crate::state::getrandom_u64;
 use crate::surface::{Surface, SurfaceHandle, SurfaceRole};
-use crate::surface::{surface_extent, surface_index_by_handle};
+use crate::surface::{surface_extent, surface_has_current_pixels, surface_index_by_handle};
 
 pub(crate) const WINDOW_CORNER_RADIUS: f32 = crate::window_elevation::CORNER_RADIUS;
 pub(crate) const WINDOW_SHADOW_MARGIN: u32 = 20;
 pub(crate) const ACTIVE_WINDOW_BORDER_ALPHA: u8 = crate::window_elevation::BORDER_ALPHA;
 pub(crate) const MAX_WINDOW_TITLE_BYTES: usize = 64;
+const FIRST_DECORATION_FRAME_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WindowId(pub(crate) u64);
@@ -56,6 +57,7 @@ pub(crate) struct Window {
     pub(crate) title: [u8; MAX_WINDOW_TITLE_BYTES],
     pub(crate) presentation: Option<crate::window_management::Presentation>,
     pub(crate) opening: mochios_viewkit_gpu_protocol::window_motion::Opening,
+    decoration_wait_started_at: Option<u64>,
 }
 
 impl Default for Window {
@@ -84,6 +86,7 @@ impl Window {
         }
         if self.presentation.is_none() {
             self.opening = mochios_viewkit_gpu_protocol::window_motion::Opening::pending();
+            self.decoration_wait_started_at = None;
         }
         self.state = if self.presentation.is_some() {
             crate::protocol::WINDOW_STATE_MAXIMIZED
@@ -98,6 +101,43 @@ impl Window {
             WINDOW_CORNER_RADIUS * self.scale_factor()
         }
     }
+
+    /// Returns (frame changed, compositor wakeup needed).
+    pub(crate) fn advance_opening(
+        &mut self,
+        surfaces: &[Surface],
+        now: Option<u64>,
+        animation_tick: bool,
+        synchronize_decoration: bool,
+    ) -> (bool, bool) {
+        let content_ready =
+            |surface: &Surface| surface.visible && surface_has_current_pixels(surface);
+        let Some(content) = content_surface_index_for_window(surfaces, self)
+            .map(|index| &surfaces[index])
+            .filter(|surface| content_ready(surface))
+        else {
+            return (false, false);
+        };
+        let immediate =
+            self.presentation.is_some() || content.protected_presentation || now.is_none();
+        if let Some(now) = now
+            && synchronize_decoration
+            && !immediate
+            && self.opening.opacity() == 0
+            && !decoration_surface_index_for_window(surfaces, self)
+                .is_some_and(|index| content_ready(&surfaces[index]))
+        {
+            // A stalled decorator must not indefinitely hide an otherwise
+            // usable application. Starting with no content has no fallback.
+            let started = *self.decoration_wait_started_at.get_or_insert(now);
+            if now.saturating_sub(started) < FIRST_DECORATION_FRAME_TIMEOUT_MS {
+                return (false, true);
+            }
+        }
+        let changed = animation_tick && self.opening.advance(now.unwrap_or(0), true, immediate);
+        (changed, self.opening.pending_frames())
+    }
+
     pub(crate) const fn empty() -> Self {
         Self {
             live: false,
@@ -132,6 +172,7 @@ impl Window {
             title: [0; MAX_WINDOW_TITLE_BYTES],
             presentation: None,
             opening: mochios_viewkit_gpu_protocol::window_motion::Opening::visible(),
+            decoration_wait_started_at: None,
         }
     }
 }
@@ -320,6 +361,9 @@ pub(crate) fn point_inside_window_frame(
         return true;
     };
     let window = &windows[window_index];
+    if window.opening.opacity() == 0 {
+        return false;
+    }
     if window.decoration.is_none() {
         return true;
     }
@@ -456,5 +500,96 @@ mod dpi_geometry_tests {
             window.state=crate::protocol::WINDOW_STATE_MAXIMIZED;
             assert_eq!(window.corner_radius(),0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+    use mochios_viewkit_gpu_protocol::window_motion::{OPEN_DURATION_MS, Opening};
+
+    fn new_window() -> (Window, [Surface; 2]) {
+        let mut window = Window::empty();
+        window.live = true;
+        window.id = WindowId(5);
+        window.content = SurfaceHandle(10);
+        window.decoration = Some(SurfaceHandle(11));
+        window.opening = Opening::pending();
+        let surface = |handle| {
+            let mut surface = Surface::empty();
+            surface.live = true;
+            surface.visible = true;
+            surface.window = window.id;
+            surface.handle = handle;
+            surface.token = handle.0;
+            surface.width = 4;
+            surface.height = 4;
+            surface
+        };
+        let mut decoration = surface(SurfaceHandle(11));
+        decoration.is_decoration = true;
+        (window, [surface(SurfaceHandle(10)), decoration])
+    }
+
+    fn commit_frame(surface: &mut Surface) {
+        surface.current_width = 4;
+        surface.current_height = 4;
+        surface.current_stride = 4;
+        surface.current.resize(16, 0xffcc_cccc);
+    }
+
+    #[test]
+    fn first_opening_waits_for_both_frames_in_either_commit_order() {
+        for first in [0, 1] {
+            let (mut window, mut surfaces) = new_window();
+            assert_eq!(window.advance_opening(&surfaces, Some(10), true, true), (false, false));
+            commit_frame(&mut surfaces[first]);
+            let (_, wakeup) = window.advance_opening(&surfaces, Some(20), true, true);
+            assert_eq!(wakeup, first == 0);
+            window.advance_opening(&surfaces, Some(20 + OPEN_DURATION_MS), true, true);
+            assert_eq!(window.opening.opacity(), 0);
+            assert!(!point_inside_window_frame(&surfaces, &[window], &surfaces[0], 1, 1));
+
+            commit_frame(&mut surfaces[1 - first]);
+            let paired = 20 + OPEN_DURATION_MS * 2;
+            window.advance_opening(&surfaces, Some(paired), true, true);
+            assert_eq!(window.opening.opacity(), 0);
+            assert_eq!(
+                window.advance_opening(&surfaces, Some(paired + OPEN_DURATION_MS), true, true),
+                (true, false),
+            );
+            assert_eq!(window.opening.opacity(), 255);
+        }
+    }
+
+    #[test]
+    fn fallback_is_bounded_and_measured_from_the_first_content_frame() {
+        let (mut window, mut surfaces) = new_window();
+        let first_frame = FIRST_DECORATION_FRAME_TIMEOUT_MS * 2;
+        assert_eq!(window.advance_opening(&surfaces, Some(0), true, true), (false, false));
+        commit_frame(&mut surfaces[0]);
+        window.advance_opening(&surfaces, Some(first_frame), true, true);
+        let deadline = first_frame + FIRST_DECORATION_FRAME_TIMEOUT_MS;
+        window.advance_opening(&surfaces, Some(deadline - 1), true, true);
+        assert_eq!(window.opening.opacity(), 0);
+        window.advance_opening(&surfaces, Some(deadline), true, true);
+        window.advance_opening(&surfaces, Some(deadline + OPEN_DURATION_MS), true, true);
+        assert_eq!(window.opening.opacity(), 255);
+    }
+
+    #[test]
+    fn a_missing_decorator_or_clock_never_blocks_a_committed_frame() {
+        let (mut window, mut surfaces) = new_window();
+        assert_eq!(window.advance_opening(&surfaces, None, true, true), (false, false));
+        commit_frame(&mut surfaces[0]);
+        window.advance_opening(&surfaces, Some(0), true, true);
+        window.advance_opening(&surfaces, Some(1), true, false);
+        window.advance_opening(&surfaces, Some(1 + OPEN_DURATION_MS), true, false);
+        assert_eq!(window.opening.opacity(), 255);
+        window.opening = Opening::pending();
+        assert_eq!(window.advance_opening(&surfaces, None, true, true), (true, false));
+        window.opening = Opening::pending();
+        surfaces[0].protected_presentation = true;
+        assert_eq!(window.advance_opening(&surfaces, Some(1), true, true), (true, false));
     }
 }

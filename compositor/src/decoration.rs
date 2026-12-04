@@ -258,9 +258,26 @@ pub(crate) fn handle_request(
                 put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EACCES));
                 return reply;
             }
+            // The original subscription is a metadata-only subscription.
+            let synchronize_opening = match (request.len(), read_u32(request, 12)) {
+                (12, None) | (16, Some(0)) => false,
+                (16, Some(1)) => true,
+                _ => {
+                    put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EINVAL));
+                    return reply;
+                }
+            };
             let endpoint = read_u64(request, 4).unwrap_or(0);
             if endpoint == 0 {
                 put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EINVAL));
+                return reply;
+            }
+            if synchronize_opening
+                && !platform::ipc::endpoint_owner_process(sender).is_ok_and(|owner| {
+                    platform::ipc::endpoint_owner_process(endpoint) == Ok(owner)
+                })
+            {
+                put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EACCES));
                 return reply;
             }
             if let Some(record) = clients
@@ -268,6 +285,7 @@ pub(crate) fn handle_request(
                 .find(|record| record.live && record.id == client)
             {
                 record.decoration_endpoint = endpoint;
+                record.synchronize_opening = synchronize_opening;
             }
             for window in windows
                 .iter()

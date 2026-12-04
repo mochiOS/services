@@ -13,6 +13,7 @@ pub(crate) struct Client {
     pub(crate) sender: u64,
     pub(crate) id: ClientId,
     pub(crate) decoration_endpoint: u64,
+    pub(crate) synchronize_opening: bool,
 }
 
 pub(crate) fn client_id_for_sender(
@@ -34,6 +35,7 @@ pub(crate) fn client_id_for_sender(
             sender,
             id,
             decoration_endpoint: 0,
+            synchronize_opening: false,
         };
         return id;
     }

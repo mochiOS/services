@@ -1800,7 +1800,11 @@ mod tests {
         surface.live = true;
         surface.visible = true;
         surface.handle = crate::surface::SurfaceHandle(10);
+        surface.current_width = 4;
+        surface.current_height = 4;
         let gpu = surface.gpu.as_mut().unwrap();
+        gpu.width = 4;
+        gpu.height = 4;
         gpu.vertices = vec![0; mochios_viewkit_gpu_protocol::VERTEX_STRIDE * 3];
         gpu.vertices[..4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(

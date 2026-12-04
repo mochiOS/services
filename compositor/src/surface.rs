@@ -412,6 +412,9 @@ fn resize_buffer(buffer: &mut Vec<u32>, width: u32, height: u32) -> bool {
 }
 
 pub(crate) fn surface_has_current_pixels(surface: &Surface) -> bool {
+    if surface.current_width == 0 || surface.current_height == 0 {
+        return false;
+    }
     if surface.current_format == PIXEL_FORMAT_GPU_SCENE {
         return surface.gpu.as_ref().is_some_and(|gpu| {
             gpu.width == surface.current_width

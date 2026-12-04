@@ -738,39 +738,32 @@ pub(crate) fn run() -> ! {
     let mut next_opening_frame = 0;
     loop {
         let mut opening_active = false;
-        if let Ok(now) = platform::time::monotonic_milliseconds() {
-            let tick = now >= next_opening_frame;
-            for window in state.windows.iter_mut().filter(|window| window.live) {
-                let content =
-                    crate::window::content_surface_index_for_window(&state.surfaces, window);
-                let ready = content.is_some_and(|index| {
-                    state.surfaces[index].visible
-                        && crate::surface::surface_has_current_pixels(&state.surfaces[index])
-                });
-                let immediate = window.presentation.is_some()
-                    || content.is_some_and(|index| state.surfaces[index].protected_presentation);
-                if tick && window.opening.advance(now, ready, immediate) {
-                    if let Some(index) =
-                        crate::window::content_surface_index_for_window(&state.surfaces, window)
-                    {
-                        let damage =
-                            crate::window::window_frame_rect(&state.surfaces[index], window)
-                                .expanded(window.shadow_margin() + window.reveal_travel());
-                        frame.queue(Some(damage), false);
-                    }
-                }
-                opening_active |= ready && window.opening.pending_frames();
+        let now = platform::time::monotonic_milliseconds().ok();
+        let tick = now.is_none_or(|now| now >= next_opening_frame);
+        let synchronize_decoration = state
+            .clients
+            .iter()
+            .any(|client| client.live && client.synchronize_opening);
+        for window in state
+            .windows
+            .iter_mut()
+            .filter(|window| window.live && window.opening.pending_frames())
+        {
+            let (changed, pending) =
+                window.advance_opening(&state.surfaces, now, tick, synchronize_decoration);
+            opening_active |= pending;
+            if changed
+                && let Some(index) =
+                    crate::window::content_surface_index_for_window(&state.surfaces, window)
+            {
+                let damage = crate::window::window_frame_rect(&state.surfaces[index], window)
+                    .expanded(window.shadow_margin() + window.reveal_travel());
+                frame.queue(Some(damage), false);
             }
-            if tick {
-                next_opening_frame = now
-                    .saturating_add(mochios_viewkit_gpu_protocol::window_motion::FRAME_INTERVAL_MS);
-            }
-        } else {
-            for window in state.windows.iter_mut().filter(|window| window.live) {
-                if window.opening.advance(0, true, true) {
-                    frame.queue(None, false);
-                }
-            }
+        }
+        if let Some(now) = now && tick {
+            next_opening_frame = now
+                .saturating_add(mochios_viewkit_gpu_protocol::window_motion::FRAME_INTERVAL_MS);
         }
         // Reuse normal event-loop wakeups; do not poll an idle desktop.
         if let Ok(now) = platform::time::monotonic_milliseconds() {
