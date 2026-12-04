@@ -568,7 +568,10 @@ impl ReadyHandshake {
     ) -> Result<platform::service_ready::SessionIdentity, ReadyError> {
         let process = ProcessWatch::open(process_target).map_err(ReadyError::ProcessStatus)?;
         loop {
-            if let Some(notification) = receive_notification()? {
+            let notification = receive_login_notification(receive_notification, || {
+                process.exit_status().map_err(ReadyError::ProcessStatus)
+            })?;
+            if let Some(notification) = notification {
                 match notification {
                     ReceivedNotification::Ready { token, status } => {
                         self.record(token, status)?;
@@ -605,9 +608,6 @@ impl ReadyHandshake {
                     }
                 }
             }
-            if let Some(status) = process.exit_status().map_err(ReadyError::ProcessStatus)? {
-                return Err(ReadyError::ProcessExited(status));
-            }
             platform::thread::yield_now();
         }
     }
@@ -643,6 +643,21 @@ impl ReadyHandshake {
             platform::thread::yield_now();
         }
     }
+}
+
+fn receive_login_notification(
+    mut receive: impl FnMut() -> Result<Option<ReceivedNotification>, ReadyError>,
+    mut process_exit: impl FnMut() -> Result<Option<i32>, ReadyError>,
+) -> Result<Option<ReceivedNotification>, ReadyError> {
+    if let Some(notification) = receive()? {
+        return Ok(Some(notification));
+    }
+    let Some(status) = process_exit()? else {
+        return Ok(None);
+    };
+    // Secure UI exits after enqueueing the session. The final message can
+    // arrive between the first poll and the observation of process exit.
+    receive()?.map(Some).ok_or(ReadyError::ProcessExited(status))
 }
 
 const fn ready_timeout(service: ReadyService) -> u64 {
@@ -854,6 +869,32 @@ fn current_ticks() -> Result<u64, ReadyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_notification_enqueued_before_secure_ui_exits_is_delivered() {
+        let sent = core::cell::Cell::new(false);
+        let result = receive_login_notification(
+            || {
+                Ok(sent.get().then_some(ReceivedNotification::Session {
+                    token: 7,
+                    status: 0,
+                    identity: platform::service_ready::SessionIdentity { uid: 501, gid: 20 },
+                }))
+            },
+            || {
+                sent.set(true);
+                Ok(Some(0))
+            },
+        );
+        assert!(matches!(result, Ok(Some(ReceivedNotification::Session {
+            token: 7, status: 0,
+            identity: platform::service_ready::SessionIdentity { uid: 501, gid: 20 },
+        }))));
+        assert!(matches!(
+            receive_login_notification(|| Ok(None), || Ok(Some(1))),
+            Err(ReadyError::ProcessExited(1))
+        ));
+    }
 
     #[test]
     fn cold_desktop_input_and_dhcp_have_bounded_budgets_without_extending_other_services() {
