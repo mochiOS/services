@@ -9,7 +9,7 @@ use mochi_user_platform as platform;
 
 use crate::driver_controller::{DriverControlError, DriverController};
 use crate::native_process::NativeProcess;
-use crate::orchestration::{BootstrapOperations, BootstrapOutcome, MbootStage, orchestrate};
+use crate::orchestration::{BinderReadiness, BootstrapOperations, BootstrapOutcome, MbootStage, orchestrate};
 use crate::readiness::{DeferredMessage, ReadyError, ReadyHandshake, ReadyService};
 use crate::service_config::FixedService;
 use crate::service_launcher;
@@ -261,6 +261,14 @@ impl Runtime {
         service: ReadyService,
         process_id: impl Into<crate::process_watch::ProcessWatchTarget>,
     ) -> bool {
+        self.wait_ready_result(service, process_id).is_ok()
+    }
+
+    fn wait_ready_result(
+        &mut self,
+        service: ReadyService,
+        process_id: impl Into<crate::process_watch::ProcessWatchTarget>,
+    ) -> Result<(), ReadyError> {
         let process_target = process_id.into();
         platform::logln!(
             "service-manager.service: waiting for {} ready",
@@ -325,7 +333,6 @@ impl Runtime {
                 if service == ReadyService::Binder {
                     let _ = platform::logger::flush_pending();
                 }
-                true
             }
             Err(error) => {
                 if let crate::process_watch::ProcessWatchTarget::RetainedHandle(handle) =
@@ -342,9 +349,9 @@ impl Runtime {
                     }
                 }
                 log_ready_error(service, error);
-                false
             }
         }
+        result
     }
 
     fn spawn_workspace_session(
@@ -849,14 +856,52 @@ impl BootstrapOperations for Runtime {
         ready
     }
 
-    fn wait_binder_ready(&mut self, process_id: u64) -> bool {
+    fn wait_binder_ready(&mut self, process_id: u64) -> BinderReadiness {
         let Some(process) = self.session_processes.get(&process_id) else {
+            return BinderReadiness::Failed;
+        };
+        match self.wait_ready_result(ReadyService::Binder, process.watch_target()) {
+            Ok(()) => {
+                #[cfg(mochios_consent_input_probe_306)]
+                consent_input_probe::run(self.raw_input.as_ref().expect("raw input ready").0);
+                BinderReadiness::Ready
+            }
+            Err(ReadyError::TimedOut) => BinderReadiness::TimedOut,
+            Err(_) => BinderReadiness::Failed,
+        }
+    }
+
+    fn retire_timed_out_binder(&mut self, process_id: u64) -> bool {
+        const MAX_RECLAIM_ATTEMPTS: usize = 100;
+        let (Some(endpoint), Some(handshake)) = (self.posix_endpoint, self.ready.as_mut()) else {
             return false;
         };
-        let ready = self.wait_ready(ReadyService::Binder, process.watch_target());
-        #[cfg(mochios_consent_input_probe_306)]
-        if ready {consent_input_probe::run(self.raw_input.as_ref().expect("raw input ready").0);}
-        ready
+        if let Err(error) = handshake.rotate_binder_target() {
+            boot_status!("service-manager.service: Binder.app could not renew readiness: {error:?}");
+            return false;
+        }
+        let client = mochios_posix_client::Client::new(
+            mochios_posix_client::SyscallEndpointTransport::new(endpoint),
+        );
+        for attempt in 0..MAX_RECLAIM_ATTEMPTS {
+            match terminate_owned_root(&client, &mut self.session_processes, process_id) {
+                Ok(()) => {
+                    self.unpublished_session_roots.retain(|id| *id != process_id);
+                    boot_status!("service-manager.service: Binder.app tree reclaimed, retrying startup once");
+                    return true;
+                }
+                Err(mochios_posix_client::ClientError::Remote(mochios_posix_protocol::STATUS_EAGAIN))
+                    if attempt + 1 < MAX_RECLAIM_ATTEMPTS =>
+                {
+                    let _ = platform::thread::sleep_milliseconds(10);
+                }
+                Err(error) => {
+                    boot_status!("service-manager.service: Binder.app startup reclaim incomplete: {error:?}");
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     fn wait_filesystem_ready(&mut self, process_id: u64) -> bool {

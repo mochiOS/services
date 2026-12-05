@@ -112,6 +112,13 @@ impl<Input, Display, Drivers, Compositor, Network, User, Update, SecureUi> Defau
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinderReadiness {
+    Ready,
+    TimedOut,
+    Failed,
+}
+
 pub(crate) trait BootstrapOperations {
     type InputProcess;
     type DisplayProcess;
@@ -150,7 +157,9 @@ pub(crate) trait BootstrapOperations {
     fn wait_network_ready(&mut self, process: &Self::NetworkProcess) -> bool;
     fn wait_user_ready(&mut self, process: &Self::UserProcess) -> bool;
     fn wait_secure_ui_login(&mut self, process: &Self::SecureUiProcess) -> Option<SessionIdentity>;
-    fn wait_binder_ready(&mut self, process_id: u64) -> bool;
+    fn wait_binder_ready(&mut self, process_id: u64) -> BinderReadiness;
+    /// Retire the first readiness target and confirm that the old tree is gone.
+    fn retire_timed_out_binder(&mut self, process_id: u64) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,8 +272,21 @@ pub(crate) fn orchestrate<O: BootstrapOperations>(
         return outcome(children, StopReason::BinderSpawnFailed);
     };
     children.binder = Some(binder);
-    if !operations.wait_binder_ready(binder) {
-        return outcome(children, StopReason::BinderReadyFailed);
+    match operations.wait_binder_ready(binder) {
+        BinderReadiness::Ready => {}
+        BinderReadiness::TimedOut if operations.retire_timed_out_binder(binder) => {
+            children.binder = None;
+            let Some(retry) = operations.spawn_user_session(FixedService::Binder, identity, session_id) else {
+                return outcome(children, StopReason::BinderSpawnFailed);
+            };
+            children.binder = Some(retry);
+            if operations.wait_binder_ready(retry) != BinderReadiness::Ready {
+                return outcome(children, StopReason::BinderReadyFailed);
+            }
+        }
+        BinderReadiness::TimedOut | BinderReadiness::Failed => {
+            return outcome(children, StopReason::BinderReadyFailed);
+        }
     }
     if installation_required {
         let Some(installer) =
@@ -341,6 +363,7 @@ mod tests {
         StartKeychain,
         WaitSecureUiLogin,
         WaitBinder,
+        RetireBinder(u64),
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,6 +383,9 @@ mod tests {
         KeychainReady,
         SecureUiLogin,
         BinderReady,
+        BinderTimeout,
+        BinderDoubleTimeout,
+        BinderUnconfirmedExit,
     }
 
     struct FakeOperations {
@@ -476,6 +502,7 @@ mod tests {
             self.events.push(Event::SpawnUserSession(service, identity));
             (self.failure != Failure::Spawn(service)).then_some(match service {
                 FixedService::Linux => 20,
+                FixedService::Binder if self.events.contains(&Event::RetireBinder(17)) => 27,
                 FixedService::Binder => 17,
                 FixedService::Installer => 21,
                 FixedService::Workspace => 22,
@@ -540,9 +567,21 @@ mod tests {
             (self.failure != Failure::SecureUiLogin).then_some(TEST_IDENTITY)
         }
 
-        fn wait_binder_ready(&mut self, _process_id: u64) -> bool {
+        fn wait_binder_ready(&mut self, process_id: u64) -> BinderReadiness {
             self.events.push(Event::WaitBinder);
-            self.failure != Failure::BinderReady
+            match self.failure {
+                Failure::BinderReady => BinderReadiness::Failed,
+                Failure::BinderDoubleTimeout => BinderReadiness::TimedOut,
+                Failure::BinderTimeout | Failure::BinderUnconfirmedExit if process_id == 17 => {
+                    BinderReadiness::TimedOut
+                }
+                _ => BinderReadiness::Ready,
+            }
+        }
+
+        fn retire_timed_out_binder(&mut self, process_id: u64) -> bool {
+            self.events.push(Event::RetireBinder(process_id));
+            self.failure != Failure::BinderUnconfirmedExit
         }
     }
 
@@ -750,6 +789,44 @@ mod tests {
                 .events
                 .contains(&Event::NotifyMbootStage(MbootStage::Desktop))
         );
+    }
+
+    #[test]
+    fn timed_out_binder_restarts_only_after_its_tree_has_been_reclaimed() {
+        let mut operations = FakeOperations::new(Failure::BinderTimeout);
+        let result = orchestrate(&mut operations);
+        assert_eq!(result.reason, StopReason::Running);
+        assert_eq!(result.children.binder, Some(27));
+        assert_eq!(result.identity, Some(TEST_IDENTITY));
+        let start = operations.events.iter().position(|event| *event == Event::WaitBinder).unwrap();
+        assert_eq!(&operations.events[start..start + 5], &[
+            Event::WaitBinder,
+            Event::RetireBinder(17),
+            Event::SpawnUserSession(FixedService::Binder, TEST_IDENTITY),
+            Event::WaitBinder,
+            Event::NotifyMbootStage(MbootStage::Desktop),
+        ]);
+    }
+
+    #[test]
+    fn unconfirmed_binder_exit_prevents_a_second_launch() {
+        let mut operations = FakeOperations::new(Failure::BinderUnconfirmedExit);
+        let result = orchestrate(&mut operations);
+        assert_eq!(result.reason, StopReason::BinderReadyFailed);
+        assert_eq!(result.children.binder, Some(17));
+        assert!(result.identity.is_none());
+        assert_eq!(operations.events.last(), Some(&Event::RetireBinder(17)));
+    }
+
+    #[test]
+    fn binder_stops_retrying_when_the_replacement_also_times_out() {
+        let mut operations = FakeOperations::new(Failure::BinderDoubleTimeout);
+        let result = orchestrate(&mut operations);
+        assert_eq!(result.reason, StopReason::BinderReadyFailed);
+        assert_eq!(result.children.binder, Some(27));
+        assert!(result.identity.is_none());
+        assert_eq!(operations.events.iter().filter(|event| matches!(event, Event::RetireBinder(_))).count(), 1);
+        assert_eq!(operations.events.last(), Some(&Event::WaitBinder));
     }
 
     #[test]

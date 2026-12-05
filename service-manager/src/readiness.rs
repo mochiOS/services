@@ -56,6 +56,38 @@ pub(crate) enum ReadyError {
     ProcessStatus(crate::process_watch::ProcessWatchError),
 }
 
+struct BinderReady {
+    token: u64,
+    retired: Option<u64>,
+    status: platform::service_ready::OneShotStatus,
+}
+
+impl BinderReady {
+    const fn new(token: u64) -> Self {
+        Self { token, retired: None, status: platform::service_ready::OneShotStatus::new() }
+    }
+
+    fn rotate(&mut self, token: u64) -> Result<(), ReadyError> {
+        if self.retired.is_some() || token == 0 || token == self.token {
+            return Err(ReadyError::InvalidMessage);
+        }
+        self.retired = Some(self.token);
+        self.token = token;
+        self.status = platform::service_ready::OneShotStatus::new();
+        Ok(())
+    }
+
+    fn record(&mut self, token: u64, status: i32) -> bool {
+        if token == self.token {
+            let _ = self.status.record(status);
+            true
+        } else {
+            // Ignore a final notification already queued by the first launch.
+            self.retired == Some(token)
+        }
+    }
+}
+
 pub(crate) struct ReadyHandshake {
     endpoint: u64,
     filesystem_token: u64,
@@ -67,7 +99,7 @@ pub(crate) struct ReadyHandshake {
     keychain_token: u64,
     secure_ui_token: u64,
     workspace_token: u64,
-    binder_token: u64,
+    binder: BinderReady,
     filesystem_status: platform::service_ready::OneShotStatus,
     filesystem_endpoint: Option<platform::handle::Handle>,
     posix_status: platform::service_ready::OneShotStatus,
@@ -83,7 +115,6 @@ pub(crate) struct ReadyHandshake {
     keychain_status: platform::service_ready::OneShotStatus,
     secure_ui_status: platform::service_ready::OneShotStatus,
     workspace_status: platform::service_ready::OneShotStatus,
-    binder_status: platform::service_ready::OneShotStatus,
     deferred: VecDeque<DeferredMessage>,
 }
 
@@ -229,7 +260,7 @@ impl ReadyHandshake {
             keychain_token,
             secure_ui_token,
             workspace_token,
-            binder_token,
+            binder: BinderReady::new(binder_token),
             filesystem_status: platform::service_ready::OneShotStatus::new(),
             filesystem_endpoint: None,
             posix_status: platform::service_ready::OneShotStatus::new(),
@@ -245,9 +276,24 @@ impl ReadyHandshake {
             keychain_status: platform::service_ready::OneShotStatus::new(),
             secure_ui_status: platform::service_ready::OneShotStatus::new(),
             workspace_status: platform::service_ready::OneShotStatus::new(),
-            binder_status: platform::service_ready::OneShotStatus::new(),
             deferred: VecDeque::new(),
         })
+    }
+
+    pub(crate) fn rotate_binder_target(&mut self) -> Result<(), ReadyError> {
+        let used = [
+            0, self.filesystem_token, self.posix_token, self.input_token, self.display_token,
+            self.network_token, self.user_token, self.keychain_token, self.secure_ui_token,
+            self.workspace_token, self.binder.token,
+        ];
+        for _ in 0..32 {
+            let token = platform::service_ready::generate_token()
+                .map_err(|error| ReadyError::Ipc(error.raw().unsigned_abs()))?;
+            if !used.contains(&token) {
+                return self.binder.rotate(token);
+            }
+        }
+        Err(ReadyError::InvalidMessage)
     }
 
     pub(crate) fn take_deferred(&mut self) -> VecDeque<DeferredMessage> {
@@ -333,7 +379,7 @@ impl ReadyHandshake {
             ReadyService::Keychain => self.keychain_token,
             ReadyService::SecureUi => self.secure_ui_token,
             ReadyService::Workspace => self.workspace_token,
-            ReadyService::Binder => self.binder_token,
+            ReadyService::Binder => self.binder.token,
         };
         platform::service_ready::Target {
             endpoint: self.endpoint,
@@ -352,7 +398,7 @@ impl ReadyHandshake {
             ReadyService::Keychain => self.keychain_status.get(),
             ReadyService::SecureUi => self.secure_ui_status.get(),
             ReadyService::Workspace => self.workspace_status.get(),
-            ReadyService::Binder => self.binder_status.get(),
+            ReadyService::Binder => self.binder.status.get(),
         }
     }
 
@@ -375,8 +421,8 @@ impl ReadyHandshake {
             &mut self.secure_ui_status
         } else if token == self.workspace_token {
             &mut self.workspace_status
-        } else if token == self.binder_token {
-            &mut self.binder_status
+        } else if self.binder.record(token, status) {
+            return Ok(());
         } else {
             return Err(ReadyError::InvalidMessage);
         };
@@ -894,6 +940,23 @@ mod tests {
             receive_login_notification(|| Ok(None), || Ok(Some(1))),
             Err(ReadyError::ProcessExited(1))
         ));
+    }
+
+    #[test]
+    fn renewed_binder_readiness_rejects_stale_and_duplicate_notifications() {
+        let mut binder = BinderReady::new(17);
+        assert!(binder.record(17, -1));
+        assert_eq!(binder.status.get(), Some(-1));
+        assert_eq!(binder.rotate(17), Err(ReadyError::InvalidMessage));
+        assert_eq!(binder.rotate(23), Ok(()));
+        assert_eq!(binder.status.get(), None);
+        assert!(binder.record(17, 0));
+        assert!(!binder.record(18, 0));
+        assert_eq!(binder.status.get(), None);
+        assert!(binder.record(23, 0));
+        assert!(binder.record(23, -1));
+        assert_eq!(binder.status.get(), Some(0));
+        assert_eq!(binder.rotate(24), Err(ReadyError::InvalidMessage));
     }
 
     #[test]
