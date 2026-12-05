@@ -1,7 +1,9 @@
 //! Capability-checked, reversible presentation of existing application windows.
 //! The compositor knows geometry and focus, not shell modes or applications.
 use mochi_user_platform as platform;
-use mochios_viewkit_gpu_protocol::window_management as wire;
+use mochios_viewkit_gpu_protocol::{
+    accessibility_focus as accessibility, window_management as wire,
+};
 
 use crate::{
     client::{Client, ClientId},
@@ -59,6 +61,80 @@ pub(crate) fn protected(surface: &Surface) -> bool {
             surface.role,
             SurfaceRole::SecureOverlay | SurfaceRole::SystemModal
         )
+}
+
+pub(crate) fn publish_accessibility_focus(
+    surfaces: &mut [Surface],
+    client: ClientId,
+    request: &[u8],
+) -> u32 {
+    let Some(message) = accessibility::read_publish(request) else {
+        return errno_status(mochi_user_syscall::EINVAL);
+    };
+    let Some(surface) = surfaces.iter_mut().find(|surface| {
+        surface.live
+            && surface.owner == client
+            && surface.token == message.token
+            && surface.role == SurfaceRole::Toplevel
+            && !surface.is_decoration
+            && !protected(surface)
+    }) else {
+        return errno_status(mochi_user_syscall::EACCES);
+    };
+    surface.accessibility_focus = message
+        .focus
+        .and_then(|focus| accessibility::Packet::publish(message.token, Some(focus)));
+    0
+}
+
+fn focused_accessibility(
+    surfaces: &[Surface],
+    keyboard_focus: Option<usize>,
+    modal: bool,
+) -> Option<(u64, accessibility::Focus<'_>)> {
+    if modal
+        || surfaces.iter().any(|surface| {
+            surface.live
+                && surface.visible
+                && matches!(
+                    surface.role,
+                    SurfaceRole::SecureOverlay | SurfaceRole::SystemModal
+                )
+        })
+    {
+        return None;
+    }
+    let surface = surfaces.get(keyboard_focus?)?;
+    if !surface.live
+        || !surface.visible
+        || surface.is_decoration
+        || surface.role != SurfaceRole::Toplevel
+        || protected(surface)
+    {
+        return None;
+    }
+    let packet = surface.accessibility_focus.as_ref()?;
+    let message = accessibility::read_publish(packet.as_bytes())?;
+    (message.token == surface.token).then_some((surface.token, message.focus?))
+}
+
+pub(crate) fn query_accessibility_focus(
+    state: &crate::state::CompositorState,
+    client: ClientId,
+    sender: u64,
+    request: &[u8],
+) -> Option<accessibility::Packet> {
+    if !authorized(&state.clients, client, sender) {
+        return accessibility::Packet::reply(errno_status(mochi_user_syscall::EACCES), None);
+    }
+    if !accessibility::is_query(request) {
+        return accessibility::Packet::reply(errno_status(mochi_user_syscall::EINVAL), None);
+    }
+    let modal = !state.modal_sessions.is_empty()
+        || state.app_switcher_active
+        || state.context_menu.intercepts_pointer();
+    let focus = focused_accessibility(&state.surfaces, state.keyboard_focus, modal);
+    accessibility::Packet::reply(0, focus)
 }
 
 pub(crate) fn set_deferred_input(
@@ -641,7 +717,12 @@ mod tests {
             wire::Present {
                 window: 9,
                 flags: wire::LEASE | wire::VISIBLE,
-                bounds: wire::Bounds { x: 0, y: 0, width: 640, height: 480 },
+                bounds: wire::Bounds {
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 480,
+                },
             },
         );
         assert!(text_target(&state, manager, 9).is_some());
@@ -814,5 +895,96 @@ mod tests {
         );
         assert_eq!(windows[0].insets.top, 40);
         assert!(surfaces[0].visible);
+    }
+}
+
+#[cfg(test)]
+mod accessibility_tests {
+    use super::*;
+
+    #[test]
+    fn accessibility_opcodes_do_not_replace_existing_compositor_operations() {
+        let occupied = [
+            OP_CONTEXT_MENU_SUBSCRIBE,
+            OP_CONTEXT_MENU_SHOW,
+            OP_CONTEXT_MENU_COMPLETE,
+            OP_APPEARANCE_CHANGED,
+            OP_BEGIN_PROCESS_MODAL,
+            OP_END_PROCESS_MODAL,
+            wire::PRESENT,
+            wire::SNAPSHOT,
+            wire::QUERY_TEXT_INPUT,
+        ];
+        assert!(!occupied.contains(&accessibility::PUBLISH));
+        assert!(!occupied.contains(&accessibility::QUERY));
+        assert_ne!(accessibility::PUBLISH, accessibility::QUERY);
+    }
+
+    fn surface(owner: u32, token: u64) -> Surface {
+        let mut surface = Surface::empty();
+        surface.live = true;
+        surface.owner = ClientId(owner.into());
+        surface.token = token;
+        surface
+    }
+
+    #[test]
+    fn only_the_owner_can_publish_and_clear_focus_for_a_surface() {
+        let mut surfaces = [surface(1, 11), surface(2, 12)];
+        let control = accessibility::Focus {
+            role: accessibility::Role::Button,
+            flags: accessibility::ENABLED,
+            label: "Continue",
+        };
+        let packet = accessibility::Packet::publish(11, Some(control)).unwrap();
+        assert_ne!(
+            publish_accessibility_focus(&mut surfaces, ClientId(2), packet.as_bytes()),
+            0
+        );
+        assert!(focused_accessibility(&surfaces, Some(0), false).is_none());
+        assert_eq!(
+            publish_accessibility_focus(&mut surfaces, ClientId(1), packet.as_bytes()),
+            0
+        );
+        assert_eq!(
+            focused_accessibility(&surfaces, Some(0), false),
+            Some((11, control))
+        );
+        assert!(focused_accessibility(&surfaces, Some(1), false).is_none());
+        let clear = accessibility::Packet::publish(11, None).unwrap();
+        assert_eq!(
+            publish_accessibility_focus(&mut surfaces, ClientId(1), clear.as_bytes()),
+            0
+        );
+        assert!(focused_accessibility(&surfaces, Some(0), false).is_none());
+    }
+
+    #[test]
+    fn focus_is_hidden_while_a_secure_or_modal_surface_is_visible() {
+        let mut surfaces = [surface(1, 11), surface(2, 12)];
+        let control = accessibility::Focus {
+            role: accessibility::Role::TextField,
+            flags: accessibility::ENABLED,
+            label: "Search",
+        };
+        let packet = accessibility::Packet::publish(11, Some(control)).unwrap();
+        assert_eq!(
+            publish_accessibility_focus(&mut surfaces, ClientId(1), packet.as_bytes()),
+            0
+        );
+        surfaces[1].role = SurfaceRole::SecureOverlay;
+        assert!(focused_accessibility(&surfaces, Some(0), false).is_none());
+        surfaces[1].visible = false;
+        assert!(focused_accessibility(&surfaces, Some(0), true).is_none());
+        assert_eq!(
+            focused_accessibility(&surfaces, Some(0), false),
+            Some((11, control))
+        );
+        surfaces[0].protected_presentation = true;
+        assert_ne!(
+            publish_accessibility_focus(&mut surfaces, ClientId(1), packet.as_bytes()),
+            0
+        );
+        assert!(focused_accessibility(&surfaces, Some(0), false).is_none());
     }
 }

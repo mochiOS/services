@@ -1,5 +1,5 @@
 use mochi_user_platform as platform;
-use mochios_viewkit_gpu_protocol::window_management as wm;
+use mochios_viewkit_gpu_protocol::{accessibility_focus as accessibility, window_management as wm};
 
 use crate::client::{Client, ClientId, cleanup_client, client_id_for_sender};
 use crate::context_menu::ContextMenuBroker;
@@ -761,9 +761,11 @@ pub(crate) fn run() -> ! {
                 frame.queue(Some(damage), false);
             }
         }
-        if let Some(now) = now && tick {
-            next_opening_frame = now
-                .saturating_add(mochios_viewkit_gpu_protocol::window_motion::FRAME_INTERVAL_MS);
+        if let Some(now) = now
+            && tick
+        {
+            next_opening_frame =
+                now.saturating_add(mochios_viewkit_gpu_protocol::window_motion::FRAME_INTERVAL_MS);
         }
         // Reuse normal event-loop wakeups; do not poll an idle desktop.
         if let Ok(now) = platform::time::monotonic_milliseconds() {
@@ -944,7 +946,11 @@ pub(crate) fn run() -> ! {
                     &event,
                 );
                 // A return to the starting point must not erase a drag.
-                let coalescing_limit = if state.deferred_press.is_some() { 0 } else { 32 };
+                let coalescing_limit = if state.deferred_press.is_some() {
+                    0
+                } else {
+                    32
+                };
                 for _ in 0..coalescing_limit {
                     let mut next_handles = ReceivedHandles::default();
                     let Ok(next_msg) =
@@ -999,6 +1005,35 @@ pub(crate) fn run() -> ! {
             put_u32(&mut reply, 0, STATUS_CAPACITY_EXCEEDED);
             let _ = platform::ipc::reply(sender, &reply);
             continue;
+        }
+        match read_u32(&buf[..len], 0) {
+            Some(accessibility::PUBLISH) => {
+                let status = crate::window_management::publish_accessibility_focus(
+                    &mut state.surfaces,
+                    client,
+                    &buf[..len],
+                );
+                let mut reply = [0; 16];
+                put_u32(&mut reply, 0, status);
+                let _ = platform::ipc::reply(sender, &reply);
+                continue;
+            }
+            Some(accessibility::QUERY) => {
+                if let Some(reply) = crate::window_management::query_accessibility_focus(
+                    &state,
+                    client,
+                    sender,
+                    &buf[..len],
+                ) {
+                    let _ = platform::ipc::reply(sender, reply.as_bytes());
+                } else {
+                    let mut reply = [0; 16];
+                    put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EINVAL));
+                    let _ = platform::ipc::reply(sender, &reply);
+                }
+                continue;
+            }
+            _ => {}
         }
         if read_u32(&buf[..len], 0) == Some(wm::SET_TEXT_INPUT) {
             let mut reply = [0; 16];

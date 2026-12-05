@@ -138,6 +138,8 @@ pub(crate) struct GpuSurfaceState {
 pub(crate) struct Surface {
     pub(crate) input_regions: Vec<Rect>,
     pub(crate) text_input: bool,
+    pub(crate) accessibility_focus:
+        Option<mochios_viewkit_gpu_protocol::accessibility_focus::Packet>,
     pub(crate) deferred_input: Option<(
         ClientId,
         mochios_viewkit_gpu_protocol::window_management::DeferredInput,
@@ -196,6 +198,7 @@ impl Surface {
         Self {
             input_regions: Vec::new(),
             text_input: false,
+            accessibility_focus: None,
             deferred_input: None,
             live: false,
             owner: ClientId(0),
@@ -307,7 +310,11 @@ impl Surface {
     }
 }
 
-fn finish_window_restore(surfaces: &mut [Surface], index: usize, window: &mut Window) -> Option<Rect> {
+fn finish_window_restore(
+    surfaces: &mut [Surface],
+    index: usize,
+    window: &mut Window,
+) -> Option<Rect> {
     if window.content != surfaces[index].handle || !window.pending_restore {
         return None;
     }
@@ -1457,7 +1464,8 @@ pub(crate) fn handle_request(
             if let Some(slot) = window_slot {
                 windows[slot] = Window::empty();
                 windows[slot].live = true;
-                windows[slot].opening = mochios_viewkit_gpu_protocol::window_motion::Opening::pending();
+                windows[slot].opening =
+                    mochios_viewkit_gpu_protocol::window_motion::Opening::pending();
                 windows[slot].id = window_id;
                 windows[slot].token = window_token;
                 windows[slot].content = handle;
@@ -1698,9 +1706,13 @@ pub(crate) fn handle_request(
                 {
                     if surfaces[index].staged_restore_caption.is_none() {
                         let configured = content_surface_index_for_window(surfaces, window)
-                            .is_some_and(|content| send_window_configure(
-                                &surfaces[content], window.normal_width, window.normal_height,
-                            ));
+                            .is_some_and(|content| {
+                                send_window_configure(
+                                    &surfaces[content],
+                                    window.normal_width,
+                                    window.normal_height,
+                                )
+                            });
                         if !configured {
                             put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EAGAIN));
                             return reply;
@@ -1798,7 +1810,10 @@ pub(crate) fn handle_request(
                     let restore_damage = finish_window_restore(surfaces, index, window);
                     if let Some(old_frame) = restore_damage {
                         *present_damage = merge_damage(*present_damage, old_frame);
-                        *present_damage = merge_damage(*present_damage, window_frame_rect(&surfaces[index], window));
+                        *present_damage = merge_damage(
+                            *present_damage,
+                            window_frame_rect(&surfaces[index], window),
+                        );
                     }
                     if restore_damage.is_some() || !window.metadata_sent || old_bounds.is_some() {
                         window.metadata_sent = true;
@@ -1991,11 +2006,16 @@ mod tests {
 
         surfaces[0].current_width = 1040;
         surfaces[0].current_height = 700;
-        assert!(finish_window_restore(&mut surfaces, 0, &mut window) == Some(Rect::full(1280, 800)));
+        assert!(
+            finish_window_restore(&mut surfaces, 0, &mut window) == Some(Rect::full(1280, 800))
+        );
         assert_eq!(window.state, WINDOW_STATE_NORMAL);
         assert_eq!(window.decoration_generation, 1);
         assert_eq!((surfaces[0].x, surfaces[0].y), (32, 72));
-        assert_eq!((surfaces[1].x, surfaces[1].y, surfaces[1].current_width), (32, 40, 1040));
+        assert_eq!(
+            (surfaces[1].x, surfaces[1].y, surfaces[1].current_width),
+            (32, 40, 1040)
+        );
         assert!(surfaces[1].staged_restore_caption.is_none());
     }
 
