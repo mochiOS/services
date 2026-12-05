@@ -3,6 +3,7 @@ mod clock;
 pub mod execution_prompt;
 mod execution_server;
 mod login;
+mod login_language;
 mod network_prompt;
 mod permission_server;
 mod portal_prompt;

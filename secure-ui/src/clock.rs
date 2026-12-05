@@ -3,7 +3,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use viewkit::prelude::*;
 use viewkit::view::{Constraints, MeasureContext, PaintContext};
 
-const WEEKDAYS: [&str; 7] = [
+use crate::login_language::LoginLanguage;
+
+const ENGLISH_WEEKDAYS: [&str; 7] = [
     "Sunday",
     "Monday",
     "Tuesday",
@@ -13,8 +15,16 @@ const WEEKDAYS: [&str; 7] = [
     "Saturday",
 ];
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct LoginClock;
+const JAPANESE_WEEKDAYS: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
+
+#[derive(Clone, Copy)]
+pub(crate) struct LoginClock(LoginLanguage);
+
+impl LoginClock {
+    pub(crate) const fn new(language: LoginLanguage) -> Self {
+        Self(language)
+    }
+}
 
 impl View for LoginClock {
     fn measure(&self, constraints: Constraints, _context: &mut MeasureContext<'_>) -> Size {
@@ -22,7 +32,7 @@ impl View for LoginClock {
     }
 
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
-        let Some(clock) = ClockValue::now() else {
+        let Some(clock) = ClockValue::now(self.0) else {
             return;
         };
         Text::new(clock.time)
@@ -61,22 +71,36 @@ struct ClockValue {
 }
 
 impl ClockValue {
-    fn now() -> Option<Self> {
+    fn now(language: LoginLanguage) -> Option<Self> {
         let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
         let seconds = i64::try_from(elapsed.as_secs()).ok()?;
         let days = seconds.div_euclid(86_400);
         let seconds_in_day = seconds.rem_euclid(86_400);
         let hour = seconds_in_day / 3_600;
         let minute = (seconds_in_day % 3_600) / 60;
-        let (year, month, day) = civil_date(days)?;
-        let weekday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
+        let date = date_label(days, language)?;
         let remaining = 60 - (elapsed.as_secs() % 60);
         Some(Self {
             time: format!("{hour:02}:{minute:02}"),
-            date: format!("{weekday}, {month:02}/{day:02}/{year:04}"),
+            date,
             until_next_minute: Duration::from_secs(remaining.max(1)),
         })
     }
+}
+
+fn date_label(days: i64, language: LoginLanguage) -> Option<String> {
+    let (year, month, day) = civil_date(days)?;
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    Some(match language {
+        LoginLanguage::English => {
+            let weekday = ENGLISH_WEEKDAYS[weekday];
+            format!("{weekday}, {month:02}/{day:02}/{year:04}")
+        }
+        LoginLanguage::Japanese => {
+            let weekday = JAPANESE_WEEKDAYS[weekday];
+            format!("{year}年{month}月{day}日（{weekday}）")
+        }
+    })
 }
 
 pub(crate) fn civil_date(days: i64) -> Option<(i64, i64, i64)> {
@@ -100,7 +124,13 @@ pub(crate) fn civil_date(days: i64) -> Option<(i64, i64, i64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::civil_date;
+    use super::{LoginLanguage, civil_date, date_label};
+
+    #[test]
+    fn localizes_the_date_without_changing_which_day_is_shown() {
+        assert_eq!(date_label(0, LoginLanguage::English).as_deref(), Some("Thursday, 01/01/1970"));
+        assert_eq!(date_label(0, LoginLanguage::Japanese).as_deref(), Some("1970年1月1日（木）"));
+    }
 
     #[test]
     fn converts_unix_epoch_date() {

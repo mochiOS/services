@@ -7,6 +7,7 @@ use zeroize::Zeroize;
 
 use crate::authentication::{self, AuthenticationError};
 use crate::clock::LoginClock;
+use crate::login_language::LoginLanguage;
 use crate::setup::AccountSetup;
 use crate::wallpaper::Wallpaper;
 
@@ -15,6 +16,7 @@ const LOCK_USER_ARG_PREFIX: &str = "--lock-user=";
 const SETTINGS_PATH: &str = "/var/config/account/settings.conf";
 
 pub(crate) struct LoginApp {
+    language: LoginLanguage,
     users: Vec<authentication::LoginUser>,
     selected_username: State<String>,
     password: TextFieldInteractionState,
@@ -31,6 +33,7 @@ impl App for LoginApp {
     type Body = Box<dyn View + 'static>;
 
     fn new() -> Self {
+        let language = LoginLanguage::current();
         let lock_user = std::env::args().find_map(|argument| {
             argument
                 .strip_prefix(LOCK_USER_ARG_PREFIX)
@@ -42,12 +45,12 @@ impl App for LoginApp {
             Ok(_) => (Vec::new(), String::new(), Some(AccountSetup::new())),
             Err(AuthenticationError::ServiceUnavailable) => (
                 Vec::new(),
-                "Account service is unavailable.".to_owned(),
+                language.text("Account service is unavailable.", "アカウントサービスを利用できません。").to_owned(),
                 None,
             ),
             Err(AuthenticationError::InvalidCredentials | AuthenticationError::Protocol) => (
                 Vec::new(),
-                "The user list could not be loaded.".to_owned(),
+                language.text("The user list could not be loaded.", "ユーザー一覧を取得できませんでした。").to_owned(),
                 None,
             ),
         };
@@ -67,6 +70,7 @@ impl App for LoginApp {
             configured_auto_login_user().filter(|name| users.iter().any(|user| user.name == *name))
         };
         Self {
+            language,
             users,
             selected_username: State::new(selected_username),
             password,
@@ -87,6 +91,7 @@ impl App for LoginApp {
     }
 
     fn body(&self, _context: &ViewContext) -> Self::Body {
+        let language = self.language;
         if !self.auto_login_attempted.replace(true)
             && let Some(name) = self.auto_login_user.as_deref()
         {
@@ -101,15 +106,15 @@ impl App for LoginApp {
                         Ok(_) => viewkit::request_exit(),
                         Err(_) => self
                             .status
-                            .set(format!("Could not start the session for {name}.")),
+                            .set(language.unavailable_session(name)),
                     }
                 }
                 (Ok(_), None) => self
                     .status
-                    .set("Login completion channel is unavailable.".to_owned()),
+                    .set(language.text("Login completion channel is unavailable.", "サインインを完了できませんでした。").to_owned()),
                 (Err(_), _) => self
                     .status
-                    .set(format!("Automatic sign-in failed for {name}.")),
+                    .set(language.failed_auto_login(name)),
             }
         }
         if let Some(account_setup) = &self.account_setup {
@@ -119,6 +124,7 @@ impl App for LoginApp {
             );
         }
         let password_submit = submit_callback(
+            language,
             self.selected_username.clone(),
             self.password.clone(),
             self.status.clone(),
@@ -147,7 +153,7 @@ impl App for LoginApp {
         let user_list_height = (self.users.len().clamp(1, 3) as f32) * 50.0;
         let user_content_height = (self.users.len().max(1) as f32) * 50.0;
         let user_list: StackChild = if self.users.is_empty() {
-            Text::styled("No users are available.", TextRole::Label)
+            Text::styled(language.text("No users are available.", "サインインできるユーザーがいません。"), TextRole::Label)
                 .alignment(TextAlignment::Center)
                 .color(Color::WHITE)
                 .frame(FORM_WIDTH, 44.0)
@@ -167,7 +173,7 @@ impl App for LoginApp {
             .alignment(StackAlignment::Center)
             .gap(StackGap::Small)
             .child(
-                Text::styled("Sign in", TextRole::TitleLarge)
+                Text::styled(language.text("Sign in", "サインイン"), TextRole::TitleLarge)
                     .alignment(TextAlignment::Center)
                     .color(Color::WHITE)
                     .frame(FORM_WIDTH, 36.0),
@@ -179,7 +185,7 @@ impl App for LoginApp {
                     .gap(StackGap::Small)
                     .child(
                         TextField::with_interaction(self.password.clone())
-                            .placeholder("Password")
+                            .placeholder(language.text("Password", "パスワード"))
                             .size(TextFieldSize::Large)
                             .secure(true)
                             .on_submit(password_submit)
@@ -187,6 +193,7 @@ impl App for LoginApp {
                     )
                     .child(
                         Button::new("")
+                            .accessibility_label(language.text("Sign in", "サインイン"))
                             .content(
                                 Icon::new(IconName::ChevronRight)
                                     .size(20.0)
@@ -201,6 +208,7 @@ impl App for LoginApp {
                             })
                             .enabled(!selected_username.is_empty())
                             .on_click(submit_callback(
+                                language,
                                 self.selected_username.clone(),
                                 self.password.clone(),
                                 self.status.clone(),
@@ -284,7 +292,7 @@ impl LoginApp {
             VStack::new()
                 .alignment(StackAlignment::Center)
                 .gap(StackGap::None)
-                .child(LoginClock.frame(520.0, 118.0))
+                .child(LoginClock::new(self.language).frame(520.0, 118.0))
                 .child(Spacer::new()),
         );
         let centered_form = Padding::symmetric(28.0, 54.0).content(
@@ -307,6 +315,7 @@ impl LoginApp {
 }
 
 fn submit_callback(
+    language: LoginLanguage,
     selected_username: State<String>,
     password: TextFieldInteractionState,
     status: State<String>,
@@ -317,12 +326,12 @@ fn submit_callback(
         let name = selected_username.get();
         let mut secret = password.take_value();
         if name.is_empty() {
-            status.set("Select a user.".to_owned());
+            status.set(language.text("Select a user.", "ユーザーを選択してください。").to_owned());
             clear_string(&mut secret);
             password.clear();
             return;
         }
-        status.set("Signing in...".to_owned());
+        status.set(language.text("Signing in...", "サインインしています…").to_owned());
         let request_id = next_request_id.get();
         next_request_id.set(request_id.wrapping_add(1).max(1));
         let result = authentication::authenticate(request_id, &name, secret.as_bytes());
@@ -331,7 +340,7 @@ fn submit_callback(
         match result {
             Ok(user) => {
                 let Some(target) = login_target else {
-                    status.set("Login completion channel is unavailable.".to_owned());
+                    status.set(language.text("Login completion channel is unavailable.", "サインインを完了できませんでした。").to_owned());
                     return;
                 };
                 let identity = mochi_user_platform::service_ready::SessionIdentity {
@@ -340,17 +349,17 @@ fn submit_callback(
                 };
                 match mochi_user_platform::service_ready::notify_session(target, 0, identity) {
                     Ok(_) => viewkit::request_exit(),
-                    Err(_) => status.set(format!("Could not start the session for {}.", user.name)),
+                    Err(_) => status.set(language.unavailable_session(&user.name)),
                 }
             }
             Err(AuthenticationError::InvalidCredentials) => {
-                status.set("The user name or password is incorrect.".to_owned())
+                status.set(language.text("The user name or password is incorrect.", "ユーザー名またはパスワードが正しくありません。").to_owned())
             }
             Err(AuthenticationError::ServiceUnavailable) => {
-                status.set("Account service is unavailable.".to_owned())
+                status.set(language.text("Account service is unavailable.", "アカウントサービスを利用できません。").to_owned())
             }
             Err(AuthenticationError::Protocol) => {
-                status.set("Authentication could not be completed.".to_owned())
+                status.set(language.text("Authentication could not be completed.", "認証を完了できませんでした。").to_owned())
             }
         }
     }
