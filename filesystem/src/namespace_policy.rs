@@ -208,7 +208,11 @@ impl FilesystemService {
             || target == b"/dev/random"
             || target == b"/dev/urandom";
         let public_write = target == b"/dev/null" || target == b"/dev/zero";
-        let can_read = scope.read & policy::ALL != 0 || scope.read & required != 0 || public_read;
+        let can_read_ui_settings = scope.read & policy::UI_SETTINGS != 0
+            && [b"/var/config/appearance/settings.conf".as_slice(), b"/var/config/general/settings.conf"]
+                .contains(&target.as_slice());
+        let can_read = scope.read & policy::ALL != 0 || scope.read & required != 0
+            || public_read || can_read_ui_settings;
         let can_write =
             scope.write & policy::ALL != 0 || scope.write & required != 0 || public_write;
         if (read || access == 0) && !can_read || write && !can_write {

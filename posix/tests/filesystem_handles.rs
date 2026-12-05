@@ -4261,3 +4261,41 @@ fn broad_user_file_access_does_not_include_reserved_application_private_stores()
     assert!(matches!(filesystem.open_at(read, b"/libraries/applications/test/users/root/private/secret", Default::default(), caller), Err(13)));
     assert!(matches!(filesystem.open_at(protocol::Header { flags: protocol::OPEN_AT_WRITE | protocol::OPEN_AT_CREATE, mode: 0o600, ..Default::default() }, b"/libraries/applications/test/users/root/private/new", Default::default(), caller), Err(13)));
 }
+
+#[test]
+fn ui_settings_grant_reads_only_the_two_resolved_preference_files() {
+    let mut filesystem = test_filesystem();
+    for path in ["/var", "/var/config", "/var/config/appearance", "/var/config/general"] {
+        filesystem.mkdir_at(protocol::Header { mode: 0o755, ..Default::default() },
+            path.as_bytes(), Default::default(), root_credentials()).unwrap();
+    }
+    let appearance = b"/var/config/appearance/settings.conf";
+    let language = b"/var/config/general/settings.conf";
+    let private = b"/var/config/general/private.conf";
+    let create = protocol::Header { flags: protocol::OPEN_AT_WRITE | protocol::OPEN_AT_CREATE,
+        mode: 0o644, ..Default::default() };
+    let read = protocol::Header { flags: protocol::OPEN_AT_READ, ..Default::default() };
+    for path in [appearance.as_slice(), language, private] {
+        let file = filesystem.open_at(create, path, Default::default(), root_credentials()).unwrap().header.open_id;
+        filesystem.provider_write(file, b"settings").unwrap();
+        filesystem.provider_close(file).unwrap();
+    }
+    let mut caller = root_credentials();
+    caller.namespace = protocol::namespace_policy::NamespacePolicy::denied();
+    assert!(matches!(filesystem.open_at(read, appearance, Default::default(), caller), Err(13)));
+    caller.namespace.read = protocol::namespace_policy::UI_SETTINGS;
+    for path in [appearance.as_slice(), language] {
+        let file = filesystem.open_at(read, path, Default::default(), caller).unwrap().header.open_id;
+        assert_eq!(filesystem.provider_read_at(file, 0, 8).unwrap(), b"settings");
+        filesystem.provider_close(file).unwrap();
+        assert!(matches!(filesystem.open_at(create, path, Default::default(), caller), Err(13)));
+    }
+    assert!(matches!(filesystem.open_at(read, private, Default::default(), caller), Err(13)));
+    assert!(matches!(filesystem.open_at(read, b"/var/config/general", Default::default(), caller), Err(13)));
+
+    // A named preference that resolves elsewhere must not widen the grant.
+    filesystem.unlink_at(protocol::Header::default(), language, Default::default(), root_credentials()).unwrap();
+    filesystem.symlink_at(protocol::Header { mode: private.len() as u32, ..Default::default() },
+        &[private.as_slice(), language.as_slice()].concat(), Default::default(), root_credentials()).unwrap();
+    assert!(matches!(filesystem.open_at(read, language, Default::default(), caller), Err(13)));
+}

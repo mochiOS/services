@@ -7,6 +7,8 @@ pub fn capture(sender: u64) -> NamespacePolicy {
     let before = platform::ipc::endpoint_execution_identity(sender).ok();
     if platform::capability::check_thread(sender, "fs.read.all") == Ok(1) {
         policy.read = wire::ALL;
+    } else if platform::capability::check_thread(sender, "settings.read") == Ok(1) {
+        policy.read |= wire::UI_SETTINGS;
     }
     if platform::capability::check_thread(sender, "fs.write.all") == Ok(1) {
         policy.write = wire::ALL;
