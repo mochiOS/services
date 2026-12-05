@@ -330,9 +330,6 @@ impl Runtime {
         match result {
             Ok(()) => {
                 boot_status!("service-manager.service: {} ready", service.name());
-                if service == ReadyService::Binder {
-                    let _ = platform::logger::flush_pending();
-                }
             }
             Err(error) => {
                 if let crate::process_watch::ProcessWatchTarget::RetainedHandle(handle) =
@@ -1337,6 +1334,11 @@ fn resident(
     }
     let mut pending_logout: Option<PendingLogout> = None;
     boot_status!("service-manager.service: resident requests enabled");
+    // Logger persists the boot backlog through POSIX. Keep that disk I/O
+    // out of the authenticated desktop publication and its boot status.
+    if initial_publication.is_ok() && active_session.is_some() {
+        let _ = platform::logger::flush_pending();
+    }
     loop {
         service_launcher::retry_failed_launch_cleanup();
         if let Some(runtime) = runtime.as_mut() {
