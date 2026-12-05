@@ -7,6 +7,7 @@ pub(crate) enum Packet {
     Keyboard { byte: u8, synthetic: bool },
     Mouse([u8; 4]),
     Absolute([u8; 8]),
+    Wheel(i16),
 }
 
 pub(crate) fn decode(bytes: &[u8], handles: &ipc::IpcObjectHandles) -> Option<Packet> {
@@ -35,6 +36,9 @@ pub(crate) fn decode(bytes: &[u8], handles: &ipc::IpcObjectHandles) -> Option<Pa
             if bytes.len() == 12 && header[1] == 0 && bytes[5] == 0 && bytes[10..12] == [0; 2] =>
         {
             Some(Packet::Absolute(bytes[4..12].try_into().ok()?))
+        }
+        input::RAW_KIND_POINTER_WHEEL if bytes.len() == 8 && header[1] == 0 && bytes[6..8] == [0; 2] => {
+            Some(Packet::Wheel(i16::from_le_bytes([bytes[4], bytes[5]])))
         }
         _ => None,
     }

@@ -390,20 +390,7 @@ fn process_relative_pointer(
         send_event(subscribers, &event);
     }
 
-    if wheel != 0 {
-        let event = encode_input_event(
-            EVENT_KIND_POINTER_WHEEL,
-            0,
-            0,
-            0,
-            0,
-            0,
-            preferences.wheel_delta(wheel).saturating_mul(40),
-            0,
-            0,
-        );
-        send_event(subscribers, &event);
-    }
+    send_pointer_wheel(wheel, subscribers, preferences);
 
     let changed = state.buttons ^ buttons;
     if changed == 0 {
@@ -432,6 +419,29 @@ fn process_relative_pointer(
         send_event_reliably(subscribers, &event);
     }
     state.buttons = buttons;
+}
+
+fn send_pointer_wheel(
+    wheel: i32,
+    subscribers: &[u64; MAX_SUBSCRIBERS],
+    preferences: InputPreferences,
+) {
+    use platform::input::EVENT_KIND_POINTER_WHEEL;
+
+    if wheel != 0 {
+        let event = encode_input_event(
+            EVENT_KIND_POINTER_WHEEL,
+            0,
+            0,
+            0,
+            0,
+            0,
+            preferences.wheel_delta(wheel).saturating_mul(40),
+            0,
+            0,
+        );
+        send_event(subscribers, &event);
+    }
 }
 
 fn send_pointer_button_changes(previous: u8, current: u8, subscribers: &[u64; MAX_SUBSCRIBERS]) {
@@ -827,6 +837,9 @@ fn main() {
             raw_input::Packet::Absolute(packet) => {
                 process_absolute_pointer(&packet, &mut mouse, &subscribers);
                 consent_input.pointer(mouse.buttons);
+            }
+            raw_input::Packet::Wheel(ticks) => {
+                send_pointer_wheel(i32::from(ticks), &subscribers, input_preferences);
             }
         }
         let _ = platform::ipc::reply(sender, &[0]);
