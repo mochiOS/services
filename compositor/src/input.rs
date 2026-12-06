@@ -1,7 +1,7 @@
 use mochi_user_platform as platform;
 use mochios_viewkit_gpu_protocol::window_decoration as metrics;
 
-use crate::context_menu::ContextMenuBroker;
+use crate::context_menu::{ContextMenuBroker, MenuKeyRoute};
 use crate::geometry::{Rect, merge_damage};
 use crate::protocol::{
     DECOR_EVENT_POINTER_BUTTON, DECOR_EVENT_POINTER_LEAVE, DECOR_EVENT_POINTER_MOTION,
@@ -988,8 +988,15 @@ pub(crate) fn handle_input_event(
             needs_window_redraw.then_some(Rect::full(display_width, display_height))
         }
         platform::input::EVENT_KIND_POINTER_WHEEL => {
-            if let Some(index) = *pointer_focus
-                && let Some(surface) = surfaces.get(index)
+            let target = if context_menu.is_open() {
+                if crate::keyboard_capture::shell_shortcuts_blocked(surfaces) {
+                    return None;
+                }
+                context_menu.manager_panel(surfaces)
+            } else {
+                pointer_focus.and_then(|index| surfaces.get(index))
+            };
+            if let Some(surface) = target
                 && surface.live
                 && !surface.is_decoration
             {
@@ -1046,11 +1053,15 @@ pub(crate) fn handle_input_event(
                 }
                 return None;
             }
-            if context_menu.capture_key(
-                event.keycode,
-                event.flags & platform::input::FLAG_PRESS != 0,
-            ) {
-                return None;
+            match context_menu.route_key(event) {
+                MenuKeyRoute::Manager => {
+                    if !shell_blocked && let Some(panel) = context_menu.manager_panel(surfaces) {
+                        send_key_event(panel, event);
+                    }
+                    return None;
+                }
+                MenuKeyRoute::Consumed => return None,
+                MenuKeyRoute::Unclaimed => {}
             }
             let target = keyboard_focus.map(|index| {
                 let Some(process) = surface_process(surfaces, windows, index) else {

@@ -10,7 +10,7 @@ use crate::protocol::{
     OP_CONTEXT_MENU_COMPLETE, OP_CONTEXT_MENU_SHOW, OP_CONTEXT_MENU_SUBSCRIBE, errno_status,
     put_i32, put_u32, put_u64, read_u32, read_u64,
 };
-use crate::surface::Surface;
+use crate::surface::{Surface, SurfaceRole};
 
 const MAX_MENU_ITEMS: u32 = 32;
 const MAX_MENU_LABEL_BYTES: usize = 128;
@@ -30,6 +30,13 @@ struct PendingMenu {
     surface_token: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuKeyRoute {
+    Unclaimed,
+    Manager,
+    Consumed,
+}
+
 #[derive(Default)]
 pub(crate) struct ContextMenuBroker {
     manager: ClientId,
@@ -37,6 +44,7 @@ pub(crate) struct ContextMenuBroker {
     pending: Option<PendingMenu>,
     dismiss_sent: bool,
     suppress_pointer_release: bool,
+    menu_keys_down: u128,
 }
 
 impl ContextMenuBroker {
@@ -59,7 +67,7 @@ impl ContextMenuBroker {
         };
         let status = match opcode {
             OP_CONTEXT_MENU_SUBSCRIBE => self.subscribe(client, sender, request),
-            OP_CONTEXT_MENU_SHOW => self.show(surfaces, client, request),
+            OP_CONTEXT_MENU_SHOW => self.show(surfaces, keyboard_focus, client, request),
             OP_CONTEXT_MENU_COMPLETE => self.complete(surfaces, keyboard_focus, client, request),
             _ => mochios_errno(mochi_user_syscall::EINVAL),
         };
@@ -80,13 +88,25 @@ impl ContextMenuBroker {
         0
     }
 
-    fn show(&mut self, surfaces: &[Surface], client: ClientId, request: &[u8]) -> u32 {
+    fn show(
+        &mut self,
+        surfaces: &[Surface],
+        keyboard_focus: &mut Option<usize>,
+        client: ClientId,
+        request: &[u8],
+    ) -> u32 {
         if self.manager == ClientId(0) || self.manager_endpoint == 0 {
             return mochios_errno(ERRNO_NO_DEVICE);
         }
         if self.pending.is_some() {
             return mochios_errno(ERRNO_BUSY);
         }
+        if crate::keyboard_capture::shell_shortcuts_blocked(surfaces) {
+            return mochios_errno(mochi_user_syscall::EACCES);
+        }
+        let Some(panel) = self.manager_panel_index(surfaces) else {
+            return mochios_errno(ERRNO_NO_DEVICE);
+        };
         let Some(surface_token) = read_u64(request, 4) else {
             return mochios_errno(mochi_user_syscall::EINVAL);
         };
@@ -142,6 +162,7 @@ impl ContextMenuBroker {
             surface_token,
         });
         self.dismiss_sent = false;
+        update_keyboard_focus(surfaces, keyboard_focus, Some(panel));
         0
     }
 
@@ -180,7 +201,12 @@ impl ContextMenuBroker {
                 && surface.owner == pending.owner
                 && surface.event_endpoint == pending.event_endpoint
         });
-        update_keyboard_focus(surfaces, keyboard_focus, owner_surface);
+        if let Some(panel) = self.manager_panel_index(surfaces)
+            && *keyboard_focus == Some(panel)
+            && !crate::keyboard_capture::shell_shortcuts_blocked(surfaces)
+        {
+            update_keyboard_focus(surfaces, keyboard_focus, owner_surface);
+        }
         self.pending = None;
         self.dismiss_sent = false;
         0
@@ -212,18 +238,58 @@ impl ContextMenuBroker {
         true
     }
 
-    pub(crate) fn capture_key(&mut self, keycode: u16, pressed: bool) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn manager_panel<'a>(&self, surfaces: &'a [Surface]) -> Option<&'a Surface> {
+        if self.pending.is_none() || self.dismiss_sent {
+            return None;
+        }
+        self.manager_panel_index(surfaces).map(|index| &surfaces[index])
+    }
+
+    fn manager_panel_index(&self, surfaces: &[Surface]) -> Option<usize> {
+        surfaces.iter().enumerate().filter(|(_, surface)| {
+            surface.live && surface.visible && !surface.is_decoration
+                && surface.role == SurfaceRole::Panel
+                && surface.owner == self.manager
+                && surface.event_endpoint != 0
+        }).max_by_key(|(_, surface)| surface.z).map(|(index, _)| index)
+    }
+
+    pub(crate) fn route_key(&mut self, event: &platform::input::InputEvent) -> MenuKeyRoute {
+        use platform::input::*;
+
+        let keycode = event.keycode;
+        let pressed = event.flags & FLAG_PRESS != 0;
+        let released = event.flags & FLAG_RELEASE != 0;
+        let managed = matches!(keycode, KEY_ESC | KEY_UP | KEY_DOWN | KEY_HOME | KEY_END
+            | KEY_PAGE_UP | KEY_PAGE_DOWN | KEY_ENTER | KEY_SPACE);
+        let bit = if managed { 1u128 << keycode } else { 0 };
+        let was_down = self.menu_keys_down & bit != 0;
+        if released {
+            self.menu_keys_down &= !bit;
+        }
         let Some(pending) = self.pending else {
-            return false;
+            return if released && was_down { MenuKeyRoute::Consumed } else { MenuKeyRoute::Unclaimed };
         };
-        if pressed && keycode == platform::input::KEY_ESC && !self.dismiss_sent {
+        if pressed {
+            self.menu_keys_down |= bit;
+        }
+        if pressed && keycode == KEY_ESC && !self.dismiss_sent {
             let mut event = [0u8; 16];
             put_u32(&mut event, 0, CONTEXT_MENU_EVENT_DISMISS);
             put_u64(&mut event, 8, pending.request_id);
             let _ = platform::ipc::send(self.manager_endpoint, &event);
             self.dismiss_sent = true;
         }
-        true
+        let plain = event.modifiers & (MOD_SHIFT | MOD_CTRL | MOD_ALT) == 0;
+        if managed && plain && keycode != KEY_ESC && !self.dismiss_sent {
+            MenuKeyRoute::Manager
+        } else {
+            MenuKeyRoute::Consumed
+        }
     }
 
     pub(crate) fn cleanup_client(&mut self, client: ClientId) {
@@ -275,6 +341,54 @@ fn mochios_errno(errno: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_routes_only_navigation_and_keeps_activation_release_out_of_the_app() {
+        use platform::input::*;
+
+        let mut broker = ContextMenuBroker {
+            pending: Some(PendingMenu::default()),
+            ..ContextMenuBroker::default()
+        };
+        let key = |keycode, flags, modifiers| InputEvent {
+            keycode, flags, modifiers, ..InputEvent::default()
+        };
+        assert_eq!(broker.route_key(&key(KEY_END, FLAG_PRESS, 0)), MenuKeyRoute::Manager);
+        assert_eq!(broker.route_key(&key(KEY_A, FLAG_PRESS, 0)), MenuKeyRoute::Consumed);
+        assert_eq!(broker.route_key(&key(KEY_SPACE, FLAG_PRESS, MOD_ALT)), MenuKeyRoute::Consumed);
+        assert_eq!(broker.route_key(&key(KEY_ENTER, FLAG_PRESS, 0)), MenuKeyRoute::Manager);
+        broker.pending = None;
+        assert_eq!(broker.route_key(&key(KEY_ENTER, FLAG_RELEASE, 0)), MenuKeyRoute::Consumed);
+        assert_eq!(broker.route_key(&key(KEY_ENTER, FLAG_RELEASE, 0)), MenuKeyRoute::Unclaimed);
+        assert_eq!(broker.route_key(&key(KEY_ENTER, FLAG_PRESS, 0)), MenuKeyRoute::Unclaimed);
+    }
+
+    #[test]
+    fn menu_input_uses_only_the_live_panel_of_the_subscribed_manager() {
+        let mut broker = ContextMenuBroker {
+            manager: ClientId(2),
+            pending: Some(PendingMenu::default()),
+            ..ContextMenuBroker::default()
+        };
+        let panel = |owner, token, z| {
+            let mut surface = Surface::empty();
+            surface.live = true;
+            surface.owner = ClientId(owner);
+            surface.token = token;
+            surface.z = z;
+            surface.role = SurfaceRole::Panel;
+            surface.event_endpoint = token + 1;
+            surface
+        };
+        let mut background = panel(2, 7, 90);
+        background.role = SurfaceRole::Background;
+        let mut hidden = panel(2, 6, 90);
+        hidden.visible = false;
+        let surfaces = [panel(3, 4, 100), panel(2, 5, 2), background, hidden];
+        assert_eq!(broker.manager_panel(&surfaces).unwrap().token, 5);
+        broker.pending = None;
+        assert!(broker.manager_panel(&surfaces).is_none());
+    }
 
     #[test]
     fn validates_one_enabled_item() {
