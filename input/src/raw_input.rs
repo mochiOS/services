@@ -8,6 +8,7 @@ pub(crate) enum Packet {
     Mouse([u8; 4]),
     Absolute([u8; 8]),
     Wheel(i16),
+    Touch(input::RawTouchContact),
 }
 
 pub(crate) fn decode(bytes: &[u8], handles: &ipc::IpcObjectHandles) -> Option<Packet> {
@@ -37,9 +38,12 @@ pub(crate) fn decode(bytes: &[u8], handles: &ipc::IpcObjectHandles) -> Option<Pa
         {
             Some(Packet::Absolute(bytes[4..12].try_into().ok()?))
         }
-        input::RAW_KIND_POINTER_WHEEL if bytes.len() == 8 && header[1] == 0 && bytes[6..8] == [0; 2] => {
+        input::RAW_KIND_POINTER_WHEEL
+            if bytes.len() == 8 && header[1] == 0 && bytes[6..8] == [0; 2] =>
+        {
             Some(Packet::Wheel(i16::from_le_bytes([bytes[4], bytes[5]])))
         }
+        input::RAW_KIND_TOUCH_CONTACT => input::RawTouchContact::decode(bytes).map(Packet::Touch),
         _ => None,
     }
 }

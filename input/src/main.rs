@@ -4,6 +4,7 @@ use input::ime;
 mod consent_input;
 mod physical_input;
 mod raw_input;
+mod touch_contacts;
 use mochi_user_platform as platform;
 
 const SETTINGS_PATH: &str = "/var/config/input/settings.conf";
@@ -248,6 +249,21 @@ fn encode_input_event(
     out[20..24].copy_from_slice(&value_z.to_le_bytes());
     out[24..28].copy_from_slice(&modifiers.to_le_bytes());
     out
+}
+
+fn publish_touch(subscribers: &[u64; MAX_SUBSCRIBERS], contact: platform::input::RawTouchContact) {
+    let bytes = encode_input_event(
+        platform::input::EVENT_KIND_TOUCH_CONTACT,
+        0,
+        0,
+        contact.phase as u16,
+        contact.id,
+        i32::from(contact.x),
+        i32::from(contact.y),
+        0,
+        0,
+    );
+    send_event_reliably(subscribers, &bytes);
 }
 
 fn send_event(subscribers: &[u64; MAX_SUBSCRIBERS], bytes: &[u8]) {
@@ -666,6 +682,7 @@ fn main() {
     let input_preferences = InputPreferences::load();
     let mut subscribers = [0u64; MAX_SUBSCRIBERS];
     let mut consent_input = consent_input::Authority::default();
+    let mut contacts = touch_contacts::TouchContacts::default();
     // Native services log through their inherited logger endpoint, not the
     // debug-only fallback stdout/stderr descriptors. Logging must not panic.
     let _ = platform::logger::write_status_fmt(format_args!(
@@ -687,6 +704,9 @@ fn main() {
                 *subscriber = 0;
             }
         }
+        contacts.cancel_dead_sources(platform::ipc::endpoint_alive, |contact| {
+            publish_touch(&subscribers, contact);
+        });
         let mut pointer_received = false;
         if hardware_input {
             match poll_pointer() {
@@ -837,6 +857,11 @@ fn main() {
             raw_input::Packet::Absolute(packet) => {
                 process_absolute_pointer(&packet, &mut mouse, &subscribers);
                 consent_input.pointer(mouse.buttons);
+            }
+            raw_input::Packet::Touch(contact) => {
+                if let Some(contact) = contacts.update(sender, contact) {
+                    publish_touch(&subscribers, contact);
+                }
             }
             raw_input::Packet::Wheel(ticks) => {
                 send_pointer_wheel(i32::from(ticks), &subscribers, input_preferences);
