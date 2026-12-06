@@ -692,6 +692,28 @@ impl PendingPresent {
     }
 }
 
+fn cleanup_unreachable_client(
+    state: &mut CompositorState,
+    client: ClientId,
+    replied: bool,
+    endpoint_alive: impl FnOnce() -> bool,
+) -> bool {
+    // An expired or absent IPC call can fail even while its endpoint still exists.
+    if replied || client == ClientId(0) || endpoint_alive() {
+        return false;
+    }
+    cleanup_client(
+        &mut state.clients,
+        &mut state.surfaces,
+        &mut state.windows,
+        client,
+        &mut state.pointer_focus,
+        &mut state.keyboard_focus,
+    );
+    state.context_menu.cleanup_client(client);
+    true
+}
+
 pub(crate) fn run() -> ! {
     let endpoint = crate::startup::required("endpoint", || {
         platform::ipc::create().map_err(|error| {
@@ -1109,15 +1131,10 @@ pub(crate) fn run() -> ! {
                 &buf[..len],
                 &mut reply,
             );
-            if platform::ipc::reply(sender, &reply[..length]).is_err() {
-                cleanup_client(
-                    &mut state.clients,
-                    &mut state.surfaces,
-                    &mut state.windows,
-                    client,
-                    &mut state.pointer_focus,
-                    &mut state.keyboard_focus,
-                );
+            let replied = platform::ipc::reply(sender, &reply[..length]).is_ok();
+            if cleanup_unreachable_client(&mut state, client, replied, || {
+                platform::ipc::endpoint_alive(sender)
+            }) {
                 frame.queue(None, false);
             }
             continue;
@@ -1157,19 +1174,62 @@ pub(crate) fn run() -> ! {
             state.renderer_caps,
             &mut state.context_menu,
         );
-        if platform::ipc::reply(sender, &reply).is_err() {
-            cleanup_client(
-                &mut state.clients,
-                &mut state.surfaces,
-                &mut state.windows,
-                client,
-                &mut state.pointer_focus,
-                &mut state.keyboard_focus,
-            );
-            state.context_menu.cleanup_client(client);
+        let replied = platform::ipc::reply(sender, &reply).is_ok();
+        if cleanup_unreachable_client(&mut state, client, replied, || {
+            platform::ipc::endpoint_alive(sender)
+        }) {
             frame.queue(None, false);
         } else if needs_present {
             frame.queue(present_damage, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::SurfaceHandle;
+    use crate::window::WindowId;
+
+    #[test]
+    fn a_failed_reply_preserves_a_live_desktop_clients_surfaces_and_decoration() {
+        let mut state = CompositorState::new(0, 640, 480, 640 * 4, 0, false, 0);
+        let desktop = client_id_for_sender(&mut state.clients, 31, &mut state.next_client_id);
+        let application = client_id_for_sender(&mut state.clients, 32, &mut state.next_client_id);
+        let window = WindowId(1);
+        for (index, owner) in [desktop, desktop, application].into_iter().enumerate() {
+            let surface = &mut state.surfaces[index];
+            surface.live = true;
+            surface.owner = owner;
+            surface.token = index as u64 + 1;
+            surface.handle = SurfaceHandle(surface.token);
+        }
+        state.surfaces[0].role = SurfaceRole::Background;
+        state.surfaces[1].is_decoration = true;
+        state.surfaces[1].window = window;
+        state.surfaces[2].window = window;
+        state.windows[0].live = true;
+        state.windows[0].id = window;
+        state.windows[0].content = state.surfaces[2].handle;
+        state.windows[0].decoration = Some(state.surfaces[1].handle);
+        state.windows[0].decorator = desktop;
+        state.windows[0].decorator_endpoint = 31;
+
+        assert!(!cleanup_unreachable_client(&mut state, desktop, true, || {
+            panic!("a successful reply must not check liveness")
+        }));
+        assert!(!cleanup_unreachable_client(&mut state, desktop, false, || true));
+        assert!(state.clients[0].live);
+        assert!(state.surfaces[..3].iter().all(|surface| surface.live));
+        assert!(state.windows[0].decoration.is_some());
+        assert!(state.windows[0].decorator == desktop);
+
+        assert!(cleanup_unreachable_client(&mut state, desktop, false, || false));
+        assert!(!state.clients[0].live);
+        assert!(state.clients[1].live);
+        assert!(state.surfaces[..2].iter().all(|surface| !surface.live));
+        assert!(state.surfaces[2].live);
+        assert!(state.windows[0].live);
+        assert!(state.windows[0].decoration.is_none());
     }
 }
