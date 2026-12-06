@@ -19,7 +19,7 @@ use crate::window::{
     reposition_window_surfaces, send_window_configure, window_frame_rect, window_index_by_id,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct SurfaceHandle(pub(crate) u64);
 
 #[derive(Clone, Copy, PartialEq, Eq)]

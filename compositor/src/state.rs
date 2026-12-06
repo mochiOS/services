@@ -5,7 +5,7 @@ use crate::client::Client;
 use crate::context_menu::ContextMenuBroker;
 use crate::cursor::CursorImage;
 use crate::fps_overlay::FpsOverlay;
-use crate::input::{DeferredPress, PointerGrab, PointerSerial};
+use crate::input::{DeferredPress, PointerGrab, PointerSerial, SpotlightShortcut};
 use crate::renderer::PresentFrame;
 use crate::surface::Surface;
 use crate::window::Window;
@@ -72,6 +72,7 @@ pub(crate) struct CompositorState {
     pub(crate) pointer_grab: Option<PointerGrab>,
     pub(crate) keyboard_focus: Option<usize>,
     pub(crate) app_switcher_active: bool,
+    pub(crate) spotlight_shortcut: SpotlightShortcut,
     pub(crate) modal_sessions: Vec<ModalSession>,
     pub(crate) present_frame: PresentFrame,
     pub(crate) boot_scene: Option<crate::boot_scene::BootScene>,
@@ -120,6 +121,7 @@ impl CompositorState {
             pointer_grab: None,
             keyboard_focus: None,
             app_switcher_active: false,
+            spotlight_shortcut: SpotlightShortcut::default(),
             modal_sessions: Vec::new(),
             present_frame: PresentFrame::default(),
             boot_scene: None,

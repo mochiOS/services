@@ -87,6 +87,7 @@ fn dispatch_input(
         &mut state.pointer_focus,
         &mut state.keyboard_focus,
         &mut state.app_switcher_active,
+        &mut state.spotlight_shortcut,
         &mut state.pointer_grab,
         &state.modal_sessions,
         &mut state.context_menu,

@@ -17,6 +17,10 @@ use crate::window::{
     point_inside_window_frame, window_frame_rect, window_index_by_id,
 };
 
+mod spotlight_shortcut;
+pub(crate) use spotlight_shortcut::SpotlightShortcut;
+use spotlight_shortcut::Route as SpotlightRoute;
+
 const INPUT_SERVICE_NAME: &str = "input.service";
 const RELIABLE_SEND_RETRIES: usize = 256;
 
@@ -811,6 +815,7 @@ pub(crate) fn handle_input_event(
     pointer_focus: &mut Option<usize>,
     keyboard_focus: &mut Option<usize>,
     app_switcher_active: &mut bool,
+    spotlight_shortcut: &mut SpotlightShortcut,
     pointer_grab: &mut Option<PointerGrab>,
     modal_sessions: &[ModalSession],
     context_menu: &mut ContextMenuBroker,
@@ -1019,57 +1024,30 @@ pub(crate) fn handle_input_event(
             let alt_tab = pressed
                 && event.keycode == platform::input::KEY_TAB
                 && event.modifiers & platform::input::MOD_ALT != 0;
-            let alt_space = pressed
-                && event.keycode == platform::input::KEY_SPACE
-                && event.modifiers & platform::input::MOD_ALT != 0;
             let alt_released = released
                 && matches!(
                     event.keycode,
                     platform::input::KEY_LEFT_ALT | platform::input::KEY_RIGHT_ALT
                 );
             let escape = pressed && event.keycode == platform::input::KEY_ESC;
+            match spotlight_shortcut.route(event, shell_blocked, *app_switcher_active, || {
+                top_shell_panel(surfaces).map(|surface| surface.handle)
+            }) {
+                SpotlightRoute::Panel(handle) => {
+                    if let Some(surface) = surfaces.iter().find(|surface| {
+                        is_shell_panel(surface) && surface.handle == handle
+                    }) {
+                        send_key_event(surface, event);
+                    }
+                    return None;
+                }
+                SpotlightRoute::Consume => return None,
+                SpotlightRoute::Forward => {}
+            }
             if !shell_blocked && (alt_tab || *app_switcher_active) {
                 *app_switcher_active = !alt_released && !escape;
-                if let Some(panel) = surfaces
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, surface)| {
-                        surface.live && surface.visible && surface.role == SurfaceRole::Panel
-                    })
-                    .max_by_key(|(_, surface)| surface.z)
-                    .map(|(index, _)| index)
-                {
-                    let surface = &surfaces[panel];
-                    send_event(
-                        surface.event_endpoint,
-                        surface.token,
-                        EVENT_KEY,
-                        i32::from(event.keycode),
-                        event.codepoint as i32,
-                        encode_key_event_detail(event.flags, event.modifiers),
-                    );
-                }
-                return None;
-            }
-            if !shell_blocked && alt_space {
-                if let Some(panel) = surfaces
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, surface)| {
-                        surface.live && surface.visible && surface.role == SurfaceRole::Panel
-                    })
-                    .max_by_key(|(_, surface)| surface.z)
-                    .map(|(index, _)| index)
-                {
-                    let surface = &surfaces[panel];
-                    send_event(
-                        surface.event_endpoint,
-                        surface.token,
-                        EVENT_KEY,
-                        i32::from(event.keycode),
-                        event.codepoint as i32,
-                        encode_key_event_detail(event.flags, event.modifiers),
-                    );
+                if let Some(surface) = top_shell_panel(surfaces) {
+                    send_key_event(surface, event);
                 }
                 return None;
             }
@@ -1094,20 +1072,32 @@ pub(crate) fn handle_input_event(
                 if let Some(surface) = surfaces.get(index)
                     && surface.live
                 {
-                    send_event(
-                        surface.event_endpoint,
-                        surface.token,
-                        EVENT_KEY,
-                        i32::from(event.keycode),
-                        event.codepoint as i32,
-                        encode_key_event_detail(event.flags, event.modifiers),
-                    );
+                    send_key_event(surface, event);
                 }
             }
             None
         }
         _ => None,
     }
+}
+
+fn is_shell_panel(surface: &Surface) -> bool {
+    surface.live && surface.visible && surface.role == SurfaceRole::Panel
+}
+
+fn top_shell_panel(surfaces: &[Surface]) -> Option<&Surface> {
+    surfaces.iter().filter(|surface| is_shell_panel(surface)).max_by_key(|surface| surface.z)
+}
+
+fn send_key_event(surface: &Surface, event: &platform::input::InputEvent) {
+    send_event(
+        surface.event_endpoint,
+        surface.token,
+        EVENT_KEY,
+        i32::from(event.keycode),
+        event.codepoint as i32,
+        encode_key_event_detail(event.flags, event.modifiers),
+    );
 }
 
 fn encode_key_event_detail(flags: u16, modifiers: u32) -> u32 {
