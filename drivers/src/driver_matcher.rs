@@ -7,6 +7,7 @@ pub(crate) enum DriverSearchRoot {
     Usb,
     Ps2,
     Network,
+    VirtioTouch,
 }
 
 impl DriverSearchRoot {
@@ -15,6 +16,7 @@ impl DriverSearchRoot {
             Self::Usb => "/system/bin/drivers/usb",
             Self::Ps2 => "/system/bin/drivers/ps2",
             Self::Network => "/system/bin/drivers/network",
+            Self::VirtioTouch => "/system/bin/drivers/input",
         }
     }
 }
@@ -51,6 +53,7 @@ pub(crate) fn matches(
         DriverSearchRoot::Usb => (QEMU_USB_DRIVER_ID, "usb", "pci", "usb"),
         DriverSearchRoot::Ps2 => (I8042_DRIVER_ID, "input", "platform", "i8042"),
         DriverSearchRoot::Network => (VIRTIO_NET_DRIVER_ID, "network", "pci", "network"),
+        DriverSearchRoot::VirtioTouch => ("org.mochios.input.virtio-touch", "input", "pci", "virtio-touch"),
     };
 
     if package_id != expected_package_id {

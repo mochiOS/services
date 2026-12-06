@@ -9,6 +9,7 @@ const DRIVER_BUNDLE_ROOTS: &[DriverSearchRoot] = &[
     DriverSearchRoot::Usb,
     DriverSearchRoot::Ps2,
     DriverSearchRoot::Network,
+    DriverSearchRoot::VirtioTouch,
 ];
 
 pub(crate) fn roots() -> &'static [DriverSearchRoot] {

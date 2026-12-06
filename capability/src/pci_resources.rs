@@ -5,9 +5,41 @@ use mochi_user_platform as platform;
 use platform::syscall::{SysError, SyscallNumber};
 use std::sync::{Mutex, OnceLock};
 
+use crate::resolver::ApplicationIdentity;
+use mochios_signature_protocol::InstallProvenance;
+
+const VIRTIO_TOUCH_PACKAGE: &str = "org.mochios.input.virtio-touch";
+
+#[derive(Clone, Copy)]
+struct DevicePolicy {
+    capability: &'static str,
+    built_in_package: Option<&'static str>,
+}
+
+impl DevicePolicy {
+    fn allows_image(self, identity: &ApplicationIdentity) -> bool {
+        self.built_in_package.is_none_or(|package| {
+            identity.package_id == package
+                && identity.provenance == InstallProvenance::BuiltIn
+                && identity.subject_key_id == [0; 32]
+                && identity.developer_id == "org.mochios.system"
+        })
+    }
+
+    fn allows_sender(self, sender: u64) -> bool {
+        self.built_in_package.is_none_or(|package| {
+            platform::process::thread_security_context(sender).is_ok_and(|identity| {
+                identity.provenance == 1 && identity.subject_key_id == [0; 32]
+                    && identity.package_id.get(..identity.package_id_len as usize) == Some(package.as_bytes())
+                    && identity.developer_id.get(..identity.developer_id_len as usize) == Some(b"org.mochios.system")
+            })
+        })
+    }
+}
+
 struct Device {
     address: u32,
-    capability: &'static str,
+    policy: DevicePolicy,
     bars: [u32; 6],
     masks: [u32; 6],
     grants: Vec<String>,
@@ -55,24 +87,30 @@ fn legacy_config_available() -> bool {
     // Hardware Domain resources must be mediated by their actual owner.
     false
 }
-fn class(address: u32, id: u32) -> Result<Option<&'static str>, SysError> {
-    let class = read(address, 8)? >> 8;
-    Ok(if class >> 16 == 3 {
-        Some("device.gpu")
+fn classify(class: u32, id: u32) -> Option<DevicePolicy> {
+    if id == 0x1052_1af4 {
+        return Some(DevicePolicy {
+            capability: "device.input",
+            built_in_package: Some(VIRTIO_TOUCH_PACKAGE),
+        });
+    }
+    let capability = if class >> 16 == 3 {
+        "device.gpu"
     } else if class >> 16 == 2 {
-        Some("device.net")
+        "device.net"
     } else if class >> 8 == 0x0c03 {
-        Some("usb.access")
+        "usb.access"
     } else if id as u16 == 0x1af4 && matches!((id >> 16) as u16, 0x1003 | 0x1043) {
-        Some("serial.access")
+        "serial.access"
     } else {
-        None
-    })
+        return None;
+    };
+    Some(DevicePolicy { capability, built_in_package: None })
 }
-fn probe(address: u32, capability: &'static str) -> Result<Device, SysError> {
+fn probe(address: u32, policy: DevicePolicy) -> Result<Device, SysError> {
     let mut device = Device {
         address,
-        capability,
+        policy,
         bars: [0; 6],
         masks: [0; 6],
         grants: Vec::new(),
@@ -174,11 +212,11 @@ pub(crate) fn initialize() -> Result<(), SysError> {
                     if id as u16 == 0xffff || read(address, 0x0c)? & 0x007f_0000 != 0 {
                         continue;
                     }
-                    if let Some(capability) = class(address, id)? {
+                    if let Some(policy) = classify(read(address, 8)? >> 8, id) {
                         devices
                             .try_reserve(1)
                             .map_err(|_| SysError::from_raw(-12))?;
-                        devices.push(probe(address, capability)?);
+                        devices.push(probe(address, policy)?);
                     }
                 }
             }
@@ -186,7 +224,9 @@ pub(crate) fn initialize() -> Result<(), SysError> {
     }
     DEVICES.set(Mutex::new(devices)).map_err(|_| invalid())
 }
-pub(crate) fn grants(capabilities: &[String]) -> Result<Vec<String>, SysError> {
+pub(crate) fn grants(
+    capabilities: &[String], identity: &ApplicationIdentity,
+) -> Result<Vec<String>, SysError> {
     let devices = DEVICES
         .get()
         .ok_or_else(invalid)?
@@ -195,7 +235,8 @@ pub(crate) fn grants(capabilities: &[String]) -> Result<Vec<String>, SysError> {
     let mut result = capabilities.to_vec();
     for device in devices
         .iter()
-        .filter(|device| capabilities.iter().any(|cap| cap == device.capability))
+        .filter(|device| device.policy.allows_image(identity)
+            && capabilities.iter().any(|cap| cap == device.policy.capability))
     {
         result.extend(device.grants.iter().cloned());
     }
@@ -219,7 +260,8 @@ pub(crate) fn request(sender: u64, bytes: &[u8]) -> Result<u32, SysError> {
     if operation == 3 && address == 0 && offset == 0 && value == 0 {
         let available = devices.iter().any(|device| {
             !device.grants.is_empty()
-                && platform::capability::check_thread(sender, device.capability) == Ok(1)
+                && platform::capability::check_thread(sender, device.policy.capability) == Ok(1)
+        && device.policy.allows_sender(sender)
                 && device
                     .grants
                     .iter()
@@ -237,7 +279,8 @@ pub(crate) fn request(sender: u64, bytes: &[u8]) -> Result<u32, SysError> {
     // A class name alone cannot access configuration. The exact assigned
     // resource authority must still belong to the authenticated sender image.
     let assigned = !device.grants.is_empty()
-        && platform::capability::check_thread(sender, device.capability)? == 1
+        && platform::capability::check_thread(sender, device.policy.capability)? == 1
+        && device.policy.allows_sender(sender)
         && device
             .grants
             .iter()
@@ -272,5 +315,29 @@ pub(crate) fn request(sender: u64, bytes: &[u8]) -> Result<u32, SysError> {
             Ok(0)
         }
         _ => Err(denied()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_pci_resources_are_scoped_to_the_built_in_driver() {
+        let policy = classify(0x09_80_00, 0x1052_1af4).unwrap();
+        assert_eq!(policy.capability, "device.input");
+        assert!(classify(0x09_80_00, 0x1053_1af4).is_none());
+        let mut identity = ApplicationIdentity {
+            package_id: VIRTIO_TOUCH_PACKAGE.into(),
+            developer_id: "org.mochios.system".into(),
+            subject_key_id: [0; 32],
+            provenance: InstallProvenance::BuiltIn,
+        };
+        assert!(policy.allows_image(&identity));
+        identity.package_id = "org.mochios.ps2.i8042".into();
+        assert!(!policy.allows_image(&identity));
+        identity.package_id = VIRTIO_TOUCH_PACKAGE.into();
+        identity.subject_key_id = [1; 32];
+        assert!(!policy.allows_image(&identity));
     }
 }

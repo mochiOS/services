@@ -2,6 +2,18 @@ extern crate alloc;
 
 #[path = "../src/driver_matcher.rs"]
 mod driver_matcher;
+mod driver_spawn {
+    pub(crate) struct DriverProcess;
+
+    impl DriverProcess {
+        pub(crate) fn retry_rollback(
+            &self, _: mochi_user_platform::handle::Handle,
+        ) -> Result<(), mochi_user_platform::syscall::SysError> {
+            panic!("this test fixture never owns a native process");
+        }
+    }
+}
+
 #[path = "../src/driver_registry.rs"]
 mod driver_registry;
 
@@ -108,9 +120,19 @@ fn duplicate_package_is_started_only_once() {
     for _ in 0..2 {
         if !started.contains("org.mochios.ps2.i8042") {
             spawn_count += 1;
-            started.record("org.mochios.ps2.i8042".to_string());
+            started.record("org.mochios.ps2.i8042".to_string(), driver_spawn::DriverProcess);
         }
     }
 
     assert_eq!(spawn_count, 1);
+}
+
+#[test]
+fn virtio_touch_requires_the_builtin_bundle_and_its_input_class() {
+    let matcher = |package, class| driver_matcher::matches(
+        DriverSearchRoot::VirtioTouch, package, Some("input"), Some("pci"), Some(class),
+    );
+    assert_eq!(matcher("org.mochios.input.virtio-touch", "virtio-touch"), MatchResult::Matched);
+    assert_eq!(matcher("org.mochios.ps2.i8042", "virtio-touch"), MatchResult::PackageIdMismatch);
+    assert_eq!(matcher("org.mochios.input.virtio-touch", "i8042"), MatchResult::MatchClassMismatch);
 }
