@@ -3,6 +3,8 @@ use std::fs;
 use input::ime;
 mod consent_input;
 mod physical_input;
+mod pointer_buttons;
+use pointer_buttons::{PointerButtons, PointerSource};
 mod raw_input;
 mod touch_contacts;
 use mochi_user_platform as platform;
@@ -204,9 +206,9 @@ impl KeyboardState {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct MouseState {
-    buttons: u8,
+    buttons: PointerButtons,
     absolute_x: u16,
     absolute_y: u16,
     has_absolute: bool,
@@ -310,6 +312,7 @@ fn decode_mouse_wheel(byte: u8) -> i32 {
 
 fn process_mouse_packet(
     packet: &[u8],
+    source: PointerSource,
     state: &mut MouseState,
     subscribers: &[u64; MAX_SUBSCRIBERS],
     preferences: InputPreferences,
@@ -323,10 +326,13 @@ fn process_mouse_packet(
     }
 
     process_relative_pointer(
-        sign_extend_mouse_delta(packet[1], (b0 & 0x10) != 0),
-        -sign_extend_mouse_delta(packet[2], (b0 & 0x20) != 0),
-        packet.get(3).copied().map(decode_mouse_wheel).unwrap_or(0),
-        b0 & 0x07,
+        [
+            sign_extend_mouse_delta(packet[1], (b0 & 0x10) != 0),
+            -sign_extend_mouse_delta(packet[2], (b0 & 0x20) != 0),
+            packet.get(3).copied().map(decode_mouse_wheel).unwrap_or(0),
+            i32::from(b0 & 0x07),
+        ],
+        source,
         state,
         subscribers,
         preferences,
@@ -345,17 +351,17 @@ mod pointer_tests {
             natural_scrolling: true,
         };
         process_relative_pointer(
-            -2048,
-            4096,
-            -1,
-            5,
+            [-2048, 4096, -1, 5],
+            PointerSource::MDriver,
             &mut mouse,
             &[0; MAX_SUBSCRIBERS],
             preferences,
         );
-        assert_eq!(mouse.buttons, 5);
-        process_relative_pointer(0, 0, 0, 0, &mut mouse, &[0; MAX_SUBSCRIBERS], preferences);
-        assert_eq!(mouse.buttons, 0);
+        assert_eq!(mouse.buttons.current(), 5);
+        process_relative_pointer(
+            [0, 0, 0, 0], PointerSource::MDriver, &mut mouse, &[0; MAX_SUBSCRIBERS], preferences,
+        );
+        assert_eq!(mouse.buttons.current(), 0);
         let event = encode_input_event(
             platform::input::EVENT_KIND_POINTER_MOVE,
             0,
@@ -378,6 +384,7 @@ mod pointer_tests {
         let mut mouse = MouseState::default();
         process_mouse_packet(
             &[9, 0, 0, 15],
+            PointerSource::Driver(1),
             &mut mouse,
             &[0; MAX_SUBSCRIBERS],
             InputPreferences {
@@ -385,15 +392,13 @@ mod pointer_tests {
                 natural_scrolling: true,
             },
         );
-        assert_eq!(mouse.buttons, 1);
+        assert_eq!(mouse.buttons.current(), 1);
     }
 }
 
 fn process_relative_pointer(
-    dx: i32,
-    dy: i32,
-    wheel: i32,
-    buttons: u8,
+    [dx, dy, wheel, buttons]: [i32; 4],
+    source: PointerSource,
     state: &mut MouseState,
     subscribers: &[u64; MAX_SUBSCRIBERS],
     preferences: InputPreferences,
@@ -404,37 +409,15 @@ fn process_relative_pointer(
     if dx != 0 || dy != 0 {
         let event = encode_input_event(EVENT_KIND_POINTER_MOVE, 0, 0, 0, 0, dx, dy, 0, 0);
         send_event(subscribers, &event);
+        // A relative move changes the seat position even if the next tablet
+        // report repeats the last absolute coordinates.
+        state.has_absolute = false;
     }
 
     send_pointer_wheel(wheel, subscribers, preferences);
 
-    let changed = state.buttons ^ buttons;
-    if changed == 0 {
-        return;
-    }
-    for (mask, button) in [
-        (0x01, POINTER_BUTTON_LEFT),
-        (0x02, POINTER_BUTTON_RIGHT),
-        (0x04, POINTER_BUTTON_MIDDLE),
-    ] {
-        if (changed & mask) == 0 {
-            continue;
-        }
-        let pressed = (buttons & mask) != 0;
-        let event = encode_input_event(
-            EVENT_KIND_POINTER_BUTTON,
-            if pressed { FLAG_PRESS } else { FLAG_RELEASE },
-            0,
-            button,
-            0,
-            0,
-            0,
-            0,
-            0,
-        );
-        send_event_reliably(subscribers, &event);
-    }
-    state.buttons = buttons;
+    let (previous, current) = state.buttons.update(source, buttons as u8);
+    send_pointer_button_changes(previous, current, subscribers);
 }
 
 fn send_pointer_wheel(
@@ -493,6 +476,7 @@ fn send_pointer_button_changes(previous: u8, current: u8, subscribers: &[u64; MA
 
 fn process_absolute_pointer(
     packet: &[u8],
+    source: PointerSource,
     state: &mut MouseState,
     subscribers: &[u64; MAX_SUBSCRIBERS],
 ) {
@@ -524,8 +508,8 @@ fn process_absolute_pointer(
         state.has_absolute = true;
     }
 
-    send_pointer_button_changes(state.buttons, buttons, subscribers);
-    state.buttons = buttons;
+    let (previous, current) = state.buttons.update(source, buttons);
+    send_pointer_button_changes(previous, current, subscribers);
 }
 
 fn process_keyboard_byte(
@@ -707,24 +691,32 @@ fn main() {
         contacts.cancel_dead_sources(platform::ipc::endpoint_alive, |contact| {
             publish_touch(&subscribers, contact);
         });
+        let (previous, current) = mouse.buttons.remove_dead_drivers(platform::ipc::endpoint_alive);
+        if previous != current {
+            send_pointer_button_changes(previous, current, &subscribers);
+            consent_input.pointer(current);
+        }
         let mut pointer_received = false;
         if hardware_input {
             match poll_pointer() {
-                Ok(Some([dx, dy, wheel, buttons])) => {
+                Ok(Some(report)) => {
                     process_relative_pointer(
-                        dx,
-                        dy,
-                        wheel,
-                        buttons as u8 & 7,
+                        report,
+                        PointerSource::MDriver,
                         &mut mouse,
                         &subscribers,
                         input_preferences,
                     );
-                    consent_input.pointer(mouse.buttons);
+                    consent_input.pointer(mouse.buttons.current());
                     pointer_received = true;
                 }
                 Ok(None) => {}
-                Err(()) => hardware_input = false,
+                Err(()) => {
+                    hardware_input = false;
+                    let (previous, current) = mouse.buttons.update(PointerSource::MDriver, 0);
+                    send_pointer_button_changes(previous, current, &subscribers);
+                    consent_input.pointer(current);
+                }
             }
         }
         let buf = input_wait_buf();
@@ -851,12 +843,14 @@ fn main() {
                 );
             }
             raw_input::Packet::Mouse(packet) => {
-                process_mouse_packet(&packet, &mut mouse, &subscribers, input_preferences);
-                consent_input.pointer(mouse.buttons);
+                process_mouse_packet(
+                    &packet, PointerSource::Driver(sender), &mut mouse, &subscribers, input_preferences,
+                );
+                consent_input.pointer(mouse.buttons.current());
             }
             raw_input::Packet::Absolute(packet) => {
-                process_absolute_pointer(&packet, &mut mouse, &subscribers);
-                consent_input.pointer(mouse.buttons);
+                process_absolute_pointer(&packet, PointerSource::Driver(sender), &mut mouse, &subscribers);
+                consent_input.pointer(mouse.buttons.current());
             }
             raw_input::Packet::Touch(contact) => {
                 if let Some(contact) = contacts.update(sender, contact) {
