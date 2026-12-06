@@ -474,16 +474,26 @@ pub(crate) fn send_event(endpoint: u64, surface_token: u64, kind: u32, a: i32, b
         let _ = platform::ipc::send(endpoint, &event);
         return;
     }
-    for _ in 0..RELIABLE_SEND_RETRIES {
-        match platform::ipc::send(endpoint, &event) {
-            Ok(_) => break,
-            Err(error)
-                if error.native_error() == Some(mochi_user_syscall::NativeError::NotReady) =>
-            {
-                platform::thread::yield_now();
-            }
-            Err(_) => break,
+    send_reliable_event(endpoint, &event);
+}
+
+fn send_reliable_event(endpoint: u64, event: &[u8]) {
+    if endpoint == 0 {
+        return;
+    }
+    retry_backpressure(
+        || platform::ipc::send(endpoint, event).is_err_and(|error|
+            error.native_error() == Some(mochi_user_syscall::NativeError::NotReady)),
+        platform::thread::yield_now,
+    );
+}
+
+fn retry_backpressure(mut still_blocked: impl FnMut() -> bool, mut give_way: impl FnMut()) {
+    for attempt in 1..=RELIABLE_SEND_RETRIES {
+        if !still_blocked() || attempt == RELIABLE_SEND_RETRIES {
+            break;
         }
+        give_way();
     }
 }
 
@@ -497,25 +507,18 @@ fn encode_surface_event(surface_token: u64, kind: u32, a: i32, b: i32, c: u32) -
     event
 }
 
-fn send_decoration_button_event(
-    endpoint: u64,
-    window_token: u64,
+fn encode_pointer_button_event(
+    token: u64,
+    kind: u32,
     x: i32,
     y: i32,
     detail: u32,
     serial: u64,
-) {
-    if endpoint == 0 {
-        return;
-    }
+) -> [u8; 32] {
     let mut event = [0u8; 32];
-    put_u32(&mut event, 0, DECOR_EVENT_POINTER_BUTTON);
-    put_i32(&mut event, 4, x);
-    put_i32(&mut event, 8, y);
-    put_u32(&mut event, 12, detail);
-    put_u64(&mut event, 16, window_token);
+    event[..24].copy_from_slice(&encode_surface_event(token, kind, x, y, detail));
     put_u64(&mut event, 24, serial);
-    let _ = platform::ipc::send(endpoint, &event);
+    event
 }
 
 fn send_decoration_pointer_event(endpoint: u64, kind: u32, window_token: u64, x: i32, y: i32) {
@@ -961,28 +964,20 @@ pub(crate) fn handle_input_event(
                         };
                     }
                 }
-                if surface.is_decoration {
+                let (kind, token) = if surface.is_decoration {
                     let window_token = window_index_by_id(windows, surface.window)
                         .map(|index| windows[index].token)
                         .unwrap_or(0);
-                    send_decoration_button_event(
-                        surface.event_endpoint,
-                        window_token,
-                        *pointer_x - surface.x,
-                        *pointer_y - surface.y,
-                        detail,
-                        serial,
-                    );
+                    (DECOR_EVENT_POINTER_BUTTON, window_token)
                 } else {
-                    let mut wire = [0u8; 32];
-                    put_u32(&mut wire, 0, EVENT_POINTER_BUTTON);
-                    put_i32(&mut wire, 4, *pointer_x - surface.x);
-                    put_i32(&mut wire, 8, *pointer_y - surface.y);
-                    put_u32(&mut wire, 12, detail);
-                    put_u64(&mut wire, 16, surface.token);
-                    put_u64(&mut wire, 24, serial);
-                    let _ = platform::ipc::send(surface.event_endpoint, &wire);
-                }
+                    (EVENT_POINTER_BUTTON, surface.token)
+                };
+                let wire = encode_pointer_button_event(
+                    token, kind, *pointer_x - surface.x, *pointer_y - surface.y, detail, serial,
+                );
+                // Keep button edges and the press serial together when a client
+                // temporarily has no receive slot. Motion can remain best effort.
+                send_reliable_event(surface.event_endpoint, &wire);
             }
             if event.flags & platform::input::FLAG_RELEASE != 0 && event.detail == 1 {
                 *pointer_grab = None;
@@ -1116,6 +1111,42 @@ mod tests {
     use crate::state::ModalSession;
     use crate::surface::{Surface, SurfaceHandle, SurfaceRole};
     use crate::window::{Window, WindowId};
+
+    #[test]
+    fn button_delivery_retries_without_changing_its_surface_event_or_serial() {
+        for kind in [super::EVENT_POINTER_BUTTON, super::DECOR_EVENT_POINTER_BUTTON] {
+            let event = super::encode_pointer_button_event(91, kind, -5, 7, 0x0001_0001, 123);
+            let prefix = encode_surface_event(91, kind, -5, 7, 0x0001_0001);
+            assert_eq!(&event[..24], &prefix);
+            assert_eq!(&event[24..], &123u64.to_le_bytes());
+            let mut attempts = Vec::new();
+            let mut yields = 0;
+            super::retry_backpressure(
+                || {
+                    attempts.push(event);
+                    attempts.len() < 3
+                },
+                || yields += 1,
+            );
+            assert_eq!(attempts, vec![event; 3]);
+            assert_eq!(yields, 2);
+        }
+    }
+
+    #[test]
+    fn button_delivery_does_not_wait_indefinitely_for_a_full_endpoint() {
+        let mut attempts = 0;
+        let mut yields = 0;
+        super::retry_backpressure(
+            || {
+                attempts += 1;
+                true
+            },
+            || yields += 1,
+        );
+        assert_eq!(attempts, super::RELIABLE_SEND_RETRIES);
+        assert_eq!(yields + 1, attempts);
+    }
 
     #[test]
     fn activation_only_reaches_live_decorations_for_the_same_window() {
