@@ -121,6 +121,12 @@ fn process_input_event(
     event: &platform::input::InputEvent,
     mut damage: Option<Rect>,
 ) -> Option<Rect> {
+    if event.kind == platform::input::EVENT_KIND_TOUCH_CONTACT {
+        return match crate::input::touch::dispatch(state, event) {
+            Some(dirty) => merge_damage(damage, dirty),
+            None => damage,
+        };
+    }
     if event.kind == platform::input::EVENT_KIND_POINTER_BUTTON && event.detail == 1 {
         if event.flags & platform::input::FLAG_RELEASE != 0
             && let Some((press, down)) = state.deferred_press.take()

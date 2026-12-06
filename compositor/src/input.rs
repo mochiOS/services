@@ -18,6 +18,7 @@ use crate::window::{
 };
 
 mod spotlight_shortcut;
+pub(crate) mod touch;
 pub(crate) use spotlight_shortcut::SpotlightShortcut;
 use spotlight_shortcut::Route as SpotlightRoute;
 
@@ -477,7 +478,7 @@ pub(crate) fn send_event(endpoint: u64, surface_token: u64, kind: u32, a: i32, b
     send_reliable_event(endpoint, &event);
 }
 
-fn send_reliable_event(endpoint: u64, event: &[u8]) {
+pub(crate) fn send_reliable_event(endpoint: u64, event: &[u8]) {
     if endpoint == 0 {
         return;
     }
