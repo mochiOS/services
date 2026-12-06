@@ -124,17 +124,23 @@ pub(crate) fn query_accessibility_focus(
     sender: u64,
     request: &[u8],
 ) -> Option<accessibility::Packet> {
+    let version = accessibility::read_query(request);
     if !authorized(&state.clients, client, sender) {
-        return accessibility::Packet::reply(errno_status(mochi_user_syscall::EACCES), None);
+        return accessibility::Packet::reply(
+            version.unwrap_or(accessibility::Version::V1),
+            errno_status(mochi_user_syscall::EACCES), None,
+        );
     }
-    if !accessibility::is_query(request) {
-        return accessibility::Packet::reply(errno_status(mochi_user_syscall::EINVAL), None);
-    }
+    let Some(version) = version else {
+        return accessibility::Packet::reply(
+            accessibility::Version::V1, errno_status(mochi_user_syscall::EINVAL), None,
+        );
+    };
     let modal = !state.modal_sessions.is_empty()
         || state.app_switcher_active
         || state.context_menu.intercepts_pointer();
     let focus = focused_accessibility(&state.surfaces, state.keyboard_focus, modal);
-    accessibility::Packet::reply(0, focus)
+    accessibility::Packet::reply(version, 0, focus)
 }
 
 pub(crate) fn set_deferred_input(
@@ -1057,9 +1063,10 @@ mod accessibility_tests {
     fn only_the_owner_can_publish_and_clear_focus_for_a_surface() {
         let mut surfaces = [surface(1, 11), surface(2, 12)];
         let control = accessibility::Focus {
-            role: accessibility::Role::Button,
+            role: accessibility::Role::Separator,
             flags: accessibility::ENABLED,
-            label: "Continue",
+            label: "Sidebar",
+            range: accessibility::NumericRange::new(160.0, 380.0, 240.0),
         };
         let packet = accessibility::Packet::publish(11, Some(control)).unwrap();
         assert_ne!(
@@ -1091,6 +1098,7 @@ mod accessibility_tests {
             role: accessibility::Role::TextField,
             flags: accessibility::ENABLED,
             label: "Search",
+            range: None,
         };
         let packet = accessibility::Packet::publish(11, Some(control)).unwrap();
         assert_eq!(
