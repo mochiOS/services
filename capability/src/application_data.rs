@@ -138,6 +138,12 @@ pub(crate) fn request(
     Ok(result)
 }
 
+struct LegacyEntry {
+    name: &'static str,
+    backup: &'static str,
+    limit: u64,
+}
+
 /// Import only known built-in app data. Originals remain untouched.
 fn import_legacy(
     client: &mochios_posix_client::Client<mochios_posix_client::EndpointTransport>,
@@ -146,14 +152,37 @@ fn import_legacy(
     uid: u32,
     gid: u32,
 ) -> Result<(), ClientError<Error>> {
-    let (root, entries): (&str, &[(&str, u64)]) = match package {
+    let (root, entries): (&str, &[LegacyEntry]) = match package {
         "org.mochios.calculator" => (
             "/libraries/applications/org.mochios.calculator/users",
-            &[("start-mode", 64), ("history-v1", 512 * 1024)],
+            &[
+                LegacyEntry {
+                    name: "start-mode",
+                    backup: "start-mode.previous",
+                    limit: 64,
+                },
+                LegacyEntry {
+                    name: "history-v1",
+                    backup: "history-v1.previous",
+                    limit: 512 * 1024,
+                },
+            ],
         ),
         "org.mochios.edit" => (
             "/var/config/applications/org.mochios.edit/users",
-            &[("preferences.conf", 16 * 1024)],
+            &[LegacyEntry {
+                name: "preferences.conf",
+                backup: ".preferences.conf.backup",
+                limit: 16 * 1024,
+            }],
+        ),
+        "org.mochios.calendar" => (
+            "/libraries/applications/org.mochios.calendar/users",
+            &[LegacyEntry {
+                name: "events-v1",
+                backup: "events-v1.previous",
+                limit: 32 * 1024 * 1024,
+            }],
         ),
         _ => return Ok(()),
     };
@@ -191,7 +220,12 @@ fn import_legacy(
         if client.fstat(*legacy)?.uid != uid {
             return Err(ClientError::Remote(-13));
         }
-        for &(name, maximum) in entries {
+        for &LegacyEntry {
+            name,
+            backup,
+            limit,
+        } in entries
+        {
             match client.open_at(OpenAtBase::Directory(directory), flags, 0, name) {
                 Ok(file) => {
                     let _owned = Owned(file.handle);
@@ -203,18 +237,9 @@ fn import_legacy(
             let input = match client
                 .open_at(OpenAtBase::Directory(*legacy), flags, 0, name)
                 .or_else(|error| match error {
-                    ClientError::Remote(-2) => client.open_at(
-                        OpenAtBase::Directory(*legacy),
-                        flags,
-                        0,
-                        if package == "org.mochios.edit" {
-                            ".preferences.conf.backup".to_owned()
-                        } else if name == "history-v1" {
-                            "history-v1.previous".to_owned()
-                        } else {
-                            "start-mode.previous".to_owned()
-                        },
-                    ),
+                    ClientError::Remote(-2) => {
+                        client.open_at(OpenAtBase::Directory(*legacy), flags, 0, backup)
+                    }
                     error => Err(error),
                 }) {
                 Ok(file) => file,
@@ -226,7 +251,7 @@ fn import_legacy(
             if status.uid != uid
                 || status.mode & 0o170000 != 0o100000
                 || status.size < 0
-                || status.size as u64 > maximum
+                || status.size as u64 > limit
             {
                 return Err(ClientError::Remote(-13));
             }
@@ -261,7 +286,7 @@ fn import_legacy(
                         break;
                     }
                     total += n as u64;
-                    if total > maximum {
+                    if total > limit {
                         return Err(ClientError::Remote(-27));
                     }
                     let mut offset = 0;
