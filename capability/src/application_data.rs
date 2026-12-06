@@ -38,11 +38,21 @@ pub(crate) fn request(
     )
     .ok_or_else(denied)?;
     let package = parts[2].as_str();
+    // The measured handle is local. Open a reference that can cross IPC, and
+    // give POSIX only WAIT so it can check the caller's credentials.
+    let requester = Owned(p::process::open_handle_for_endpoint(
+        sender,
+        p::handle::HANDLE_RIGHT_WAIT | p::handle::HANDLE_RIGHT_TRANSFER,
+    )?);
+    if !p::handle::same_object(requester.0, peer.process.0)? {
+        return Err(denied());
+    }
+    let requester_attachment = ObjectHandleAttachment {
+        handle: requester.0,
+        rights: p::handle::HANDLE_RIGHT_WAIT,
+    };
     let result = crate::persistent_grant::with_client(|client| {
-        let session = client.process_session_info(ObjectHandleAttachment {
-            handle: peer.process.0,
-            rights: p::handle::HANDLE_RIGHT_WAIT,
-        })?;
+        let session = client.process_session_info(requester_attachment)?;
         if session.real_uid != session.effective_uid
             || session.effective_uid != context.effective_uid
         {
@@ -111,15 +121,15 @@ pub(crate) fn request(
             )?;
         }
         let current = p::execution_peer::capture(sender).map_err(ClientError::Transport)?;
-        let current_session = client.process_session_info(ObjectHandleAttachment {
-            handle: current.process.0,
-            rights: p::handle::HANDLE_RIGHT_WAIT,
-        })?;
         if current.context != peer.context
             || current.image != peer.image
-            || !p::handle::same_object(current.process.0, peer.process.0)
+            || !p::handle::same_object(current.process.0, requester.0)
                 .map_err(ClientError::Transport)?
-            || current_session.real_uid != session.real_uid
+        {
+            return Err(ClientError::Remote(-13));
+        }
+        let current_session = client.process_session_info(requester_attachment)?;
+        if current_session.real_uid != session.real_uid
             || current_session.effective_uid != session.effective_uid
             || current_session.effective_gid != session.effective_gid
             || client.account_generation(session.effective_uid)? != context.account_generation
