@@ -293,8 +293,7 @@ fn handle_request(
         return reply;
     };
     match opcode {
-        mochios_viewkit_gpu_protocol::window_management::PRESENT
-        | mochios_viewkit_gpu_protocol::window_management::CLOSE => {
+        wm::PRESENT | wm::CLOSE | wm::ACTIVATE_DESKTOP_PROCESS => {
             return crate::window_management::handle_request(
                 clients,
                 surfaces,

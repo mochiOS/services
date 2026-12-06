@@ -437,6 +437,54 @@ fn valid_bounds(bounds: wire::Bounds, width: u32, height: u32) -> bool {
         && u64::from(bounds.y as u32) + u64::from(bounds.height) <= u64::from(height)
 }
 
+fn shell_activation_blocked(surfaces: &[Surface], sessions: &[ModalSession]) -> bool {
+    !sessions.is_empty()
+        || surfaces
+            .iter()
+            .any(|surface| surface.live && surface.visible && protected(surface))
+}
+
+fn activate_desktop_window(
+    process: u64,
+    surfaces: &mut [Surface],
+    windows: &mut [Window],
+    next_z: &mut u32,
+    keyboard_focus: &mut Option<usize>,
+    sessions: &[ModalSession],
+) -> Result<(), u64> {
+    if shell_activation_blocked(surfaces, sessions) {
+        return Err(mochi_user_syscall::EAGAIN);
+    }
+    let (index, content) = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| window.live)
+        .filter_map(|(index, window)| {
+            let content = content_surface_index_for_window(surfaces, window)?;
+            let surface = &surfaces[content];
+            (surface.owner_process == process
+                && surface.role == SurfaceRole::Toplevel
+                && surface.content_generation != 0
+                && (surface.visible || window.state == WINDOW_STATE_MINIMIZED))
+                .then_some((index, content))
+        })
+        .max_by_key(|(_, content)| surfaces[*content].z)
+        .ok_or(mochi_user_syscall::ENOENT)?;
+    let window = &mut windows[index];
+    if protected(&surfaces[content]) || window.presentation.is_some() {
+        return Err(mochi_user_syscall::EACCES);
+    }
+    window.restore_for_activation();
+    surfaces[content].visible = true;
+    if let Some(caption) = decoration_surface_index_for_window(surfaces, window) {
+        surfaces[caption].visible = true;
+    }
+    let window_id = window.id;
+    raise_window(surfaces, windows, next_z, window_id);
+    update_keyboard_focus(surfaces, keyboard_focus, Some(content));
+    Ok(())
+}
+
 pub(crate) fn handle_request(
     clients: &[Client],
     surfaces: &mut [Surface],
@@ -457,6 +505,13 @@ pub(crate) fn handle_request(
         if !authorized(clients, client, sender) {
             return Err(mochi_user_syscall::EACCES);
         }
+        if read_u32(request, 0) == Some(wire::ACTIVATE_DESKTOP_PROCESS) {
+            let process = wire::desktop_activation_process(request)
+                .ok_or(mochi_user_syscall::EINVAL)?;
+            activate_desktop_window(process, surfaces, windows, next_z, keyboard_focus, sessions)?;
+            *needs_present = true;
+            return Ok(());
+        }
         let token = read_u64(request, 4).ok_or(mochi_user_syscall::EINVAL)?;
         let index = window_index_by_token(windows, token).ok_or(mochi_user_syscall::ENOENT)?;
         let content = content_surface_index_for_window(surfaces, &windows[index])
@@ -472,11 +527,7 @@ pub(crate) fn handle_request(
         }
         // A shell gesture must not hide, preempt or close a permission prompt,
         // or its blocked owner. Keep the existing modal focus rules authoritative.
-        if !sessions.is_empty()
-            || surfaces
-                .iter()
-                .any(|surface| surface.live && surface.visible && protected(surface))
-        {
+        if shell_activation_blocked(surfaces, sessions) {
             return Err(mochi_user_syscall::EAGAIN);
         }
         if read_u32(request, 0) == Some(wire::CLOSE) {
@@ -688,6 +739,79 @@ pub(crate) fn release_orphaned(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_activation_restores_the_recent_committed_window_and_preserves_geometry() {
+        use crate::{surface::SurfaceHandle, window::WindowId};
+
+        let mut surfaces: [Surface; 4] = std::array::from_fn(|_| Surface::empty());
+        let mut windows: [Window; 4] = std::array::from_fn(|_| Window::empty());
+        for (index, (surface, window)) in surfaces.iter_mut().zip(&mut windows).enumerate() {
+            let handle = (index + 1) as u64;
+            surface.live = true;
+            surface.owner_process = if index == 1 { 22 } else { 11 };
+            surface.handle = SurfaceHandle(handle);
+            surface.token = handle;
+            surface.window = WindowId(handle);
+            surface.content_generation = u64::from(index != 3);
+            surface.z = index as u32 + 1;
+            surface.width = 640;
+            surface.height = 480;
+            surface.x = 32;
+            window.live = true;
+            window.id = surface.window;
+            window.content = surface.handle;
+        }
+        windows[2].state = WINDOW_STATE_MAXIMIZED;
+        windows[2].minimize();
+        surfaces[2].visible = false;
+        let mut keyboard_focus = Some(1);
+        let mut next_z = 4;
+        assert_eq!(
+            activate_desktop_window(11, &mut surfaces, &mut windows, &mut next_z, &mut keyboard_focus, &[]),
+            Ok(()),
+        );
+        assert_eq!(keyboard_focus, Some(2));
+        assert!(surfaces[2].visible && surfaces[2].z > surfaces[1].z);
+        assert_eq!(windows[2].state, WINDOW_STATE_MAXIMIZED);
+        assert_eq!((surfaces[2].x, surfaces[2].width, surfaces[2].height), (32, 640, 480));
+        assert_eq!(
+            activate_desktop_window(99, &mut surfaces, &mut windows, &mut next_z, &mut keyboard_focus, &[]),
+            Err(mochi_user_syscall::ENOENT),
+        );
+        assert_eq!(keyboard_focus, Some(2));
+    }
+
+    #[test]
+    fn desktop_activation_does_not_interrupt_a_protected_prompt() {
+        let mut prompt = Surface::empty();
+        prompt.live = true;
+        prompt.role = SurfaceRole::SystemModal;
+        let mut next_z = 4;
+        let mut keyboard_focus = Some(0);
+        let mut surfaces = [prompt];
+        assert_eq!(
+            activate_desktop_window(11, &mut surfaces, &mut [], &mut next_z, &mut keyboard_focus, &[]),
+            Err(mochi_user_syscall::EAGAIN),
+        );
+        assert_eq!(keyboard_focus, Some(0));
+        assert_eq!(next_z, 4);
+    }
+
+    #[test]
+    fn an_unregistered_client_cannot_activate_a_desktop_process() {
+        let mut next_z = 17;
+        let mut keyboard_focus = None;
+        let mut needs_present = false;
+        let request = wire::activate_desktop_process_request(11);
+        let reply = handle_request(
+            &[], &mut [], &mut [], &mut next_z, &mut None, &mut keyboard_focus,
+            &mut None, &[], ClientId(1), 1, &request, &mut needs_present, 640, 480,
+        );
+        assert_eq!(read_u32(&reply, 0), Some(errno_status(mochi_user_syscall::EACCES)));
+        assert_eq!(next_z, 17);
+        assert!(keyboard_focus.is_none() && !needs_present);
+    }
 
     #[test]
     fn software_keys_are_scoped_to_a_focused_editable_managed_window() {
@@ -914,6 +1038,7 @@ mod accessibility_tests {
             wire::PRESENT,
             wire::SNAPSHOT,
             wire::QUERY_TEXT_INPUT,
+            wire::ACTIVATE_DESKTOP_PROCESS,
         ];
         assert!(!occupied.contains(&accessibility::PUBLISH));
         assert!(!occupied.contains(&accessibility::QUERY));
