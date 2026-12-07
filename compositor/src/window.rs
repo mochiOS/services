@@ -16,6 +16,7 @@ pub(crate) const WINDOW_SHADOW_MARGIN: u32 = 20;
 pub(crate) const ACTIVE_WINDOW_BORDER_ALPHA: u8 = crate::window_elevation::BORDER_ALPHA;
 pub(crate) const MAX_WINDOW_TITLE_BYTES: usize = 64;
 const FIRST_DECORATION_FRAME_TIMEOUT_MS: u64 = 5_000;
+const NORMAL_WINDOW_TOP_INSET: u32 = 40;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WindowId(pub(crate) u64);
@@ -37,6 +38,7 @@ pub(crate) struct Window {
     pub(crate) decoration: Option<SurfaceHandle>,
     pub(crate) decorator: ClientId,
     pub(crate) decorator_endpoint: u64,
+    initial_placement_done: bool,
     pub(crate) insets: Insets,
     pub(crate) state: u32,
     state_before_minimize: u32,
@@ -179,6 +181,7 @@ impl Window {
             decoration: None,
             decorator: ClientId(0),
             decorator_endpoint: 0,
+            initial_placement_done: false,
             insets: Insets {
                 left: 0,
                 top: 0,
@@ -415,6 +418,57 @@ pub(crate) fn configured_content_extent(content: &Surface, window: &Window) -> (
     )
 }
 
+impl Window {
+    pub(crate) fn fit_initial_frame(
+        &mut self,
+        content: &mut Surface,
+        display_width: u32,
+        display_height: u32,
+    ) -> bool {
+        if self.initial_placement_done
+            || self.state != WINDOW_STATE_NORMAL
+            || self.presentation.is_some()
+            || content.protected_presentation
+        {
+            return false;
+        }
+
+        let insets = self.insets;
+        let horizontal_insets = insets.left.saturating_add(insets.right);
+        let vertical_insets = insets.top.saturating_add(insets.bottom);
+        if display_width <= horizontal_insets || display_height <= vertical_insets {
+            return false;
+        }
+        let original = window_frame_rect(content, self);
+        let top = NORMAL_WINDOW_TOP_INSET.min(display_height - vertical_insets - 1);
+        let fit = fit_initial_window_frame(original, display_width, display_height, top);
+        let (width, height) = (fit.width - horizontal_insets, fit.height - vertical_insets);
+        let resized = (width, height) != configured_content_extent(content, self);
+        if resized {
+            if !send_window_configure(content, width, height) {
+                return false;
+            }
+            self.configured_width = width;
+            self.configured_height = height;
+        }
+        content.x = fit.x.saturating_add(insets.left as i32);
+        content.y = fit.y.saturating_add(insets.top as i32);
+        self.initial_placement_done = true;
+        resized
+    }
+}
+
+fn fit_initial_window_frame(frame: Rect, display_width: u32, display_height: u32, top: u32) -> Rect {
+    let width = frame.width.min(display_width);
+    let height = frame.height.min(display_height - top);
+    Rect {
+        x: frame.x.clamp(0, (display_width - width) as i32),
+        y: frame.y.clamp(top as i32, (display_height - height) as i32),
+        width,
+        height,
+    }
+}
+
 pub(crate) fn window_frame_rect(content: &Surface, window: &Window) -> Rect {
     // Clip the last committed buffer to the current window geometry while the
     // application is still handling a resize. This also keeps input and the
@@ -489,6 +543,54 @@ pub(crate) fn maximized_controls_overlap(
 #[cfg(test)]
 mod integrated_frame_tests {
     use super::*;
+
+    #[test]
+    fn initial_window_fit_preserves_cascade_until_the_frame_hits_an_edge() {
+        let ordinary = Rect { x: 56, y: 72, width: 960, height: 540 };
+        assert!(fit_initial_window_frame(ordinary, 1280, 800, 40) == ordinary);
+
+        let near_bottom = Rect { y: 96, height: 740, ..ordinary };
+        let fit = fit_initial_window_frame(near_bottom, 1280, 800, 40);
+        assert_eq!((fit.x, fit.y, fit.width, fit.height), (56, 60, 960, 740));
+    }
+
+    #[test]
+    fn initial_window_fit_clamps_the_outer_frame_including_the_titlebar() {
+        let oversized = Rect { x: 32, y: 16, width: 1500, height: 792 };
+        let fit = fit_initial_window_frame(oversized, 1280, 800, 40);
+        assert_eq!((fit.x, fit.y, fit.width, fit.height), (0, 40, 1280, 760));
+    }
+
+    #[test]
+    fn initial_window_fit_preserves_a_later_user_position_after_redecoration() {
+        let mut window = Window::empty();
+        window.insets.top = 32;
+        let mut surface = Surface::empty();
+        surface.width = 1040;
+        surface.height = 700;
+        surface.x = 270;
+        surface.y = 120;
+        window.fit_initial_frame(&mut surface, 1280, 800);
+        assert_eq!((surface.x, surface.y), (240, 100));
+
+        surface.y = 140;
+        window.fit_initial_frame(&mut surface, 1280, 800);
+        assert_eq!(surface.y, 140);
+    }
+
+    #[test]
+    fn initial_window_fit_leaves_protected_presentations_untouched() {
+        let mut window = Window::empty();
+        let mut surface = Surface::empty();
+        surface.protected_presentation = true;
+        surface.width = 500;
+        surface.height = 500;
+        surface.x = -30;
+        surface.y = 5;
+
+        assert!(!window.fit_initial_frame(&mut surface, 1280, 800));
+        assert_eq!((surface.x, surface.y), (-30, 5));
+    }
     #[test]
     fn client_buffers_cannot_shrink_away_protected_controls() {
         let mut content = Surface::empty();

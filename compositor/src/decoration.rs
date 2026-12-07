@@ -435,14 +435,18 @@ pub(crate) fn handle_request(
             if windows[window_index].integrated {
                 windows[window_index].insets = Insets::default();
             }
-            if let Some(content_index) =
-                content_surface_index_for_window(surfaces, &windows[window_index])
-            {
-                surfaces[content_index].y = surfaces[content_index]
-                    .y
-                    .max(40i32.saturating_add(insets.top as i32));
-            }
+            let resized = content_surface_index_for_window(surfaces, &windows[window_index])
+                .is_some_and(|content_index| {
+                    windows[window_index].fit_initial_frame(
+                        &mut surfaces[content_index],
+                        display_width,
+                        display_height,
+                    )
+                });
             reposition_window_surfaces(surfaces, &windows[window_index]);
+            if resized {
+                notify_decorators(clients, windows, surfaces, window_index);
+            }
             let active = content_surface_index_for_window(surfaces, &windows[window_index])
                 .is_some_and(|index| *keyboard_focus == Some(index));
             send_event(
