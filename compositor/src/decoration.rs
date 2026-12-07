@@ -3,7 +3,7 @@ use mochios_viewkit_gpu_protocol::window_decoration as metrics;
 
 use crate::client::{Client, ClientId};
 use crate::geometry::Rect;
-use crate::input::{PointerGrab, PointerSerial, send_event};
+use crate::input::{PointerGrab, PointerSerial, send_event, send_window_close};
 use crate::protocol::*;
 use crate::state::MAX_DIMENSION;
 use crate::surface::{
@@ -722,19 +722,10 @@ pub(crate) fn handle_request(
                 put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EACCES));
                 return reply;
             }
-            if let Some(content_index) =
-                content_surface_index_for_window(surfaces, &windows[window_index])
-            {
-                send_event(
-                    surfaces[content_index].event_endpoint,
-                    surfaces[content_index].token,
-                    EVENT_CLOSE_REQUESTED,
-                    0,
-                    0,
-                    0,
-                );
-            }
-            put_u32(&mut reply, 0, 0);
+            let status = content_surface_index_for_window(surfaces, &windows[window_index])
+                .ok_or(mochi_user_syscall::ENOENT)
+                .and_then(|index| send_window_close(&surfaces[index]));
+            put_u32(&mut reply, 0, status.err().map_or(0, errno_status));
         }
         _ => put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EINVAL)),
     }

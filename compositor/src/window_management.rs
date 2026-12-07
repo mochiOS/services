@@ -7,7 +7,10 @@ use mochios_viewkit_gpu_protocol::{
 
 use crate::{
     client::{Client, ClientId},
-    input::{PointerGrab, raise_window, restore_keyboard_focus, send_event, update_keyboard_focus},
+    input::{
+        PointerGrab, raise_window, restore_keyboard_focus, send_event, send_window_close,
+        update_keyboard_focus,
+    },
     protocol::*,
     state::ModalSession,
     surface::{Surface, SurfaceRole, surface_extent},
@@ -540,15 +543,7 @@ pub(crate) fn handle_request(
             if request.len() != 12 || windows[index].presentation.is_none() {
                 return Err(mochi_user_syscall::EINVAL);
             }
-            send_event(
-                surfaces[content].event_endpoint,
-                surfaces[content].token,
-                EVENT_CLOSE_REQUESTED,
-                0,
-                0,
-                0,
-            );
-            return Ok(());
+            return send_window_close(&surfaces[content]);
         }
         let command = wire::Present::decode(request).ok_or(mochi_user_syscall::EINVAL)?;
         if pointer_grab

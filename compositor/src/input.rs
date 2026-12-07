@@ -1,11 +1,12 @@
 use mochi_user_platform as platform;
+use mochi_user_syscall::{NativeError, SysResult};
 use mochios_viewkit_gpu_protocol::window_decoration as metrics;
 
 use crate::context_menu::{ContextMenuBroker, MenuKeyRoute};
 use crate::geometry::{Rect, merge_damage};
 use crate::protocol::{
     DECOR_EVENT_POINTER_BUTTON, DECOR_EVENT_POINTER_LEAVE, DECOR_EVENT_POINTER_MOTION,
-    EVENT_APPEARANCE_CHANGED, EVENT_FOCUS_GAINED, EVENT_FOCUS_LOST, EVENT_KEY,
+    EVENT_APPEARANCE_CHANGED, EVENT_CLOSE_REQUESTED, EVENT_FOCUS_GAINED, EVENT_FOCUS_LOST, EVENT_KEY,
     EVENT_POINTER_BUTTON, EVENT_POINTER_ENTER, EVENT_POINTER_LEAVE, EVENT_POINTER_MOTION,
     EVENT_POINTER_SCROLL, WINDOW_STATE_NORMAL, put_i32, put_u32, put_u64,
 };
@@ -478,24 +479,45 @@ pub(crate) fn send_event(endpoint: u64, surface_token: u64, kind: u32, a: i32, b
     send_reliable_event(endpoint, &event);
 }
 
-pub(crate) fn send_reliable_event(endpoint: u64, event: &[u8]) {
-    if endpoint == 0 {
-        return;
+pub(crate) fn send_window_close(surface: &Surface) -> Result<(), u64> {
+    if surface.event_endpoint == 0 {
+        return Err(mochi_user_syscall::ENOENT);
     }
-    retry_backpressure(
-        || platform::ipc::send(endpoint, event).is_err_and(|error|
-            error.native_error() == Some(mochi_user_syscall::NativeError::NotReady)),
-        platform::thread::yield_now,
-    );
+    let event = encode_surface_event(surface.token, EVENT_CLOSE_REQUESTED, 0, 0, 0);
+    deliver_event(surface.event_endpoint, &event).map_err(|error| {
+        if error.native_error() == Some(NativeError::NotReady) {
+            mochi_user_syscall::EAGAIN
+        } else {
+            error.errno().unwrap_or(mochi_user_syscall::EIO)
+        }
+    })
 }
 
-fn retry_backpressure(mut still_blocked: impl FnMut() -> bool, mut give_way: impl FnMut()) {
-    for attempt in 1..=RELIABLE_SEND_RETRIES {
-        if !still_blocked() || attempt == RELIABLE_SEND_RETRIES {
-            break;
+pub(crate) fn send_reliable_event(endpoint: u64, event: &[u8]) {
+    if endpoint != 0 {
+        let _ = deliver_event(endpoint, event);
+    }
+}
+
+fn deliver_event(endpoint: u64, event: &[u8]) -> SysResult<()> {
+    retry_backpressure(
+        || platform::ipc::send(endpoint, event).map(|_| ()),
+        platform::thread::yield_now,
+    )
+}
+
+fn retry_backpressure<T>(
+    mut send: impl FnMut() -> SysResult<T>,
+    mut give_way: impl FnMut(),
+) -> SysResult<T> {
+    for _ in 1..RELIABLE_SEND_RETRIES {
+        let result = send();
+        if !result.as_ref().is_err_and(|error| error.native_error() == Some(NativeError::NotReady)) {
+            return result;
         }
         give_way();
     }
+    send()
 }
 
 fn encode_surface_event(surface_token: u64, kind: u32, a: i32, b: i32, c: u32) -> [u8; 24] {
@@ -1136,10 +1158,14 @@ mod tests {
             super::retry_backpressure(
                 || {
                     attempts.push(event);
-                    attempts.len() < 3
+                    if attempts.len() < 3 {
+                        Err(super::NativeError::NotReady.into_raw().into())
+                    } else {
+                        Ok(())
+                    }
                 },
                 || yields += 1,
-            );
+            ).unwrap();
             assert_eq!(attempts, vec![event; 3]);
             assert_eq!(yields, 2);
         }
@@ -1149,15 +1175,29 @@ mod tests {
     fn button_delivery_does_not_wait_indefinitely_for_a_full_endpoint() {
         let mut attempts = 0;
         let mut yields = 0;
-        super::retry_backpressure(
+        let full = super::NativeError::NotReady.into_raw().into();
+        let result: super::SysResult<()> = super::retry_backpressure(
             || {
                 attempts += 1;
-                true
+                Err(full)
             },
             || yields += 1,
         );
+        assert_eq!(result, Err(full));
         assert_eq!(attempts, super::RELIABLE_SEND_RETRIES);
         assert_eq!(yields + 1, attempts);
+    }
+
+    #[test]
+    fn close_delivery_does_not_report_success_for_a_missing_receiver() {
+        let surface = Surface::empty();
+        assert_eq!(super::send_window_close(&surface), Err(mochi_user_syscall::ENOENT));
+        let denied = super::NativeError::AccessDenied.into_raw().into();
+        let result: super::SysResult<()> = super::retry_backpressure(
+            || Err(denied),
+            || panic!("a permanent error must not be retried"),
+        );
+        assert_eq!(result, Err(denied));
     }
 
     #[test]
