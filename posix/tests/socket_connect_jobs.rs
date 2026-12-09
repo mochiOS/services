@@ -7,6 +7,60 @@ use posix_service::{
     socket_connect::{Connections, Started},
 };
 
+#[path = "../src/socket_connect_request.rs"]
+mod request;
+
+#[test]
+fn connect_request_preserves_all_policy_fields_and_the_address() {
+    use fs::namespace_policy::{NamespacePolicy, TMP, USER};
+    use mochios_posix_protocol::socket::{Address, MAX_UNIX_NAME_BYTES};
+    let policy = NamespacePolicy {
+        read: USER,
+        write: TMP,
+        explicit_read_bases: 3,
+        explicit_write_bases: 2,
+    };
+    let name = [b'x'; MAX_UNIX_NAME_BYTES];
+    let pid = 0x1234_5678_90ab_cdef;
+    for address in [
+        Address::UnixPath(&name),
+        Address::UnixAbstract(b"test"),
+        Address::Ipv4 {
+            address: [127, 0, 0, 1],
+            port: 443,
+        },
+        Address::Ipv6 {
+            address: [1; 16],
+            port: 80,
+            flow_info: 4,
+            scope_id: 3,
+        },
+    ] {
+        let mut buf = [0; request::MAX_LEN];
+        let bytes = request::encode(&mut buf, pid, policy, address).unwrap();
+        assert_eq!(request::decode(bytes), Ok((pid, policy, address)));
+        for end in 0..bytes.len() {
+            assert!(request::decode(&bytes[..end]).is_err());
+        }
+    }
+}
+
+#[test]
+fn connect_request_rejects_invalid_policy_and_magic() {
+    use fs::namespace_policy::NamespacePolicy;
+    use mochios_posix_protocol::socket::Address;
+    let mut buf = [0; request::MAX_LEN];
+    let mut policy = NamespacePolicy::denied();
+    policy.explicit_write_bases = 1;
+    let bytes = request::encode(&mut buf, 7, policy, Address::UnixUnnamed).unwrap();
+    assert_eq!(request::decode(bytes), Err(-22));
+    let len = request::encode(&mut buf, 7, NamespacePolicy::denied(), Address::UnixUnnamed)
+        .unwrap()
+        .len();
+    buf[0] ^= 1;
+    assert_eq!(request::decode(&buf[..len]), Err(-22));
+}
+
 #[derive(Default)]
 struct Backend {
     next: u32,

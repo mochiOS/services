@@ -17,6 +17,25 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from testing.qmp import Qmp
 
 
+def machine_arguments(file_backed_mib=0):
+    """Keep 6 GiB total. Give the guest's low addresses anonymous RAM first."""
+    machine = 'q35,accel=kvm,smm=on'
+    if not 0 <= file_backed_mib <= 6144 or file_backed_mib % 128:
+        raise ValueError('File-backed memory must be 0..6144 MiB in 128 MiB steps')
+    if not file_backed_mib:
+        return ['-machine', machine]
+    # QEMU runs in a fresh private VM directory. Never reuse a RAM file.
+    backing = (f'memory-backend-file,id=high,size={file_backed_mib}M,'
+               'mem-path=.,share=on,prealloc=off')
+    if file_backed_mib == 6144:
+        return ['-machine', machine + ',memory-backend=high', '-object', backing]
+    return ['-machine', machine,
+            '-object', f'memory-backend-ram,id=low,size={6144 - file_backed_mib}M',
+            '-object', backing,
+            '-numa', 'node,nodeid=0,cpus=0-1,memdev=low',
+            '-numa', 'node,nodeid=1,memdev=high']
+
+
 def copy_partition(source, output, partition):
     """Copy a MiB-aligned Data partition only after the owner pauses and flushes it."""
     start, size = partition['start'], partition['size']
@@ -34,8 +53,9 @@ def copy_partition(source, output, partition):
         raise RuntimeError('Partition capture has the wrong extent')
 
 
-def run(image, directory, result_path, passed, failed, required, timeout):
+def run(image, directory, result_path, passed, failed, required, timeout, *, file_backed_mib=0):
     """Require complete guest result lines; boot, timeout or launcher exit is not success."""
+    machine = machine_arguments(file_backed_mib)
     image = image.resolve(strict=True)
     if not image.is_file():
         raise ValueError('VM input must be a regular image file')
@@ -62,7 +82,7 @@ def run(image, directory, result_path, passed, failed, required, timeout):
     subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', 'raw',
                     '-b', str(image), str(directory / 'disk.qcow2')], check=True)
     shutil.copyfile('/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd', directory / 'vars.fd')
-    command = ['qemu-system-x86_64', '-machine', 'q35,accel=kvm,smm=on', '-cpu', 'host',
+    command = ['qemu-system-x86_64', *machine, '-cpu', 'host',
                '-m', '6G', '-smp', '2', '-rtc', 'base=utc,clock=vm', '-no-reboot',
                '-no-shutdown', '-boot', 'order=c,menu=off,strict=on',
                '-drive', 'if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd',
@@ -161,6 +181,8 @@ if __name__ == '__main__':
     parser.add_argument('--fail-line', default='EXE-API FAIL')
     parser.add_argument('--required-line', action='append', default=[])
     parser.add_argument('--timeout', type=int, default=180)
+    parser.add_argument('--file-backed-mib', type=int, default=0,
+                        help='Upper part of 6144 MiB to back with a temporary file (128 MiB steps)')
     args = parser.parse_args()
     run(args.image, args.directory, args.result, args.pass_line, args.fail_line,
-        args.required_line, args.timeout)
+        args.required_line, args.timeout, file_backed_mib=args.file_backed_mib)

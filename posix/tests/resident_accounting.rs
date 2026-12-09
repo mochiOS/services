@@ -266,3 +266,26 @@ fn concurrent_leaf_commits_preserve_exact_current_and_peak_counts() {
     );
     native::retire(root);
 }
+
+#[test]
+fn committed_runs_keep_exact_counts_for_early_and_late_observers() {
+    let root = 0x71a000;
+    native::register(root).unwrap();
+    let owner = native::ProcessStats::new();
+    owner.bind_root(root);
+    native::transition_run(root, 0, RAM, 128);
+    native::transition_run(root, RAM, 0, 91);
+    let late = native::ProcessStats::new();
+    late.bind_root(root);
+    native::transition_run(root, 0, RAM, 0);
+    native::transition_run(root, RAM, RAM, 100);
+    native::transition_run(root, 0, RAM, 3);
+    let early = owner.snapshot().unwrap();
+    assert_eq!(early.current_bytes, 40 * 4096);
+    assert_eq!(early.peak_bytes, 128 * 4096);
+    assert_eq!(late.snapshot().unwrap().peak_bytes, 40 * 4096);
+    native::transition_run(root, RAM, 0, 41);
+    assert_eq!(owner.snapshot(), None);
+    assert_eq!(late.snapshot(), None);
+    native::retire(root);
+}

@@ -225,3 +225,31 @@ fn transcript_environment_and_event_budgets_fail_closed() {
     duplicate_root.extend_from_slice(&events);
     assert!(Replay::new(&Memory, &duplicate_root).is_err());
 }
+
+#[test]
+fn dependency_snapshots_are_bound_to_path_order_and_authenticated_bytes() {
+    let path = b"/approved/lib.so";
+    let dep = Source::Dependency { needed: b"lib.so", path };
+    let rec = Recording::new(Memory, Environment::default()).unwrap();
+    rec.validate_captured(Source::Root, &elf()).unwrap();
+    rec.validate_captured(dep, b"library").unwrap();
+    let mut record = rec.with_bytes(|bytes| bytes.to_vec());
+    let replay = Replay::new(&Memory, &record).unwrap();
+    assert_eq!(replay.replay_dependency(path), Err(ENOENT));
+    replay.validate_captured(Source::Root, replay.root()).unwrap();
+    assert_eq!(replay.replay_dependency(b"/other/lib.so"), Err(ENOENT));
+    let snapshot = replay.replay_dependency(path).unwrap().unwrap();
+    assert_eq!(snapshot, b"library");
+    assert_eq!(replay.replay_dependency(path), Ok(Some(snapshot)));
+    assert_eq!(replay.validate_captured(dep, b"wrong"), Err(EACCES));
+    assert_eq!(replay.finish(), Err(EACCES));
+    replay.validate_captured(dep, snapshot).unwrap();
+    replay.finish().unwrap();
+
+    *record.last_mut().unwrap() ^= 1;
+    let bad = Replay::new(&Memory, &record).unwrap();
+    bad.validate_captured(Source::Root, bad.root()).unwrap();
+    let snapshot = bad.replay_dependency(path).unwrap().unwrap();
+    assert_eq!(bad.validate_captured(dep, snapshot), Err(EACCES));
+    assert_eq!(bad.finish(), Err(EACCES));
+}
