@@ -102,6 +102,14 @@ another observer or writer to it. Complete success/failure lines determine the
 result, with optional `--required-line` evidence for additional integration
 fixtures. This is a mechanism test, not visual or startup-performance approval.
 
+On hosts with limited RAM, pass `--file-backed-mib 4608` to `run_vm.py`.
+The guest still has 6 GiB. QEMU assigns both vCPUs and the low 1536 MiB to
+the first NUMA node and backs the upper 4608 MiB with a temporary file in
+the VM directory. Allow enough free disk space for that file. The split is
+fixed by guest physical address. It does not migrate pages on demand.
+The default of 0 keeps the original anonymous RAM configuration. Use 6144
+for a fully file-backed comparison. The report records the QEMU arguments.
+
 The VM exposes a debugger only through its private local `gdb.sock` Unix socket.
 Acquire an exclusive `flock` on the VM directory's `capture.lock` while using
 the debugger, so disk observation cannot resume the guest during inspection.

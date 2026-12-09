@@ -5,7 +5,28 @@ import subprocess
 import tempfile
 import unittest
 
-from run_vm import copy_partition
+from run_vm import copy_partition, machine_arguments
+
+
+class GuestMemory(unittest.TestCase):
+    def test_default_machine_and_full_file_backing(self):
+        self.assertEqual(machine_arguments(), ['-machine', 'q35,accel=kvm,smm=on'])
+        args = machine_arguments(6144)
+        self.assertNotIn('-numa', args)
+        self.assertIn('memory-backend=high', args[1])
+        self.assertIn('id=high,size=6144M,mem-path=.', args[-1])
+
+    def test_split_keeps_cpu_and_low_memory_together(self):
+        args = machine_arguments(4608)
+        self.assertIn('memory-backend-ram,id=low,size=1536M', args)
+        self.assertIn('memory-backend-file,id=high,size=4608M,mem-path=.,share=on,prealloc=off', args)
+        self.assertIn('node,nodeid=0,cpus=0-1,memdev=low', args)
+        self.assertIn('node,nodeid=1,memdev=high', args)
+
+    def test_invalid_memory_split(self):
+        for size in (-128, 1, 6143, 6272):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                machine_arguments(size)
 
 
 @unittest.skipUnless(shutil.which('qemu-img'), 'qemu-img required')
