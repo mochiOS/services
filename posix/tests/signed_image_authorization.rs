@@ -12,6 +12,8 @@ use std::cell::RefCell;
 
 #[path = "support/signed_elf.rs"]
 mod fixture;
+#[path = "support/no_pci_devices.rs"]
+mod pci_resources;
 #[allow(dead_code)]
 #[path = "../../capability/src/resolver.rs"]
 mod resolver;
@@ -885,7 +887,7 @@ fn providers_and_inconsistent_extents_are_rejected_without_provider_io() {
         no_issue();
     }
     // These are the production native type checks, not Provider metadata.
-    let query = include_str!("../../../core/src/syscall/handle.rs")
+    let query = include_str!("../../../core/src/syscall/handle/memory.rs")
         .split("pub fn memory_object_length(")
         .nth(1)
         .unwrap()

@@ -8,6 +8,8 @@ use std::{cell::RefCell, collections::BTreeMap};
 #[allow(dead_code)]
 #[path = "../../capability/src/policy.rs"]
 mod policy;
+#[path = "support/no_pci_devices.rs"]
+mod pci_resources;
 #[allow(dead_code)]
 #[path = "../../capability/src/resolver.rs"]
 mod resolver;

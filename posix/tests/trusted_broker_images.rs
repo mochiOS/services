@@ -38,13 +38,8 @@ mod resolver;
 #[allow(dead_code)]
 #[path = "../../capability/src/trusted_images.rs"]
 mod trusted_images;
-// This authentication fixture has no physical devices assigned. PCI probing
-// and scoped device grants are covered by the separate resource fixtures.
-mod pci_resources {
-    pub fn grants(capabilities: &[String]) -> Result<Vec<String>, crate::SysError> {
-        Ok(capabilities.to_vec())
-    }
-}
+#[path = "support/no_pci_devices.rs"]
+mod pci_resources;
 #[allow(dead_code)]
 mod bootstrap_service {
     include!("../../capability/src/service_bootstrap.rs");
