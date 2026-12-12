@@ -2,6 +2,34 @@ use mochios_posix_client::pthread_rwlock::{self as state, Error};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[test]
+fn single_static_writer_never_requests_a_kernel_wake() {
+    let word = AtomicU32::new(state::INITIALIZER);
+    for _ in 0..10_000 {
+        state::try_write(&word).unwrap();
+        assert!(matches!(state::destroy(&word), Err(Error::Busy(_))));
+        assert_eq!(state::unlock(&word), Ok(false));
+    }
+    state::destroy(&word).unwrap();
+}
+
+#[test]
+fn a_waiting_reader_or_writer_promotes_before_it_can_sleep() {
+    for writer in [false, true] {
+        let word = AtomicU32::new(state::INITIALIZER);
+        state::try_write(&word).unwrap();
+        let solo = word.load(Ordering::Relaxed);
+        let attempt = if writer { state::try_write } else { state::try_read };
+        let Err(Error::Busy(expected)) = attempt(&word) else { panic!("lock not held") };
+        assert_ne!(expected, solo);
+        assert_eq!(word.load(Ordering::Acquire), expected);
+        assert_eq!(state::unlock(&word), Ok(true));
+        assert_ne!(word.load(Ordering::Acquire), expected);
+        attempt(&word).unwrap();
+        assert_eq!(state::unlock(&word), Ok(true));
+    }
+}
+
+#[test]
 fn readers_share_the_word_while_writers_are_exclusive() {
     let word = AtomicU32::new(state::INITIALIZER);
     assert_eq!(state::try_read(&word), Ok(()));

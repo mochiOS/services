@@ -6,6 +6,7 @@ use mochios_posix_client::image_preparation::{
 };
 use mochios_posix_client::launch_arguments::ENVIRONMENT_PREFIX;
 use mochios_posix_client::{Client, EndpointTransport, ObjectHandleAttachment};
+use sha2::{Digest, Sha256};
 
 type Error = platform::syscall::SysError;
 fn invalid() -> Error {
@@ -323,7 +324,10 @@ pub(crate) fn launch_captured(
         .map(|image| image.image)
         .unwrap_or(source.handle());
     let output = prepared.as_ref().map(|image| image.bytes).unwrap_or(&bytes);
-    let resources = crate::resource_tokens::issue(catalog, output)?;
+    // Bind all three consumers to the same immutable loader output. Native
+    // process creation still checks the image against the authorization.
+    let digest: [u8; 32] = Sha256::digest(output).into();
+    let resources = crate::resource_tokens::issue_measured(catalog, &digest)?;
     let mut metadata_owner = mochios_posix_client::startup_metadata::Owner::default();
     let metadata = metadata_vectors(
         path,
@@ -350,13 +354,14 @@ pub(crate) fn launch_captured(
         stdio,
         resources.as_ref(),
     )?;
-    crate::resolver::authorize_spawn_image(
+    crate::resolver::authorize_image_digest(
         0,
         path,
         catalog.identity(),
         capabilities,
         platform::service::ExecutionClass::Unprivileged,
-        output,
+        &digest,
+        mnu_abi::exec::EXEC_AUTHORIZATION_KIND_SPAWN,
     )?;
     let process = Reference(platform::process::create_stopped(image, &metadata)?);
     let result = (|| {
@@ -391,7 +396,7 @@ pub(crate) fn launch_captured(
             )?;
         }
         if let Err(error) = crate::image_diagnostics::publish(
-            process.0, 0, catalog, bytes, output,
+            process.0, 0, catalog, bytes, &digest,
             prepared.as_ref().map(|image| image.loaded_objects).unwrap_or(&[]),
             prepared.as_ref().and_then(|image| image.executable).map(|image| image.load_bias).unwrap_or(0),
             reader.identity().real_uid,

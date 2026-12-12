@@ -442,7 +442,7 @@ fn image_protocol_has_a_version_no_pid_and_strict_bounds() {
 }
 
 #[test]
-fn namespace_launch_uses_the_prepared_handle_without_a_path_launch_fallback() {
+fn namespace_launch_uses_the_brokers_prepared_image_without_a_path_launch_fallback() {
     let launcher = include_str!("../../service-manager/src/service_launcher.rs");
     let spawn = launcher
         .split("fn spawn(")
@@ -451,9 +451,21 @@ fn namespace_launch_uses_the_prepared_handle_without_a_path_launch_fallback() {
         .split("fn reap_namespace_launch")
         .next()
         .unwrap();
-    assert!(spawn.contains("prepare_execution_image(spec.path, spec.execution_class)?"));
-    assert!(spawn.contains("NativeProcess::create_with_rollback("));
-    assert!(spawn.contains("image.handle()"));
+    // The service manager now receives a stopped process. The broker
+    // owns the prepared image and supplies its handle to native creation.
+    assert!(spawn.contains("NativeProcess::create_from("));
+    assert!(spawn.contains("create_native_process(spec.path, label, spec.execution_class, arguments)"));
+    assert!(spawn.contains("reap_namespace_launch,"));
+    let support = include_str!("../../service-manager/src/spawn_support.rs");
+    assert!(support.contains("native_launch::create_stopped(endpoint, path, label, class, arguments)"));
+    let broker = include_str!("../../capability/src/native_launch.rs");
+    assert!(broker.contains("plan.verified.read_image(path,"));
+    assert!(broker.contains("crate::native_bootstrap::create_stopped("));
+    assert!(broker.contains("crate::resolver::authorize_spawn_image("));
+    let bootstrap = include_str!("../../capability/src/native_bootstrap.rs");
+    let authorize = bootstrap.find("authorize(prepared.bytes)").unwrap();
+    let create = bootstrap.find("process::create_stopped(prepared.image, &metadata)").unwrap();
+    assert!(authorize < create);
     for obsolete in ["spawn_manifest", "encode_spawn_args", "security_identity"] {
         assert!(
             !launcher.contains(obsolete),

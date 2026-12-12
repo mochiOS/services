@@ -69,10 +69,22 @@ impl Token {
 /// Called only by the trusted launcher after catalog verification. No public
 /// request can issue a token from arbitrary manifest or digest text.
 pub(crate) fn issue(catalog: &Catalog, prepared: &[u8]) -> Result<Option<Token>, Error> {
+    issue_with(catalog, || Sha256::digest(prepared).into())
+}
+
+pub(crate) fn issue_measured(catalog: &Catalog, digest: &[u8; 32]) -> Result<Option<Token>, Error> {
+    issue_with(catalog, || *digest)
+}
+
+fn issue_with(
+    catalog: &Catalog,
+    measure: impl FnOnce() -> [u8; 32],
+) -> Result<Option<Token>, Error> {
     let sets = catalog.resource_sets();
     if sets.is_empty() {
         return Ok(None);
     }
+    let image = measure();
     let mutex = REGISTRY.get().ok_or_else(|| error(-11))?;
     let mut registry = mutex.lock().map_err(|_| error(-5))?;
     if registry.grants.len() >= 256
@@ -97,7 +109,7 @@ pub(crate) fn issue(catalog: &Catalog, prepared: &[u8]) -> Result<Option<Token>,
         id,
         Grant {
             identity: catalog.identity().clone(),
-            image: Sha256::digest(prepared).into(),
+            image,
             sets,
             executable_owner: catalog.executable_owner(),
         },

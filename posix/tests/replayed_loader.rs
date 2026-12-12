@@ -9,6 +9,9 @@ use mochios_posix_client::{
 };
 use std::{cell::RefCell, collections::BTreeMap};
 thread_local! {static IMAGES:RefCell<(u32,BTreeMap<u32,Vec<u8>>)>=RefCell::new((1,BTreeMap::new()));}
+thread_local! {
+    static HINT: std::cell::Cell<Option<(u32, usize)>> = const { std::cell::Cell::new(None) };
+}
 struct Memory;
 fn image(bytes: &[u8]) -> u32 {
     IMAGES.with_borrow_mut(|s| {
@@ -68,6 +71,12 @@ unsafe impl Backend for Memory {
         IMAGES.with_borrow_mut(|s| {
             assert!(s.1.remove(&h).is_some());
         });
+    }
+    fn capture_length_hint_for(&self, h: u32) -> Option<usize> {
+        HINT.with(|hint| hint.take().map(|(handle, n)| {
+            assert_eq!(handle, h);
+            n
+        }))
     }
     fn read_at(&self, h: u32, b: &mut [u8], at: usize) -> Result<usize, i32> {
         IMAGES.with_borrow(|s| {
@@ -137,10 +146,42 @@ fn replay_reconstructs_the_exact_common_loader_output_and_reclaims_handles() {
         .unwrap();
     replay.finish().unwrap();
     assert_eq!(result.bytes, expected);
+    let before = IMAGES.with_borrow(|s| s.0);
+    let replay = Replay::new(&Memory, &record).unwrap();
+    let mut owner = Preparation::default();
+    let measured = replay.measure(&mut owner, Default::default()).unwrap();
+    assert_eq!(measured.bytes, expected);
+    assert_eq!(measured.loaded_objects, result.loaded_objects);
+    assert_eq!(IMAGES.with_borrow(|s| s.0), before);
+    assert!(matches!(replay.measure(&mut owner, Default::default()), Err(EINVAL)));
+
+    recorded.entropy(&mut [0; 8]).unwrap();
+    recorded.with_bytes(|bytes| {
+        let replay = Replay::new(&Memory, bytes).unwrap();
+        assert!(matches!(
+            replay.measure(&mut Preparation::default(), Default::default()),
+            Err(EACCES)
+        ));
+    });
     drop(first);
     drop(second);
     Memory::close(root);
     IMAGES.with_borrow(|s| assert!(s.1.is_empty()));
+}
+#[test]
+fn recorded_size_hints_neither_truncate_nor_extend_the_source() {
+    for size in [0, 1, 511, 512, 513, usize::MAX] {
+        let root = image(&elf());
+        HINT.with(|hint| hint.set(Some((root, size))));
+        let recorded = Recording::new(Memory, Environment::default()).unwrap();
+        let mut owner = Preparation::default();
+        let prepared = owner
+            .prepare(&recorded, root, Environment::default(), Default::default())
+            .unwrap();
+        assert_eq!(prepared.source, elf());
+        assert!(HINT.with(|hint| hint.get().is_none()));
+        Memory::close(root);
+    }
 }
 #[test]
 fn root_library_paths_entropy_order_and_trailing_operations_are_not_trusted() {

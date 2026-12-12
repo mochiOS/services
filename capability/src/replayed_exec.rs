@@ -98,17 +98,10 @@ fn authorize_impl(
     })?;
     let mechanisms = app_image::Mechanisms(&catalog);
     let reader = replay::Replay::new(&mechanisms, &record).map_err(app_image::status)?;
-    let root = app_image::readonly(reader.root())?;
     let mut preparation = Preparation::default();
-    let prepared = preparation
-        .prepare(
-            &reader,
-            root.handle(),
-            reader.environment(),
-            credentials.into(),
-        )
+    let prepared = reader
+        .measure(&mut preparation, credentials.into())
         .map_err(app_image::status)?;
-    reader.finish().map_err(app_image::status)?;
     let digest: [u8; 32] = Sha256::digest(prepared.bytes).into();
     if &digest != expected {
         return Err(denied());
@@ -138,7 +131,7 @@ fn authorize_impl(
             revision,
             &catalog,
             source,
-            prepared.bytes,
+            &digest,
             prepared.loaded_objects,
             prepared
                 .executable
@@ -153,7 +146,7 @@ fn authorize_impl(
         }
     }
     if resources {
-        crate::resource_tokens::issue(&catalog, prepared.bytes)
+        crate::resource_tokens::issue_measured(&catalog, &digest)
     } else {
         Ok(None)
     }

@@ -4,7 +4,6 @@ use crate::image_catalog::Catalog;
 use mochi_user_platform as p;
 use mochios_posix_client::{loaded_objects, pie::Pie};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -34,7 +33,7 @@ pub(crate) fn publish(
     revision: u64,
     catalog: &Catalog,
     source: &[u8],
-    output: &[u8],
+    digest: &[u8; 32],
     loaded: &[u8],
     bias: u64,
     owner_uid: u32,
@@ -67,7 +66,7 @@ pub(crate) fn publish(
     }
     let (name, version) = catalog.diagnostic_package();
     let body = json!({"schema_version":1, "image_revision":revision,
-        "native_image_sha256":hex(&Sha256::digest(output)),
+        "native_image_sha256":hex(digest),
         "package_id":catalog.identity().package_id,
         "package_name":name, "package_version":version,
         "owner_uid":owner_uid,

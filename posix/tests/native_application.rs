@@ -162,13 +162,14 @@ mod resolver {
         pub identity: ApplicationIdentity,
         pub manifest_digest: [u8; 32],
     }
-    pub(crate) fn authorize_spawn_image(
+    pub(crate) fn authorize_image_digest(
         _: u64,
         _: &str,
         _: &ApplicationIdentity,
         _: &[String],
         _: mochi_user_platform::service::ExecutionClass,
-        _: &[u8],
+        _: &[u8; 32],
+        _: &str,
     ) -> Result<(), mochi_user_platform::syscall::SysError> {
         panic!("metadata tests must not authorize native images")
     }
@@ -190,7 +191,7 @@ mod persistent_grant {
 }
 
 mod image_diagnostics {
-    pub(crate) fn publish(_: u32, _: u64, _: &crate::image_catalog::Catalog, _: &[u8], _: &[u8], _: &[u8], _: u64, _: u32) -> Result<(), mochi_user_platform::syscall::SysError> {
+    pub(crate) fn publish(_: u32, _: u64, _: &crate::image_catalog::Catalog, _: &[u8], _: &[u8; 32], _: &[u8], _: u64, _: u32) -> Result<(), mochi_user_platform::syscall::SysError> {
         panic!("metadata tests must not publish native process observations")
     }
 }
