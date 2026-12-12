@@ -32,19 +32,19 @@ fn kernel_launch_no_longer_constructs_a_posix_process_environment() {
         .split("pub fn process_create_syscall(")
         .nth(1)
         .unwrap();
-    assert!(native.contains("ImageLaunch::Created(startup)"));
+    assert!(native.contains("ImageLaunch::Created(startup, digest)"));
 }
 
 #[test]
 fn production_newlib_parser_accepts_the_empty_native_entry_page() {
     let source = include_str!("../../../user/crates/newlib-runtime/src/lib.rs");
     let start = source.find("unsafe fn parse_stack(").unwrap();
-    let end = source[start..].find("unsafe fn call_init_array(").unwrap() + start;
+    let end = source[start..].find("\n}").unwrap() + start + 2;
+    let view = source.find("struct StackView {").unwrap();
+    let view_end = source[view..].find("\n}").unwrap() + view + 2;
     let mut program = String::from(
         r#"
 use core::{ptr,ffi::c_char};
-struct StackView { argc:usize,argv:*mut *mut c_char,envp:*mut *mut c_char,
-    stack_top:usize,executable:*const c_char,resource_policy:u64,upcall_stack:usize,initial_heap:usize }
 mod mochios_posix_client { pub mod process_image {
     pub const AT_RESOURCE_POLICY:u64=0x6d000001;
     pub const AT_UPCALL_STACK:u64=0x6d000002;
@@ -52,6 +52,7 @@ mod mochios_posix_client { pub mod process_image {
 } }
 "#,
     );
+    program.push_str(&source[view..view_end]);
     program.push_str(&source[start..end]);
     program.push_str(
         r#"
@@ -62,6 +63,8 @@ fn main(){
     assert!(unsafe{stack.argv.read()}.is_null());
     assert!(unsafe{stack.envp.read()}.is_null());
     assert!(stack.executable.is_null());
+    assert_eq!(stack.auxiliary_count,0);
+    assert_eq!(stack.auxiliary,unsafe {sp.add(3)});
     assert_eq!((stack.resource_policy,stack.upcall_stack,stack.initial_heap),(0,0,0));
     assert_eq!(stack.stack_top,sp as usize);
 }

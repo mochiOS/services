@@ -48,6 +48,7 @@ use status::Error;
 const MEMORY_ACCESS_READ:u64=1;
 const MEMORY_ACCESS_WRITE:u64=2;
 thread_local! {
+    static CODE:Cell<usize>=const {Cell::new(0)};
     static MAPS:Cell<usize>=const {Cell::new(0)};
     static RECORDS:RefCell<Vec<(u64,u64,u64,bool,bool,Vec<u8>)>>=const{RefCell::new(Vec::new())};
     static FAIL_AT:Cell<usize>=const{Cell::new(0)};
@@ -59,6 +60,15 @@ impl ExecMeasurement {
     fn load<T>(&mut self,body:impl FnOnce()->T)->T {body()}
 }
 mod task {
+    pub mod process {
+        #[derive(Clone,Copy)]
+        pub enum ApplicationProvenance { BuiltIn, VerifiedPackage, Development }
+        pub struct ApplicationIdentity(pub [u8;32],pub ApplicationProvenance);
+        impl ApplicationIdentity {
+            pub fn provenance(&self)->ApplicationProvenance {self.1}
+            pub fn subject_key_id(&self)->&[u8;32] {&self.0}
+        }
+    }
     pub struct MemoryRegion {pub start:u64,pub length:u64}
     impl MemoryRegion {
         pub fn anonymous(start:u64,length:u64,access:u64,offset:u64)->Self {
@@ -68,7 +78,13 @@ mod task {
 }
 mod mem {pub mod paging {
     pub struct TableEdit<'a>{pub table:u64,pub owner:core::marker::PhantomData<&'a mut ()>}
-    impl TableEdit<'_>{pub fn map_segment(&mut self,address:u64,filesz:u64,memsz:u64,data:&[u8],write:bool,exec:bool)->Result<(),crate::Kernel>{
+    impl TableEdit<'_>{
+    pub fn map_verified_code(&mut self,address:u64,memsz:u64,data:&[u8],signer:&[u8;32],builtin:bool)->Result<(),crate::Kernel>{
+        assert_eq!(*signer,if builtin {[0;32]} else {[1;32]});
+        crate::CODE.set(if builtin {1} else {2});
+        self.map_segment(address,data.len() as u64,memsz,data,false,true)
+    }
+    pub fn map_segment(&mut self,address:u64,filesz:u64,memsz:u64,data:&[u8],write:bool,exec:bool)->Result<(),crate::Kernel>{
         map_and_copy_segment_to(self.table,address,filesz,memsz,data,write,exec)
     }}
     pub fn map_and_copy_segment_to(table:u64,address:u64,filesz:u64,memsz:u64,data:&[u8],write:bool,exec:bool)->Result<(),crate::Kernel> {
@@ -93,7 +109,7 @@ fn valid()->[u8;8192] {
     data
 }
 fn reject(data:&[u8]) {
-    MAPS.set(0);assert_eq!(image::map_elf_image(data, &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement).err(),Some(Error::InvalidFormat));
+    MAPS.set(0);assert_eq!(image::map_elf_image(data, &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement,None).err(),Some(Error::InvalidFormat));
     assert_eq!(MAPS.get(),0,"invalid ELF must not mutate any page table");
 }
 fn metadata(data: &[u8], address: u64, expected_maps: usize, private: bool) {
@@ -101,7 +117,7 @@ fn metadata(data: &[u8], address: u64, expected_maps: usize, private: bool) {
     MAPS.set(0);
     MAPPING_ERROR.set(None);
     FAIL_AT.set(0);
-    let layout = image::map_elf_image(data, &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement).unwrap();
+    let layout = image::map_elf_image(data, &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement,None).unwrap();
     assert_eq!(layout.phdr_vaddr, address);
     assert_eq!(MAPS.get(), expected_maps);
     let start = u64::from_le_bytes(data[32..40].try_into().unwrap()) as usize;
@@ -186,7 +202,7 @@ fn metadata_cases() {
         FAIL_AT.set(failing);
         MAPPING_ERROR.set(Some(Kernel::Memory(result::Memory::OutOfMemory)));
         assert_eq!(
-            image::map_elf_image(&data, &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement).err(),
+            image::map_elf_image(&data, &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement,None).err(),
             Some(Error::ResourceUnavailable)
         );
         assert_eq!(MAPS.get(), failing);
@@ -195,6 +211,26 @@ fn metadata_cases() {
     FAIL_AT.set(0);
 }
 fn main() {
+    use task::process::{ApplicationIdentity,ApplicationProvenance::*};
+    let map = |data:&[u8], id:Option<&ApplicationIdentity>| {
+        CODE.set(0); MAPS.set(0);
+        image::map_elf_image(data, &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement,id).unwrap();
+        CODE.get()
+    };
+    let mut rx=valid();put32(&mut rx,68,5);
+    let builtin = ApplicationIdentity([0;32],BuiltIn);
+    assert_eq!(map(&rx,Some(&builtin)),1);
+    assert_eq!(map(&rx,Some(&ApplicationIdentity([1;32],VerifiedPackage))),2);
+    assert_eq!(map(&rx,None),0);
+    assert_eq!(map(&rx,Some(&ApplicationIdentity([1;32],BuiltIn))),0);
+    assert_eq!(map(&rx,Some(&ApplicationIdentity([0;32],VerifiedPackage))),0);
+    assert_eq!(map(&rx,Some(&ApplicationIdentity([0;32],Development))),0);
+    assert_eq!(map(&rx,Some(&ApplicationIdentity([1;32],Development))),0);
+    assert_eq!(map(&valid(),Some(&builtin)),0);
+    let mut partial=rx;put64(&mut partial,64+32,4095);
+    assert_eq!(map(&partial,Some(&builtin)),0);
+    let mut overlap=rx;put64(&mut overlap,120+16,0x400000);put32(&mut overlap,120+4,4);
+    assert_eq!(map(&overlap,Some(&builtin)),0);
     let data=valid();for len in [0,4,63,64,119,175] {reject(&data[..len]);}
     for (offset,value) in [(24,0),(24,0x500000),(32,u64::MAX),(32,u64::MAX-55),
         (64+8,u64::MAX),(64+16,0x1000),(64+16,0x800000000000),(64+40,4095),
@@ -210,9 +246,9 @@ fn main() {
     for (failure,expected) in [(Kernel::Memory(result::Memory::OutOfMemory),Error::ResourceUnavailable),
         (Kernel::Memory(result::Memory::InvalidAddress),Error::InvalidAddress),(Kernel::InvalidParam,Error::InvalidArgument)] {
         MAPS.set(0);MAPPING_ERROR.set(Some(failure));
-        assert_eq!(image::map_elf_image(&valid(), &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement).err(),Some(expected));assert_eq!(MAPS.get(),1);
+        assert_eq!(image::map_elf_image(&valid(), &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement,None).err(),Some(expected));assert_eq!(MAPS.get(),1);
     }
-    MAPPING_ERROR.set(None);MAPS.set(0);let layout=image::map_elf_image(&valid(), &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement).unwrap();
+    MAPPING_ERROR.set(None);MAPS.set(0);let layout=image::map_elf_image(&valid(), &mut mem::paging::TableEdit{table:17,owner:core::marker::PhantomData}, &mut ExecMeasurement,None).unwrap();
     assert_eq!((layout.entry,layout.phdr_vaddr,layout.phentsize,layout.phnum),(0x400000,0x400040,56,2));
     assert_eq!(MAPS.get(),2);assert_eq!(layout.deferred_zero_regions.len(),1);
     assert_eq!((layout.deferred_zero_regions[0].start,layout.deferred_zero_regions[0].length),(0x501000,4096));

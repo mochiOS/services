@@ -80,7 +80,9 @@ fn main(){
         let length=input("名前\0two".as_bytes());assert_eq!(read(identity,length).unwrap(),["名前","two"]);
     }
     let length=input(b"first\0\0\xff");assert_eq!(read(true,length).unwrap(),["first"]);error(false,length,Error::InvalidArgument);
-    let length=input(b"one\0two\0three");assert_eq!(read_nul_identity_fields(42,length,2).unwrap(),["one","two"]);
+    let length=input(b"one\0two\0three");
+    assert_eq!(read_nul_identity_fields(42,length,2),Err(Error::InvalidArgument));
+    assert_eq!(read_nul_identity_fields(42,length,3).unwrap(),["one","two","three"]);
     input(b"unused");FAIL_AFTER.set(Some(0));assert!(read_nul_identity_fields(0,1024,7).unwrap().is_empty());assert_eq!(FAIL_AFTER.get(),Some(0));FAIL_AFTER.set(None);assert_eq!(COPIES.get(),0);
     FAIL_AFTER.set(Some(0));assert!(read_nul_caps_from_user(99,0).unwrap().is_empty());assert_eq!(FAIL_AFTER.get(),Some(0));FAIL_AFTER.set(None);assert_eq!(COPIES.get(),0);
     for (pointer,length) in [(0,1),(42,1025),(42,u64::MAX)] {

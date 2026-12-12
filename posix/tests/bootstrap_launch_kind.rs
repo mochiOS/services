@@ -20,7 +20,7 @@ fn launch_kind_is_explicit_and_preserves_the_native_startup_image() {
     let mut bytes = [0; process_image::HEADER_LEN + 16];
     let length = process_image::encode(0, &[0; 16], &[], &mut bytes).unwrap();
     let startup = process_image::decode(&bytes[..length]).unwrap();
-    let created = ImageLaunch::Created(startup);
+    let created = ImageLaunch::Created(startup, [1; 32]);
     assert!(!created.is_bootstrap());
     assert_eq!(created.startup(), Some(startup));
     assert!(ImageLaunch::Bootstrap(None).is_bootstrap());
@@ -50,7 +50,7 @@ fn runtime_creation_cannot_select_bootstrap_by_label_identity_or_privilege() {
         .next()
         .unwrap();
     assert!(bootstrap.contains("ImageLaunch::Bootstrap"));
-    assert!(created.contains("ImageLaunch::Created(startup)"));
+    assert!(created.contains("ImageLaunch::Created(startup, digest)"));
     let loader = source
         .split("fn exec_with_data(")
         .nth(1)

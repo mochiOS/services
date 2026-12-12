@@ -29,8 +29,7 @@ fn user_placement_preserves_kernel_ranges_and_supervisor_references() {
     // Execute the actual admission walker against owned, aligned tables.
     // Hardware descriptors and SMAP are the only platform substitutions.
     let mut program = r#"
-extern crate self as x86_64;
-pub mod structures {pub mod paging {pub use crate::mem::paging::PageTableFlags;}}
+mod arch {pub mod memory {pub mod paging {pub use crate::mem::paging::PageTableFlags;}}}
 #[macro_export]macro_rules! debug{($($arg:tt)*)=>{{}}}
 #[derive(Debug,PartialEq,Eq)]pub enum Memory{InvalidAddress,NotMapped,PermissionDenied,AlreadyMapped,OutOfMemory}
 #[derive(Debug,PartialEq,Eq)]pub enum Kernel{Memory(Memory)}

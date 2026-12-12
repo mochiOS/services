@@ -58,6 +58,10 @@ fn retained_image_revisions_advance_only_on_commit_and_never_wrap() {
         r#"extern crate self as mnu_abi;
 #[path={:?}]mod abi;pub use abi::*;
 mod task {{
+ mod authority_transition {{
+    use std::sync::atomic::{{AtomicU64,Ordering}};
+    {}
+ }}
  #[derive(Debug,Clone,Copy)]pub struct ProcessId(u64);
  impl ProcessId{{pub fn as_u64(self)->u64{{self.0}}}}
  pub mod process {{
@@ -65,6 +69,11 @@ mod task {{
  use std::sync::{{Arc,atomic::{{AtomicU8,AtomicU64,Ordering}}}};
 "#,
         root.join("core/crates/abi/src/lib.rs"),
+        probe::between(
+            include_str!("../../../core/src/task/authority_transition.rs"),
+            "const FROZEN:",
+            "pub(crate) struct Mutation(",
+        ),
     );
     program.push_str(probe::between(
         process,

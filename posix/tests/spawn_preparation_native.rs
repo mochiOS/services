@@ -39,6 +39,7 @@ thread_local! {
     static STAGE:Cell<u8>=const {Cell::new(0)};
     static DESTROYS:Cell<usize>=const {Cell::new(0)};
     static MAPS:Cell<usize>=const {Cell::new(0)};
+    static IMAGE_DIGEST:Cell<[u8;32]>=const {Cell::new([0;32])};
     static PROCESSES:Cell<usize>=const {Cell::new(0)};
     static CLOSES:Cell<usize>=const {Cell::new(0)};
     static FREES:Cell<usize>=const {Cell::new(0)};
@@ -59,8 +60,8 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
 type CapabilitySet=();type KernelAuthoritySet=();
 struct InheritedHandleGrant;struct InheritedValueSpec;struct ExecMeasurement;
 struct Sha256;impl Sha256 {fn digest(_:&[u8])->[u8;32]{[0;32]}}
-enum ImageLaunch<'a>{Bootstrap(Option<&'a ()>),Created(&'a ())}
-impl ImageLaunch<'_>{fn is_bootstrap(&self)->bool{matches!(self,Self::Bootstrap(_))}fn startup(&self)->Option<()>{match self {Self::Bootstrap(value)=>value.copied(),Self::Created(_)=>Some(())}}}
+enum ImageLaunch<'a>{Bootstrap(Option<&'a ()>),Created(&'a (),[u8;32])}
+impl ImageLaunch<'_>{fn is_bootstrap(&self)->bool{matches!(self,Self::Bootstrap(_))}fn startup(&self)->Option<()>{match self {Self::Bootstrap(value)=>value.copied(),Self::Created(_,_)=>Some(())}}}
 struct ElfImageLayout {entry:u64,phdr_vaddr:u64,phentsize:u64,phnum:u64,deferred_zero_regions:Vec<task::MemoryRegion>}
 fn next_aslr_seed(_:&str)->u64 {0}
 fn aslr_offset_pages(_:u64,_:u64)->u64 {0}
@@ -70,7 +71,7 @@ fn claim_init_pid(id:u64)->bool{assert_eq!(id,7);STAGE.get()!=7}
 fn release_init_pid(id:u64)->bool{assert_eq!(id,7);RELEASES.set(RELEASES.get()+1);true}
 fn install_inherited_handles(_:&mut task::Process,_:&[InheritedHandleGrant])->Result<(),Error>{if STAGE.get()==12{Err(Error::AccessDenied)}else{Ok(())}}
 fn install_inherited_values(_:&mut task::Process,_:&[InheritedValueSpec])->Result<(),Error>{if STAGE.get()==13{Err(Error::AlreadyExists)}else{Ok(())}}
-fn map_elf_image(_:&[u8],edit:&mut mem::paging::TableEdit<'_>,_:&mut ExecMeasurement)->Result<ElfImageLayout,Error>{
+fn map_elf_image(_:&[u8],edit:&mut mem::paging::TableEdit<'_>,_:&mut ExecMeasurement,_:Option<&()>)->Result<ElfImageLayout,Error>{
     assert_eq!(edit.table(),17);if STAGE.get()==2 {return Err(Error::InvalidArgument);}
     Ok(ElfImageLayout{entry:0x400000,phdr_vaddr:0x400040,phentsize:56,phnum:1,deferred_zero_regions:Vec::new()})
 }
@@ -122,7 +123,7 @@ mod task {
             if crate::STAGE.get()==14{Err(crate::Error::ResourceUnavailable)}else{Ok(Self)}
         }
         pub fn id(&self)->Id{Id}pub fn name(&self)->&str{"name"}
-        pub fn set_image_digest(&mut self,_:[u8;32]){}pub fn set_application_identity(&mut self,_:()){}
+        pub fn set_image_digest(&mut self,value:[u8;32]){crate::IMAGE_DIGEST.set(value);}pub fn set_application_identity(&mut self,_:()){}
         pub fn set_foreground(&mut self,_:bool){}pub fn set_capabilities_for_exec(&mut self,_:()){}
         pub fn set_kernel_authorities_for_exec(&mut self,_:()){}pub fn set_page_table(&mut self,table:u64){assert_eq!(table,17);}
         pub fn set_memory_regions(&mut self,_:Vec<MemoryRegion>){}pub fn set_stack_bottom(&mut self,_:u64){}
@@ -156,26 +157,27 @@ fn main(){
             (4,Error::ResourceUnavailable),(5,Error::ResourceUnavailable),(8,Error::ResourceUnavailable),
             (9,Error::ResourceUnavailable),(10,Error::ResourceUnavailable),(12,Error::AccessDenied),
             (13,Error::AlreadyExists),(14,Error::ResourceUnavailable)] {
-            reset(stage);let launch=if native{ImageLaunch::Created(&())}else{ImageLaunch::Bootstrap(None)};
+            reset(stage);let launch=if native{ImageLaunch::Created(&(),[7;32])}else{ImageLaunch::Bootstrap(None)};
             assert_eq!(exec_with_data(request(launch),&mut ExecMeasurement),error.into_raw());
             assert_eq!(DESTROYS.get(),usize::from(stage!=1));assert_eq!(PROCESSES.get(),0);
             assert_eq!(CLOSES.get(),usize::from(native&&matches!(stage,8|9|10)));
             assert_eq!(RELEASES.get(),usize::from(!native&&matches!(stage,8|9|10)));
             assert_eq!(FREES.get(),usize::from(stage==10));
         }
-        {reset(0);let launch=if native{ImageLaunch::Created(&())}else{ImageLaunch::Bootstrap(None)};
+        {reset(0);IMAGE_DIGEST.set([99;32]);let launch=if native{ImageLaunch::Created(&(),[7;32])}else{ImageLaunch::Bootstrap(None)};
             assert_eq!(exec_with_data(request(launch),&mut ExecMeasurement),if native{91}else{7});
             assert_eq!(DESTROYS.get(),0);assert_eq!(PROCESSES.get(),1);assert_eq!(CLOSES.get(),0);assert_eq!(RELEASES.get(),0);assert_eq!(FREES.get(),0);
+            assert_eq!(IMAGE_DIGEST.get(),if native{[7;32]}else{[0;32]});
             // Only the two stack mapping operations are implicit. User heaps
             // must be requested explicitly through native VM APIs.
             assert_eq!(MAPS.get(),2);
         }
     }
-    reset(6);assert_eq!(exec_with_data(request(ImageLaunch::Created(&())),&mut ExecMeasurement),Error::NotReady.into_raw());assert_eq!(DESTROYS.get(),1);assert_eq!(PROCESSES.get(),0);assert_eq!(CLOSES.get(),0);
+    reset(6);assert_eq!(exec_with_data(request(ImageLaunch::Created(&(),[7;32])),&mut ExecMeasurement),Error::NotReady.into_raw());assert_eq!(DESTROYS.get(),1);assert_eq!(PROCESSES.get(),0);assert_eq!(CLOSES.get(),0);
     reset(7);assert_eq!(exec_with_data(request(ImageLaunch::Bootstrap(None)),&mut ExecMeasurement),Error::AlreadyExists.into_raw());assert_eq!(DESTROYS.get(),1);assert_eq!(PROCESSES.get(),0);assert_eq!(RELEASES.get(),0);
     reset(0);assert_eq!(exec_with_data(request(ImageLaunch::Bootstrap(Some(&()))),&mut ExecMeasurement),7);assert_eq!(PROCESSES.get(),1);assert_eq!(CLOSES.get(),0);
     reset(0);FAIL_NEXT.set(true);
-    let result=exec_with_data(request(ImageLaunch::Created(&())),&mut ExecMeasurement);
+    let result=exec_with_data(request(ImageLaunch::Created(&(),[7;32])),&mut ExecMeasurement);
     assert!(!FAIL_NEXT.get());assert_eq!(result,Error::ResourceUnavailable.into_raw());assert_eq!(DESTROYS.get(),0);assert_eq!(MAPS.get(),0);assert_eq!(PROCESSES.get(),0);
 }
 "#,

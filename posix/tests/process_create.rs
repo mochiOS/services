@@ -526,7 +526,7 @@ fn creation_backend_retains_before_publication_and_never_weakens_grants() {
         "read_all(image_handle",
         "authorization.executable_digest",
         "export_inherited_handles(Some(owner), &specs)",
-        "ImageLaunch::Created(startup)",
+        "ImageLaunch::Created(startup, digest)",
     ] {
         let required: String = required.split_whitespace().collect();
         assert!(
