@@ -60,7 +60,9 @@ pub(crate) fn run() -> ! {
     let mut event = [0u8; EVENT_BUFFER_LEN];
 
     loop {
-        match platform::ipc::try_wait(&mut event) {
+        let received = platform::ipc::try_wait(&mut event);
+        let idle = received.is_err();
+        match received {
             Ok(raw) => {
                 let sender = raw >> 32;
                 let length = raw as u32 as usize;
@@ -99,9 +101,14 @@ pub(crate) fn run() -> ! {
             Err(_) => {}
         }
 
-        let now = platform::time::ticks().unwrap_or_default();
-        instances.retain_mut(|instance| update_instance(instance, &mut host, now));
-        platform::thread::yield_now();
+        if !instances.is_empty() {
+            let now = platform::time::ticks().unwrap_or_default();
+            instances.retain_mut(|instance| update_instance(instance, &mut host, now));
+        }
+        // Keep polling live surfaces, but don't spin between deadlines.
+        if idle && platform::thread::sleep_milliseconds(1).is_err() {
+            platform::thread::yield_now();
+        }
     }
 }
 

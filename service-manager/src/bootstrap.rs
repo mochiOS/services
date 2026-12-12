@@ -1427,7 +1427,11 @@ fn resident(
                 Err(error)
                     if error.native_error() == Some(mochi_user_syscall::NativeError::NotReady) =>
                 {
-                    platform::thread::yield_now();
+                    // Periodic supervision still needs a wakeup without IPC.
+                    // A yield alone continuously polls the mailbox and clock.
+                    if platform::thread::sleep_milliseconds(1).is_err() {
+                        platform::thread::yield_now();
+                    }
                     continue;
                 }
                 Err(_) => {
