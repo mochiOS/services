@@ -186,8 +186,8 @@ fn authorize_input(
             environment,
         } => {
             code = crate::executable_tokens::acquire(token, &before)?;
-            _reservation = registry.reserve_image(sender, code.bytes.len() as u64)?;
-            (code.root()?, Source::Captured(&code, environment))
+            _reservation = registry.reserve_image(sender, code.len() as u64)?;
+            (code.root(), Source::Captured(&code, environment))
         }
     };
     let original_digest = Sha256::digest(source).into();
@@ -228,7 +228,7 @@ fn authorize_input(
             mechanisms = app_image::Mechanisms(&catalog, Some(pool));
             direct_owner.measure_captured(
                 &mechanisms,
-                &pool.bytes,
+                pool.libraries.bytes(),
                 source,
                 environment,
                 credentials.into(),
@@ -249,7 +249,7 @@ fn authorize_input(
                 None
             })
         }
-        Source::Captured(..) => {
+        Source::Captured(pool, _) => {
             let process = process_image::Process {
                 image: prepared.executable,
                 identity: credentials.into(),
@@ -268,8 +268,12 @@ fn authorize_input(
             Authorized::Linked(Linked {
                 image: app_image::readonly(prepared.bytes)?,
                 metadata: app_image::readonly(&metadata)?,
-                resources: crate::resource_tokens::issue_measured(&catalog, &digest)?
-                    .ok_or_else(denied)?,
+                resources: crate::resource_tokens::issue_linked(
+                    &catalog,
+                    &digest,
+                    &pool.libraries,
+                )?
+                .ok_or_else(denied)?,
             })
         }
     };

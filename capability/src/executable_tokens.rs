@@ -13,37 +13,30 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
 };
+use crate::captured_libraries::Libraries;
 type Error = p::syscall::SysError;
 const TOKEN_RIGHTS: u64 = mnu_abi::HANDLE_RIGHT_DUPLICATE | mnu_abi::HANDLE_RIGHT_TRANSFER;
 const IMAGE_RIGHTS: u64 = mnu_abi::HANDLE_RIGHT_READ | mnu_abi::HANDLE_RIGHT_TRANSFER;
 const CODE_NAMESPACE: u64 = 1 << 62;
 const MAX_BYTES: usize = 256 * 1024 * 1024;
-struct Captured {
-    path: String,
-    range: core::ops::Range<usize>,
-}
-/// The broker owns the only copy. After SELECT, neither handles nor
-/// mutable slices to this pool escape. A launch pins it without a lock.
+const MAX_LIVE_BYTES: usize = 512 * 1024 * 1024;
+/// Each grant owns its original executable. Only the immutable data for
+/// matching signed libraries may be inherited from the measured parent.
 pub(crate) struct Code {
-    pub(crate) bytes: Vec<u8>,
-    inputs: Vec<Captured>,
+    root: Vec<u8>,
+    pub(crate) libraries: Arc<Libraries>,
 }
 impl Code {
-    pub(crate) fn root(&self) -> Result<&[u8], Error> {
-        self.inputs
-            .first()
-            .and_then(|input| self.bytes.get(input.range.clone()))
-            .ok_or_else(|| error(-2))
+    pub(crate) fn root(&self) -> &[u8] {
+        &self.root
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.root.len() + self.libraries.bytes().len()
     }
 }
 impl app_image::Libraries for Code {
     fn get(&self, path: &[u8]) -> Option<&[u8]> {
-        let input = self
-            .inputs
-            .iter()
-            .skip(1)
-            .find(|input| input.path.as_bytes() == path)?;
-        self.bytes.get(input.range.clone())
+        self.libraries.get(path)
     }
 }
 struct Grant {
@@ -90,7 +83,7 @@ fn select(
     if p::capability::check_thread(sender, "process.spawn")? != 1 {
         return Err(error(-13));
     }
-    let (owner, path) = crate::resource_tokens::executable_owner(sender, attached)?;
+    let (owner, path, parent) = crate::resource_tokens::executable_owner(sender, attached)?;
     let (provider, entry) = if request.alias.is_empty() {
         let binary = p::package::executables::own(&owner.manifest, &path, request.name)
             .ok_or_else(|| error(-13))?;
@@ -122,7 +115,7 @@ fn select(
         }
     }
     let catalog = Catalog::resolve(provider, &entry, |id| load(state, id))?;
-    let declarations = catalog.code_inputs();
+    let mut declarations = catalog.code_inputs();
     let mut total = 0usize;
     for (_, size, _) in &declarations {
         let size = usize::try_from(*size).map_err(|_| error(-7))?;
@@ -136,38 +129,38 @@ fn select(
     }
     // Check the budget before filesystem I/O. This broker admits requests serially; no
     // registry lock is held while contacting POSIX/filesystem services.
-    {
+    let spare = {
         let registry = REGISTRY
             .get()
             .ok_or_else(|| error(-5))?
             .lock()
             .map_err(|_| error(-5))?;
-        if registry.grants.len() >= 64
-            || registry
-                .grants
-                .values()
-                .map(|g| g.code.bytes.len())
-                .sum::<usize>()
-                + total
-                > 512 * 1024 * 1024
-        {
+        let used = registry
+            .grants
+            .values()
+            .map(|g| g.code.len())
+            .sum::<usize>();
+        if registry.grants.len() >= 64 || used + total > MAX_LIVE_BYTES {
             return Err(error(-28));
         }
+        MAX_LIVE_BYTES - used - total
+    };
+    let candidate = crate::resource_tokens::parent_libraries(parent, spare)?;
+    if declarations.is_empty() {
+        return Err(error(-13));
     }
-    let mut inputs = Vec::new();
-    let mut pool = Vec::new();
-    pool.try_reserve_exact(total).map_err(|_| error(-12))?;
-    for (index, (path, size, digest)) in declarations.into_iter().enumerate() {
-        let start = pool.len();
-        crate::resource_tokens::read_code(&path, size as usize, index == 0, &mut pool)?;
-        if <[u8; 32]>::from(Sha256::digest(&pool[start..])) != digest {
-            return Err(error(-13));
-        }
-        inputs.push(Captured {
-            path,
-            range: start..pool.len(),
-        });
+    let (root_path, size, digest) = declarations.remove(0);
+    let mut root = Vec::new();
+    crate::resource_tokens::read_code(&root_path, size as usize, true, Some(&mut root))?;
+    if <[u8; 32]>::from(Sha256::digest(&root)) != digest {
+        return Err(error(-13));
     }
+    let libraries = Libraries::capture(
+        declarations,
+        total - size as usize,
+        candidate,
+        |path, size, bytes| crate::resource_tokens::read_code(path, size, false, bytes),
+    )?;
     let after = p::execution_peer::capture(sender)?;
     if peer.context != after.context || peer.image != after.image {
         return Err(error(-13));
@@ -182,10 +175,10 @@ fn select(
         || registry
             .grants
             .values()
-            .map(|g| g.code.bytes.len())
+            .map(|g| g.code.len())
             .sum::<usize>()
             + total
-            > 512 * 1024 * 1024
+            > MAX_LIVE_BYTES
     {
         return Err(error(-28));
     }
@@ -199,10 +192,7 @@ fn select(
         Grant {
             identity: owner.identity,
             caller_image: peer.image.digest,
-            code: Arc::new(Code {
-                inputs,
-                bytes: pool,
-            }),
+            code: Arc::new(Code { root, libraries }),
         },
     );
     Ok(ObjectHandleAttachment {
@@ -225,7 +215,7 @@ pub(crate) fn request(
     let before = p::execution_peer::capture(sender)?;
     let code = acquire(token, &before)?;
     let bytes = if request.operation == wire::ROOT {
-        code.root()?
+        code.root()
     } else {
         app_image::Libraries::get(&*code, request.name.as_bytes()).ok_or_else(|| error(-2))?
     };

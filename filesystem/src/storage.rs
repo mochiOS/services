@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
 
@@ -33,8 +34,23 @@ impl<E: fmt::Display> fmt::Display for PartitionIoError<E> {
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for PartitionIoError<E> {}
 
+const HOT_SECTORS: usize = 32;
+type Sector = (u64, [u8; SECTOR_BYTES]);
+
+struct State<D> {
+    device: D,
+    sectors: Option<VecDeque<Sector>>,
+}
+impl<D> State<D> {
+    fn invalidate(&mut self) {
+        if let Some(sectors) = &mut self.sectors {
+            sectors.clear();
+        }
+    }
+}
+
 pub struct PartitionIo<D> {
-    device: Mutex<D>,
+    state: Mutex<State<D>>,
     first_lba: u64,
     sector_count: u64,
 }
@@ -42,7 +58,23 @@ pub struct PartitionIo<D> {
 impl<D> PartitionIo<D> {
     pub const fn new(device: D, first_lba: u64, sector_count: u64) -> Self {
         Self {
-            device: Mutex::new(device),
+            state: Mutex::new(State {
+                device,
+                sectors: None,
+            }),
+            first_lba,
+            sector_count,
+        }
+    }
+
+    /// For a mounted volume whose writes all pass through this instance.
+    /// Retain up to 16 KiB of small reads between writes. Raw disk views and
+    /// partitions with independent writers must use the uncached constructor.
+    pub fn for_exclusive_mount(device: D, first_lba: u64, sector_count: u64) -> Self {
+        let mut sectors = VecDeque::new();
+        let sectors = sectors.try_reserve_exact(HOT_SECTORS).ok().map(|_| sectors);
+        Self {
+            state: Mutex::new(State { device, sectors }),
             first_lba,
             sector_count,
         }
@@ -63,8 +95,40 @@ impl<D: SectorDevice> PartitionIo<D> {
         if destination.is_empty() {
             return Ok(());
         }
-        let mut device = self.device.lock().map_err(|_| PartitionIoError::Poisoned)?;
-        transfer_read(&mut *device, self.first_lba, offset, destination)
+        let mut state = self.state.lock().map_err(|_| PartitionIoError::Poisoned)?;
+        let start = (offset % SECTOR_BYTES as u64) as usize;
+        if destination.len() <= SECTOR_BYTES - start
+            && let State {
+                device,
+                sectors: Some(sectors),
+            } = &mut *state
+        {
+            let lba = self
+                .first_lba
+                .checked_add(offset / SECTOR_BYTES as u64)
+                .ok_or(PartitionIoError::OffsetOverflow)?;
+            let span = start..start + destination.len();
+            if let Some((_, data)) = sectors.iter().find(|(key, _)| *key == lba) {
+                destination.copy_from_slice(&data[span]);
+                return Ok(());
+            }
+            let mut data = [0u8; SECTOR_BYTES];
+            if let Err(error) = device.read_sectors(lba, &mut data) {
+                sectors.clear();
+                return Err(PartitionIoError::Device(error));
+            }
+            destination.copy_from_slice(&data[span]);
+            if sectors.len() == HOT_SECTORS {
+                sectors.pop_front();
+            }
+            sectors.push_back((lba, data));
+            return Ok(());
+        }
+        let result = transfer_read(&mut state.device, self.first_lba, offset, destination);
+        if result.is_err() {
+            state.invalidate();
+        }
+        result
     }
 
     pub fn write(&self, offset: u64, source: &[u8]) -> Result<(), PartitionIoError<D::Error>> {
@@ -72,16 +136,17 @@ impl<D: SectorDevice> PartitionIo<D> {
         if source.is_empty() {
             return Ok(());
         }
-        let mut device = self.device.lock().map_err(|_| PartitionIoError::Poisoned)?;
-        transfer_write(&mut *device, self.first_lba, offset, source)
+        let mut state = self.state.lock().map_err(|_| PartitionIoError::Poisoned)?;
+        // Invalidate before any I/O. A failed write may have changed a prefix.
+        // Partial-sector writes always take their original bytes from the device.
+        state.invalidate();
+        transfer_write(&mut state.device, self.first_lba, offset, source)
     }
 
     pub fn flush(&self) -> Result<(), PartitionIoError<D::Error>> {
-        self.device
-            .lock()
-            .map_err(|_| PartitionIoError::Poisoned)?
-            .flush()
-            .map_err(PartitionIoError::Device)
+        let mut state = self.state.lock().map_err(|_| PartitionIoError::Poisoned)?;
+        state.invalidate();
+        state.device.flush().map_err(PartitionIoError::Device)
     }
 
     fn check_range(&self, offset: u64, length: usize) -> Result<(), PartitionIoError<D::Error>> {
@@ -213,6 +278,115 @@ mod tests {
         }
     }
 
+    struct CountingDisk {
+        disk: MemoryDisk,
+        reads: usize,
+        fail_read: bool,
+        fail_after_write: bool,
+    }
+    impl CountingDisk {
+        fn new() -> Self {
+            Self {
+                disk: MemoryDisk(vec![7; SECTOR_BYTES * (HOT_SECTORS + 4)]),
+                reads: 0,
+                fail_read: false,
+                fail_after_write: false,
+            }
+        }
+    }
+    impl SectorDevice for CountingDisk {
+        type Error = &'static str;
+        fn read_sectors(&mut self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            self.reads += 1;
+            if self.fail_read {
+                return Err("read");
+            }
+            self.disk.read_sectors(lba, bytes)
+        }
+        fn write_sectors(&mut self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.disk.write_sectors(lba, bytes)?;
+            if self.fail_after_write {
+                return Err("write");
+            }
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mount_coalesces_subsector_reads_but_not_raw_device_queries() {
+        let io = PartitionIo::for_exclusive_mount(CountingDisk::new(), 1, 2);
+        let mut byte = [0];
+        for offset in [0, 1, 123, 511] {
+            io.read(offset, &mut byte).unwrap();
+            assert_eq!(byte, [7]);
+        }
+        assert_eq!(io.state.lock().unwrap().device.reads, 1);
+        io.read(510, &mut [0; 4]).unwrap();
+        assert_eq!(io.state.lock().unwrap().device.reads, 2);
+        assert!(io.read(1023, &mut [0; 2]).is_err());
+        let raw = PartitionIo::new(CountingDisk::new(), 1, 2);
+        raw.read(0, &mut byte).unwrap();
+        raw.read(0, &mut byte).unwrap();
+        assert_eq!(raw.state.lock().unwrap().device.reads, 2);
+    }
+
+    #[test]
+    fn partial_writes_read_fresh_sectors_and_flush_invalidates() {
+        let io = PartitionIo::for_exclusive_mount(CountingDisk::new(), 1, 2);
+        io.read(510, &mut [0; 2]).unwrap();
+        io.read(512, &mut [0; 2]).unwrap();
+        io.write(511, &[1, 2]).unwrap();
+        assert_eq!(io.state.lock().unwrap().device.reads, 4);
+        let mut pair = [0; 2];
+        io.read(510, &mut pair).unwrap();
+        assert_eq!(pair, [7, 1]);
+        io.read(512, &mut pair).unwrap();
+        assert_eq!(pair, [2, 7]);
+        io.flush().unwrap();
+        io.read(512, &mut pair).unwrap();
+        assert_eq!(io.state.lock().unwrap().device.reads, 7);
+    }
+
+    #[test]
+    fn device_error_does_not_leave_stale_or_partial_sectors() {
+        let io = PartitionIo::for_exclusive_mount(CountingDisk::new(), 0, 2);
+        let mut byte = [0];
+        io.read(0, &mut byte).unwrap();
+        io.state.lock().unwrap().device.fail_after_write = true;
+        assert_eq!(
+            io.write(0, &[3; SECTOR_BYTES]),
+            Err(PartitionIoError::Device("write"))
+        );
+        io.read(0, &mut byte).unwrap();
+        assert_eq!(byte, [3]);
+        io.state.lock().unwrap().device.fail_read = true;
+        assert!(io.read(512, &mut byte).is_err());
+        assert!(io.read(0, &mut byte).is_err());
+        io.state.lock().unwrap().device.fail_read = false;
+        io.read(512, &mut byte).unwrap();
+        assert_eq!(byte, [7]);
+    }
+
+    #[test]
+    fn mounted_read_storage_is_bounded_and_partition_local() {
+        let io = PartitionIo::for_exclusive_mount(CountingDisk::new(), 0, HOT_SECTORS as u64 + 1);
+        for i in 0..=HOT_SECTORS {
+            io.read((i * SECTOR_BYTES) as u64, &mut [0]).unwrap();
+        }
+        assert_eq!(
+            io.state.lock().unwrap().sectors.as_ref().unwrap().len(),
+            HOT_SECTORS
+        );
+        io.read(0, &mut [0]).unwrap();
+        assert_eq!(io.state.lock().unwrap().device.reads, HOT_SECTORS + 2);
+        let second = PartitionIo::for_exclusive_mount(CountingDisk::new(), 0, 2);
+        second.read(0, &mut [0]).unwrap();
+        assert_eq!(second.state.lock().unwrap().device.reads, 1);
+    }
+
     #[test]
     fn unaligned_io_is_scoped_to_the_partition() {
         let mut bytes = vec![0xa5; SECTOR_BYTES * 6];
@@ -224,7 +398,7 @@ mod tests {
         io.read(510, &mut result).unwrap();
         assert_eq!(result, [1, 2, 3, 4]);
 
-        let disk = io.device.into_inner().unwrap();
+        let disk = io.state.into_inner().unwrap().device;
         assert!(disk.0[..SECTOR_BYTES].iter().all(|byte| *byte == 0xa5));
         assert!(disk.0[SECTOR_BYTES * 5..].iter().all(|byte| *byte == 0xa5));
     }

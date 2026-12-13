@@ -6,6 +6,8 @@ mod app_image;
 #[path = "../../capability/src/image_catalog.rs"]
 mod image_catalog;
 #[allow(dead_code)]
+#[path = "../../capability/src/captured_libraries.rs"]
+mod captured_libraries;
 #[path = "../../capability/src/resource_tokens.rs"]
 mod resource_tokens;
 #[allow(dead_code)]

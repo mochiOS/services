@@ -13,6 +13,7 @@ mod app_image;
 mod native_app;
 mod image_diagnostics;
 mod image_catalog;
+mod captured_libraries;
 mod resource_tokens;
 mod executable_tokens;
 mod native_bootstrap;

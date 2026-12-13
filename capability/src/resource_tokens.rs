@@ -1,6 +1,7 @@
 //! Startup-scoped resource authority. Text is never a grant, and a token is
 //! useful only to the measured code and publisher for which it was issued.
 use crate::{
+    captured_libraries::{self, Binding, Libraries},
     image_catalog::{Catalog, ResourceSet},
     resolver::ApplicationIdentity,
 };
@@ -10,7 +11,7 @@ use p::capability::resources as wire;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 type Error = p::syscall::SysError;
 const RIGHTS: u64 = mnu_abi::HANDLE_RIGHT_DUPLICATE | mnu_abi::HANDLE_RIGHT_TRANSFER;
@@ -18,6 +19,7 @@ struct Grant {
     identity: ApplicationIdentity,
     image: [u8; 32],
     sets: Vec<ResourceSet>,
+    libraries: Option<Arc<Libraries>>,
     executable_owner: Option<(crate::resolver::VerifiedManifest, String)>,
 }
 struct Registry {
@@ -69,15 +71,24 @@ impl Token {
 /// Called only by the trusted launcher after catalog verification. No public
 /// request can issue a token from arbitrary manifest or digest text.
 pub(crate) fn issue(catalog: &Catalog, prepared: &[u8]) -> Result<Option<Token>, Error> {
-    issue_with(catalog, || Sha256::digest(prepared).into())
+    issue_with(catalog, None, || Sha256::digest(prepared).into())
 }
 
 pub(crate) fn issue_measured(catalog: &Catalog, digest: &[u8; 32]) -> Result<Option<Token>, Error> {
-    issue_with(catalog, || *digest)
+    issue_with(catalog, None, || *digest)
+}
+
+pub(crate) fn issue_linked(
+    catalog: &Catalog,
+    digest: &[u8; 32],
+    libraries: &Arc<Libraries>,
+) -> Result<Option<Token>, Error> {
+    issue_with(catalog, Some(libraries), || *digest)
 }
 
 fn issue_with(
     catalog: &Catalog,
+    libraries: Option<&Arc<Libraries>>,
     measure: impl FnOnce() -> [u8; 32],
 ) -> Result<Option<Token>, Error> {
     let sets = catalog.resource_sets();
@@ -85,6 +96,21 @@ fn issue_with(
         return Ok(None);
     }
     let image = measure();
+    let executable_owner = catalog.executable_owner();
+    // Retain no library bytes in leaf processes. The native last-reference
+    // notification releases the parent's snapshot together with its grant.
+    let libraries = libraries
+        .filter(|pool| {
+            pool.shareable()
+                && executable_owner
+                    .as_ref()
+                    .and_then(|(owner, path)| owner.manifest.binary(path))
+                    .is_some_and(|binary| {
+                        !binary.executable_dependencies.is_empty()
+                            || !binary.executable_exports.is_empty()
+                    })
+        })
+        .cloned();
     let mutex = REGISTRY.get().ok_or_else(|| error(-11))?;
     let mut registry = mutex.lock().map_err(|_| error(-5))?;
     if registry.grants.len() >= 256
@@ -111,7 +137,8 @@ fn issue_with(
             identity: catalog.identity().clone(),
             image,
             sets,
-            executable_owner: catalog.executable_owner(),
+            executable_owner,
+            libraries,
         },
     );
     Ok(Some(Token { handle, endpoint }))
@@ -149,7 +176,7 @@ pub(crate) fn matches_identity(
 pub(crate) fn executable_owner(
     sender: u64,
     attached: &p::ipc::IpcObjectHandles,
-) -> Result<(crate::resolver::VerifiedManifest, String), Error> {
+) -> Result<(crate::resolver::VerifiedManifest, String, u64), Error> {
     if !attached.is_user_delivery() || attached.count != 1 {
         return Err(error(-13));
     }
@@ -168,7 +195,24 @@ pub(crate) fn executable_owner(
     if !matches(grant, &peer.context, &peer.image) {
         return Err(error(-13));
     }
-    grant.executable_owner.clone().ok_or_else(|| error(-13))
+    let (manifest, path) = grant.executable_owner.clone().ok_or_else(|| error(-13))?;
+    Ok((manifest, path, id))
+}
+
+/// Called only with the authenticated grant ID from executable_owner. The
+/// service serializes SELECT requests. Never hold this lock during file I/O.
+pub(crate) fn parent_libraries(parent: u64, spare: usize) -> Result<Option<Arc<Libraries>>, Error> {
+    let mut registry = REGISTRY
+        .get()
+        .ok_or_else(|| error(-13))?
+        .lock()
+        .map_err(|_| error(-5))?;
+    captured_libraries::fit(
+        registry.grants.values_mut().map(|g| &mut g.libraries),
+        spare,
+    );
+    let grant = registry.grants.get(&parent).ok_or_else(|| error(-13))?;
+    Ok(grant.libraries.clone())
 }
 
 /// Receiver-only native release is the sole authority to retire a grant.
@@ -238,7 +282,8 @@ pub(crate) fn request(
         }
         let bytes = read_asset(&file.path, limit).map_err(|error| {
             let _ = p::logger::write_status_fmt(format_args!(
-                "capability.service: resource capture failed raw={}\n", error.raw()
+                "capability.service: resource capture failed raw={}\n",
+                error.raw()
             ));
             error
         })?;
@@ -259,7 +304,8 @@ pub(crate) fn request(
     }
     let ram = crate::app_image::readonly(&tree).map_err(|error| {
         let _ = p::logger::write_status_fmt(format_args!(
-            "capability.service: resource backing failed raw={}\n", error.raw()
+            "capability.service: resource backing failed raw={}\n",
+            error.raw()
         ));
         error
     })?;
@@ -271,9 +317,11 @@ pub(crate) fn request(
             },
             tree.len(),
         )
-    }).map_err(|error| {
+    })
+    .map_err(|error| {
         let _ = p::logger::write_status_fmt(format_args!(
-            "capability.service: resource directory import failed raw={}\n", error.raw()
+            "capability.service: resource directory import failed raw={}\n",
+            error.raw()
         ));
         error
     })?;
@@ -313,13 +361,23 @@ pub(crate) fn request(
 /// symlinks at every step and nonregular final objects before any data read.
 pub(crate) fn read_asset(path: &str, limit: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    read_with_mode(path, limit, 0, &mut bytes)?;
+    read_with_mode(path, limit, 0, Some(&mut bytes))?;
     Ok(bytes)
 }
-pub(crate) fn read_code(path: &str, limit: usize, executable: bool, bytes: &mut Vec<u8>) -> Result<(), Error> {
+pub(crate) fn read_code(
+    path: &str,
+    limit: usize,
+    executable: bool,
+    bytes: Option<&mut Vec<u8>>,
+) -> Result<Option<Binding>, Error> {
     read_with_mode(path, limit, if executable { 0o555 } else { 0o444 }, bytes)
 }
-fn read_with_mode(path: &str, limit: usize, required_mode: u32, bytes: &mut Vec<u8>) -> Result<(), Error> {
+fn read_with_mode(
+    path: &str,
+    limit: usize,
+    required_mode: u32,
+    bytes: Option<&mut Vec<u8>>,
+) -> Result<Option<Binding>, Error> {
     use mochios_posix_protocol as flags;
     struct Reference(u32);
     impl Drop for Reference {
@@ -367,6 +425,18 @@ fn read_with_mode(path: &str, limit: usize, required_mode: u32, bytes: &mut Vec<
     {
         return Err(error(-13));
     }
+    // Query the volume of the exact retained file, never the mount of a
+    // second path lookup. Missing volume metadata disables reuse only.
+    let binding = if required_mode == 0o444 && path.starts_with("/system/libraries/") {
+        crate::persistent_grant::with_client(|client| client.volume_status(file))
+            .ok()
+            .and_then(|volume| Binding::new(path, status, volume))
+    } else {
+        None
+    };
+    let Some(bytes) = bytes else {
+        return Ok(binding);
+    };
     let start = bytes.len();
     bytes.try_reserve_exact(limit).map_err(|_| error(-12))?;
     bytes.resize(start + limit, 0);
@@ -387,7 +457,7 @@ fn read_with_mode(path: &str, limit: usize, required_mode: u32, bytes: &mut Vec<
         return Err(error(-13));
     }
     drop(owner);
-    Ok(())
+    Ok(binding)
 }
 
 #[cfg(test)]
@@ -403,6 +473,7 @@ mod tests {
             },
             image: [3; 32],
             sets: Vec::new(),
+            libraries: None,
             executable_owner: None,
         }
     }

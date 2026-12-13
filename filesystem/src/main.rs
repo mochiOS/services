@@ -27,7 +27,11 @@ fn main() {
             platform::process::exit(1);
         }
     };
-    let partition = Arc::new(PartitionIo::new(MochiDisk::new(0), first_lba, sector_count));
+    // Data is mounted once. Its ext4 reader, writer and flush path share
+    // this instance, and mounted disks cannot be reserved for raw writes.
+    let partition = Arc::new(PartitionIo::for_exclusive_mount(
+        MochiDisk::new(0), first_lba, sector_count,
+    ));
     let storage = Ext4Storage::new(partition.clone());
     let fs = match Ext4::load_with_writer(Box::new(storage.clone()), Some(Box::new(storage))) {
         Ok(fs) => fs,
