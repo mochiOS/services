@@ -268,6 +268,31 @@ fn transcript_environment_and_event_budgets_fail_closed() {
 }
 
 #[test]
+fn transcript_growth_preserves_exactly_the_initialized_events() {
+    let rec = Recording::new(Memory, Environment::default()).unwrap();
+    let root = elf();
+    let path = b"/approved/lib.so";
+    let dep = Source::Dependency { needed: b"lib.so", path };
+    let payload = b"library";
+    const EVENTS: usize = 4097;
+    rec.validate_captured(Source::Root, &root).unwrap();
+    for _ in 0..EVENTS {
+        rec.validate_captured(dep, payload).unwrap();
+    }
+    rec.with_bytes(|record| {
+        let event_size = 16 + path.len() + payload.len();
+        assert_eq!(record.len(), 20 + 16 + root.len() + EVENTS * event_size);
+        let replay = Replay::new(&Memory, record).unwrap();
+        replay.validate_captured(Source::Root, &root).unwrap();
+        for _ in 0..EVENTS {
+            assert_eq!(replay.replay_dependency(path).unwrap(), Some(payload.as_slice()));
+            replay.validate_captured(dep, payload).unwrap();
+        }
+        replay.finish().unwrap();
+    });
+}
+
+#[test]
 fn dependency_snapshots_are_bound_to_path_order_and_authenticated_bytes() {
     let path = b"/approved/lib.so";
     let dep = Source::Dependency { needed: b"lib.so", path };

@@ -2,6 +2,28 @@ extern crate alloc;
 use mnu_abi::status::Error as NativeError;
 
 #[test]
+fn shared_transfers_touch_only_the_requested_bytes_across_pages() {
+    const SIZE: usize = 3 * 4096 - 5;
+    let memory = shared_memory::SharedMemory::new_resizable(SIZE as u64, 3).unwrap();
+    let input: Vec<u8> = (0..SIZE + 8).map(|i| (i % 251) as u8).collect();
+    let mut expected = vec![0; SIZE];
+    for (start, size) in [(0, 4096), (3, 0), (4095, 1), (4093, 8), (13, SIZE - 13)] {
+        let src = &input[3..3 + size];
+        assert_eq!(memory.write_at(start as u64, src), Ok(size));
+        expected[start..start + size].copy_from_slice(src);
+        let mut read = vec![0xa5; SIZE + 11];
+        assert_eq!(memory.read_at(start as u64, &mut read[5..5 + size]), Ok(size));
+        assert_eq!(&read[5..5 + size], src);
+        assert!(read[..5].iter().chain(&read[5 + size..]).all(|&b| b == 0xa5));
+        read.fill(0xa5);
+        assert_eq!(memory.read_at(0, &mut read[1..]), Ok(SIZE));
+        assert_eq!(&read[1..1 + SIZE], &expected);
+        assert_eq!(read[0], 0xa5);
+        assert!(read[1 + SIZE..].iter().all(|&b| b == 0xa5));
+    }
+}
+
+#[test]
 fn observing_sparse_backing_residency_does_not_materialize_a_page() {
     let memory = shared_memory::SharedMemory::new_resizable(8192, 2).unwrap();
     assert!(!memory.page_is_resident(0));
