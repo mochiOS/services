@@ -312,12 +312,14 @@ pub(crate) fn request(
 /// Walk canonical components through explicit directory references. Reject
 /// symlinks at every step and nonregular final objects before any data read.
 pub(crate) fn read_asset(path: &str, limit: usize) -> Result<Vec<u8>, Error> {
-    read_with_mode(path, limit, 0)
+    let mut bytes = Vec::new();
+    read_with_mode(path, limit, 0, &mut bytes)?;
+    Ok(bytes)
 }
-pub(crate) fn read_code(path: &str, limit: usize, executable: bool) -> Result<Vec<u8>, Error> {
-    read_with_mode(path, limit, if executable { 0o555 } else { 0o444 })
+pub(crate) fn read_code(path: &str, limit: usize, executable: bool, bytes: &mut Vec<u8>) -> Result<(), Error> {
+    read_with_mode(path, limit, if executable { 0o555 } else { 0o444 }, bytes)
 }
-fn read_with_mode(path: &str, limit: usize, required_mode: u32) -> Result<Vec<u8>, Error> {
+fn read_with_mode(path: &str, limit: usize, required_mode: u32, bytes: &mut Vec<u8>) -> Result<(), Error> {
     use mochios_posix_protocol as flags;
     struct Reference(u32);
     impl Drop for Reference {
@@ -365,9 +367,10 @@ fn read_with_mode(path: &str, limit: usize, required_mode: u32) -> Result<Vec<u8
     {
         return Err(error(-13));
     }
-    let mut bytes = Vec::new();
+    let start = bytes.len();
     bytes.try_reserve_exact(limit).map_err(|_| error(-12))?;
-    bytes.resize(limit, 0);
+    bytes.resize(start + limit, 0);
+    let bytes = &mut bytes[start..];
     let mut offset = 0;
     while offset < limit {
         let end = limit.min(offset + mnu_abi::provider::MAX_SHARED_READ_LEN);
@@ -384,7 +387,7 @@ fn read_with_mode(path: &str, limit: usize, required_mode: u32) -> Result<Vec<u8
         return Err(error(-13));
     }
     drop(owner);
-    Ok(bytes)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -27,7 +27,8 @@ pub(crate) fn remote(error: ClientError<Error>) -> i32 {
 pub(crate) fn capture(handle: u32) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     let mut chunk = Vec::new();
-    chunk.try_reserve_exact(mnu_abi::provider::MAX_SHARED_READ_LEN)
+    chunk
+        .try_reserve_exact(mnu_abi::provider::MAX_SHARED_READ_LEN)
         .map_err(|_| status(errno::ENOMEM))?;
     chunk.resize(mnu_abi::provider::MAX_SHARED_READ_LEN, 0);
     loop {
@@ -53,12 +54,7 @@ pub(crate) fn capture(handle: u32) -> Result<Vec<u8>, Error> {
 }
 
 pub(crate) fn readonly(bytes: &[u8]) -> Result<p::memory_object::MemoryObject, Error> {
-    readonly_rights(bytes, mochios_posix_protocol::CHECK_EXECUTABLE_RIGHTS)
-}
-pub(crate) fn readonly_duplicable(bytes: &[u8]) -> Result<p::memory_object::MemoryObject, Error> {
-    readonly_rights(bytes, mochios_posix_protocol::CHECK_EXECUTABLE_RIGHTS | mnu_abi::HANDLE_RIGHT_DUPLICATE)
-}
-fn readonly_rights(bytes: &[u8], rights: u64) -> Result<p::memory_object::MemoryObject, Error> {
+    let rights = mochios_posix_protocol::CHECK_EXECUTABLE_RIGHTS;
     let image = p::memory_object::MemoryObject::create_resizable(bytes.len() as u64)?;
     let mut written = 0;
     while written < bytes.len() {
@@ -68,17 +64,17 @@ fn readonly_rights(bytes: &[u8], rights: u64) -> Result<p::memory_object::Memory
         }
         written += count;
     }
-    let read = p::handle::duplicate(
-        image.handle(),
-        rights,
-    )?;
+    let read = p::handle::duplicate(image.handle(), rights)?;
     // Only the attenuated reference survives. Native creation captures it again
     // and verifies the approved output digest before installing any mappings.
     drop(image);
     Ok(unsafe { p::memory_object::MemoryObject::from_owned_handle(read) })
 }
 
-pub(crate) struct Mechanisms<'a>(pub(crate) &'a Catalog);
+pub(crate) trait Libraries {
+    fn get(&self, path: &[u8]) -> Option<&[u8]>;
+}
+pub(crate) struct Mechanisms<'a>(pub(crate) &'a Catalog, pub(crate) Option<&'a dyn Libraries>);
 unsafe extern "C" {
     fn malloc(length: usize) -> *mut c_void;
     fn free(pointer: *mut c_void);
@@ -101,11 +97,29 @@ unsafe impl Backend for Mechanisms<'_> {
     fn read_at(&self, image: u32, output: &mut [u8], offset: usize) -> Result<usize, i32> {
         p::handle::read_at(image, output, offset as u64).map_err(native)
     }
-    fn open_library(&self, _: &[u8]) -> Result<ObjectHandleAttachment<u32>, i32> {
-        Err(errno::EACCES)
+    fn replay_dependency(&self, path: &[u8]) -> Result<Option<&[u8]>, i32> {
+        self.1
+            .map(|pool| pool.get(path).ok_or(errno::ENOENT))
+            .transpose()
     }
-    fn validate_library(&self, _: ObjectHandleAttachment<u32>) -> Result<(), i32> {
-        Err(errno::EACCES)
+    fn open_library(&self, path: &[u8]) -> Result<ObjectHandleAttachment<u32>, i32> {
+        // PT_INTERP uses the handle-based reader. Resolve only in the same
+        // sealed pool, never by opening a file under the broker's authority.
+        let pool = self.1.ok_or(errno::EACCES)?;
+        let bytes = pool.get(path).ok_or(errno::ENOENT)?;
+        Ok(ObjectHandleAttachment {
+            handle: readonly(bytes).map_err(native)?.into_handle(),
+            rights: mochios_posix_protocol::CHECK_EXECUTABLE_RIGHTS,
+        })
+    }
+    fn validate_library(&self, file: ObjectHandleAttachment<u32>) -> Result<(), i32> {
+        if self.1.is_none()
+            || file.handle == 0
+            || file.rights != mochios_posix_protocol::CHECK_EXECUTABLE_RIGHTS
+        {
+            return Err(errno::EACCES);
+        }
+        Ok(())
     }
     fn validate_captured(&self, source: Source<'_>, bytes: &[u8]) -> Result<(), i32> {
         self.0.validate(source, bytes).map_err(native)

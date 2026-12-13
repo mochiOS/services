@@ -319,3 +319,38 @@ fn dependency_snapshots_are_bound_to_path_order_and_authenticated_bytes() {
     assert_eq!(bad.validate_captured(dep, snapshot), Err(EACCES));
     assert_eq!(bad.finish(), Err(EACCES));
 }
+
+#[test]
+fn broker_link_matches_normal_loader_without_publishing_intermediate_objects() {
+    let pool = elf();
+    let root = image(&pool);
+    let mut ordinary = Preparation::default();
+    let expected = ordinary.prepare(&Memory, root, Environment::default(), Default::default()).unwrap();
+    let before = IMAGES.with_borrow(|s| s.0);
+    let mut broker = Preparation::default();
+    let linked = broker.measure_captured(
+        &Memory, &pool, &pool, Environment::default(), Default::default(),
+    ).unwrap();
+    assert_eq!(linked.bytes, expected.bytes);
+    assert_eq!(linked.executable, expected.executable);
+    assert_eq!(linked.lifecycle, expected.lifecycle);
+    assert_eq!(linked.tls, expected.tls);
+    assert_eq!(linked.indirect, expected.indirect);
+    assert_eq!(linked.loaded_objects, expected.loaded_objects);
+    assert_eq!(IMAGES.with_borrow(|s| s.0), before);
+    drop(ordinary);
+    Memory::close(root);
+    IMAGES.with_borrow(|s| assert!(s.1.is_empty()));
+}
+
+#[test]
+fn broker_link_rejects_a_changed_root_before_publishing_anything() {
+    let mut bytes = elf();
+    bytes[256] ^= 1;
+    let before = IMAGES.with_borrow(|s| s.0);
+    let mut broker = Preparation::default();
+    assert!(matches!(broker.measure_captured(
+        &Memory, &bytes, &bytes, Environment::default(), Default::default(),
+    ), Err(EACCES)));
+    assert_eq!(IMAGES.with_borrow(|s| s.0), before);
+}

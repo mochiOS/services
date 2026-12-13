@@ -59,7 +59,7 @@ pub(crate) fn create_stopped(
     authorize: impl FnOnce(&[u8]) -> Result<(), SysError>,
 ) -> Result<u32, SysError> {
     let source = crate::app_image::readonly(&bytes)?;
-    let mechanisms = crate::app_image::Mechanisms(catalog);
+    let mechanisms = crate::app_image::Mechanisms(catalog, None);
     let mut owner = Preparation::default();
     let prepared = owner
         .prepare(

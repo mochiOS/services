@@ -357,6 +357,17 @@ pub(crate) fn serve_capability_requests(mut state: CapabilityServiceState, recei
             }
             continue;
         }
+        if opcode == platform::capability::executables::LINK_OPCODE {
+            let result = crate::replayed_exec::link(
+                &state, sender, slice, &attached, &mut execution_requests,
+            );
+            close_received_handles(&attached);
+            match result {
+                Ok(linked) => linked.reply(sender),
+                Err(error) => capability_reply(sender, error_status(error)),
+            }
+            continue;
+        }
         if opcode == platform::capability::executables::OPCODE {
             let result = crate::executable_tokens::request(&state, sender, slice, &attached);
             close_received_handles(&attached);

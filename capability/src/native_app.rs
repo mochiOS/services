@@ -288,7 +288,7 @@ pub(crate) fn launch_captured(
     let client = Client::new(EndpointTransport::new(endpoint));
     let dynamic = image_preparation::needs_preparation_bytes(&bytes).map_err(app_image::status)?;
     let source = app_image::readonly(&bytes)?;
-    let mechanisms = app_image::Mechanisms(&catalog);
+    let mechanisms = app_image::Mechanisms(&catalog, None);
     let reader =
         Scoped::new(&client, scope, &mechanisms, app_image::remote).map_err(app_image::status)?;
     let mut owner = Preparation::default();

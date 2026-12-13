@@ -65,6 +65,8 @@ mod interpreter_preparation;
 mod scoped_preparation;
 #[path = "../../../user/crates/newlib-runtime/src/exec_handle.rs"]
 mod implementation;
+#[path = "support/linked_executable.rs"]
+mod linked_executable;
 #[path = "../../../user/crates/newlib-runtime/src/user_copy.rs"]
 mod user_copy;
 #[path = "support/user_copy_native.rs"]

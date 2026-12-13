@@ -1,11 +1,12 @@
-//! Authenticate original code and replay linking before measuring its output.
-//! The serialized broker reads only bounded native RAM, never caller Providers.
+//! Authorize a measured image through a common policy. Explicit code tokens
+//! use one broker-owned link. Ordinary exec retains independent replay.
 use crate::{app_image, image_catalog::Catalog};
 use mochi_user_platform as p;
 use mochi_user_syscall::{EACCES, EINVAL, SysError};
 use mochios_posix_client::{
     ObjectHandleAttachment,
-    image_preparation::{Preparation, replay},
+    image_preparation::{Environment, Preparation, replay},
+    linked_image, process_image,
 };
 use sha2::{Digest, Sha256};
 fn denied() -> SysError {
@@ -35,6 +36,78 @@ pub(crate) fn authorize_resources(
 ) -> Result<Option<crate::resource_tokens::Token>, SysError> {
     authorize_impl(state, sender, request, attached, true)
 }
+pub(crate) struct Linked {
+    image: p::memory_object::MemoryObject,
+    metadata: p::memory_object::MemoryObject,
+    resources: crate::resource_tokens::Token,
+}
+
+impl Linked {
+    pub(crate) fn reply(&self, sender: u64) {
+        let mut objects = p::ipc::IpcObjectHandles::default();
+        objects.count = 4;
+        for (i, file) in [&self.image, &self.metadata].into_iter().enumerate() {
+            objects.handles[i] = p::ipc::IpcObjectHandle {
+                handle: file.handle(),
+                reserved: 0,
+                rights: mnu_abi::HANDLE_RIGHT_READ,
+            };
+        }
+        for (i, grant) in self.resources.handles().iter().enumerate() {
+            objects.handles[i + 2] = p::ipc::IpcObjectHandle {
+                handle: grant.source,
+                reserved: 0,
+                rights: grant.rights,
+            };
+        }
+        let _ = p::ipc::reply_object_handles(sender, &0u64.to_le_bytes(), &objects);
+    }
+}
+
+enum Input<'a> {
+    Replay {
+        handle: u32,
+        length: u64,
+        expected: &'a [u8; 32],
+        resources: bool,
+    },
+    Token {
+        token: u32,
+        environment: Environment<'a>,
+        registry: &'a mut crate::execution_requests::Registry,
+    },
+}
+enum Authorized {
+    Replay(Option<crate::resource_tokens::Token>),
+    Linked(Linked),
+}
+
+pub(crate) fn link(
+    state: &crate::state::CapabilityServiceState,
+    sender: u64,
+    request: &[u8],
+    attached: &p::ipc::IpcObjectHandles,
+    registry: &mut crate::execution_requests::Registry,
+) -> Result<Linked, SysError> {
+    use p::capability::executables as wire;
+    let token = crate::executable_tokens::checked_token(attached)?;
+    let [library_path, preload, audit] =
+        wire::decode_link(request).map_err(|_| SysError::from_raw(EINVAL as i64))?;
+    let input = Input::Token {
+        token,
+        environment: Environment {
+            library_path,
+            preload,
+            audit,
+        },
+        registry,
+    };
+    match authorize_input(state, sender, wire::LINK_KEY, input)? {
+        Authorized::Linked(linked) => Ok(linked),
+        _ => Err(denied()),
+    }
+}
+
 fn authorize_impl(
     state: &crate::state::CapabilityServiceState,
     sender: u64,
@@ -48,11 +121,28 @@ fn authorize_impl(
         return Err(denied());
     }
     let object = attached.handles[0];
-    if object.handle == 0
-        || object.reserved != 0
-        || object.rights != p::handle::HANDLE_RIGHT_READ
-        || p::capability::check_thread(sender, "process.spawn")? != 1
-    {
+    if object.handle == 0 || object.reserved != 0 || object.rights != p::handle::HANDLE_RIGHT_READ {
+        return Err(denied());
+    }
+    let input = Input::Replay {
+        handle: object.handle,
+        length,
+        expected,
+        resources,
+    };
+    match authorize_input(state, sender, key, input)? {
+        Authorized::Replay(token) => Ok(token),
+        _ => Err(denied()),
+    }
+}
+
+fn authorize_input(
+    state: &crate::state::CapabilityServiceState,
+    sender: u64,
+    key: &str,
+    input: Input<'_>,
+) -> Result<Authorized, SysError> {
+    if p::capability::check_thread(sender, "process.spawn")? != 1 {
         return Err(denied());
     }
     let before = p::execution_peer::capture(sender)?;
@@ -70,8 +160,36 @@ fn authorize_impl(
             rights: p::handle::HANDLE_RIGHT_WAIT,
         })
     })?;
-    let record = crate::signed_image::capture(object.handle, length)?;
-    let source = replay::original(&record).map_err(app_image::status)?;
+    let _reservation;
+    let record;
+    let code;
+    enum Source<'a> {
+        Replay(&'a [u8], &'a [u8; 32], bool),
+        Captured(&'a crate::executable_tokens::Code, Environment<'a>),
+    }
+    let (source, mode) = match input {
+        Input::Replay {
+            handle,
+            length,
+            expected,
+            resources,
+        } => {
+            record = crate::signed_image::capture(handle, length)?;
+            (
+                replay::original(&record).map_err(app_image::status)?,
+                Source::Replay(&record, expected, resources),
+            )
+        }
+        Input::Token {
+            token,
+            registry,
+            environment,
+        } => {
+            code = crate::executable_tokens::acquire(token, &before)?;
+            _reservation = registry.reserve_image(sender, code.bytes.len() as u64)?;
+            (code.root()?, Source::Captured(&code, environment))
+        }
+    };
     let original_digest = Sha256::digest(source).into();
     let selection = crate::installed_image::select(
         &state.package_index,
@@ -96,16 +214,65 @@ fn authorize_impl(
             crate::persistent_grant::read_file,
         )
     })?;
-    let mechanisms = app_image::Mechanisms(&catalog);
-    let reader = replay::Replay::new(&mechanisms, &record).map_err(app_image::status)?;
-    let mut preparation = Preparation::default();
-    let prepared = reader
-        .measure(&mut preparation, credentials.into())
-        .map_err(app_image::status)?;
-    let digest: [u8; 32] = Sha256::digest(prepared.bytes).into();
-    if &digest != expected {
-        return Err(denied());
+    let mechanisms;
+    let reader;
+    let mut replay_owner = Preparation::default();
+    let mut direct_owner = Preparation::default();
+    let prepared = match mode {
+        Source::Replay(bytes, _, _) => {
+            mechanisms = app_image::Mechanisms(&catalog, None);
+            reader = replay::Replay::new(&mechanisms, bytes).map_err(app_image::status)?;
+            reader.measure(&mut replay_owner, credentials.into())
+        }
+        Source::Captured(pool, environment) => {
+            mechanisms = app_image::Mechanisms(&catalog, Some(pool));
+            direct_owner.measure_captured(
+                &mechanisms,
+                &pool.bytes,
+                source,
+                environment,
+                credentials.into(),
+            )
+        }
     }
+    .map_err(app_image::status)?;
+    let digest: [u8; 32] = Sha256::digest(prepared.bytes).into();
+    // Finish every fallible output allocation before publishing a permit.
+    let authorized = match mode {
+        Source::Replay(_, expected, resources) => {
+            if &digest != expected {
+                return Err(denied());
+            }
+            Authorized::Replay(if resources {
+                crate::resource_tokens::issue_measured(&catalog, &digest)?
+            } else {
+                None
+            })
+        }
+        Source::Captured(..) => {
+            let process = process_image::Process {
+                image: prepared.executable,
+                identity: credentials.into(),
+                lifecycle: prepared.lifecycle,
+                tls: prepared.tls,
+                indirect: prepared.indirect,
+                loaded_objects: prepared.loaded_objects,
+            };
+            let size = linked_image::encoded_len(process).ok_or_else(|| SysError::from_raw(-7))?;
+            let mut metadata = Vec::new();
+            metadata
+                .try_reserve_exact(size)
+                .map_err(|_| SysError::from_raw(-12))?;
+            metadata.resize(size, 0);
+            linked_image::encode(process, &mut metadata).ok_or_else(denied)?;
+            Authorized::Linked(Linked {
+                image: app_image::readonly(prepared.bytes)?,
+                metadata: app_image::readonly(&metadata)?,
+                resources: crate::resource_tokens::issue_measured(&catalog, &digest)?
+                    .ok_or_else(denied)?,
+            })
+        }
+    };
     let after = p::execution_peer::capture(sender)?;
     let current = crate::persistent_grant::with_client(|client| {
         client.process_session_info(ObjectHandleAttachment {
@@ -145,9 +312,5 @@ fn authorize_impl(
             );
         }
     }
-    if resources {
-        crate::resource_tokens::issue_measured(&catalog, &digest)
-    } else {
-        Ok(None)
-    }
+    Ok(authorized)
 }
