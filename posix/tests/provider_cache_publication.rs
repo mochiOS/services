@@ -152,6 +152,21 @@ mod interrupt {
 }
 
 mod task {
+    // The host test has ordinary stack unwinding and no thread retirement.
+    pub mod operation {
+        pub struct Scope<T>(T);
+        impl<T> Scope<T> {
+            pub fn new(value: T) -> Result<Self, mnu_abi::status::Error> {
+                Ok(Self(value))
+            }
+        }
+        impl<T> std::ops::Deref for Scope<T> {
+            type Target = T;
+            fn deref(&self) -> &T {
+                &self.0
+            }
+        }
+    }
     pub struct MemoryRegion {
         pub start: u64,
         pub length: u64,
@@ -205,15 +220,18 @@ mod syscall {
     pub const ENOMEM: u64 = (-12i64) as u64;
     pub const EIO: u64 = (-5i64) as u64;
     pub const EAGAIN: u64 = (-11i64) as u64;
-    pub mod handle {
-        pub fn provider_read_at(
+}
+mod ipc {
+    pub mod provider {
+        use crate::result::OperationError;
+        pub fn read_at(
             _: &crate::task::ProviderObject,
             offset: u64,
             output: &mut [u8],
-        ) -> Result<usize, u64> {
+        ) -> Result<usize, OperationError> {
             if let Some((start, error)) = crate::READ_FAILURE.with(|value| value.get()) {
                 if offset >= start {
-                    return Err(error);
+                    return Err(OperationError::from_wire(error));
                 }
             }
             if crate::INVALID_READ_COUNT.with(|value| value.get()) {
@@ -223,7 +241,7 @@ mod syscall {
                 let mut lower = crate::LOWER.lock().unwrap();
                 lower.reads += 1;
                 let start = usize::try_from(offset)
-                    .map_err(|_| super::EINVAL)?
+                    .map_err(|_| mnu_abi::status::Error::InvalidArgument)?
                     .min(lower.bytes.len());
                 let count = output.len().min(lower.bytes.len() - start);
                 output[..count].copy_from_slice(&lower.bytes[start..start + count]);
@@ -235,33 +253,33 @@ mod syscall {
             }
             Ok(count)
         }
-        pub fn provider_write_at(
+        pub fn write_at(
             provider: &crate::task::ProviderObject,
             offset: u64,
             input: &[u8],
-        ) -> Result<usize, u64> {
+        ) -> Result<usize, OperationError> {
             let identity = provider as *const _ as usize;
             if crate::READ_ONLY_PROVIDER.with(|value| value.get()) == Some(identity) {
-                return Err(mnu_abi::status::Error::AccessDenied.into_raw());
+                return Err(mnu_abi::status::Error::AccessDenied.into());
             }
             crate::LAST_WRITE_PROVIDER.with(|value| value.set(identity));
             crate::WRITE_CALLS.with(|value| value.set(value.get()+1));
             if crate::INVALID_WRITE_COUNT.with(|value| value.get()) {
                 return Ok(input.len() + 1);
             }
-            let start = usize::try_from(offset).map_err(|_| super::EINVAL)?;
+            let start = usize::try_from(offset).map_err(|_| mnu_abi::status::Error::InvalidArgument)?;
             let mut lower = crate::LOWER.lock().unwrap();
             let length = (start + input.len()).max(lower.bytes.len());
             lower.bytes.resize(length, 0);
             lower.bytes[start..start + input.len()].copy_from_slice(input);
             Ok(input.len())
         }
-        pub fn provider_sync(provider: &crate::task::ProviderObject) -> Result<(), u64> {
+        pub fn sync(provider: &crate::task::ProviderObject) -> Result<(), OperationError> {
             crate::LAST_SYNC_PROVIDER.with(|value| value.set(provider as *const _ as usize));
             crate::SYNC_CALLS.with(|calls| calls.set(calls.get() + 1));
             let hook = crate::SYNC_EDGE.with(|edge| edge.borrow_mut().take());
             if let Some(hook) = hook { hook(); }
-            crate::SYNC_ERROR.with(|error| error.get().map_or(Ok(()), Err))
+            crate::SYNC_ERROR.with(|error| error.get().map_or(Ok(()), Err)).map_err(OperationError::from_wire)
         }
     }
 }
@@ -301,6 +319,9 @@ mod shared_memory {
         pub fn write_at(&self, _: u64, _: &[u8]) -> Result<usize, mnu_abi::status::Error> {
             unreachable!()
         }
+        pub fn page_is_resident(&self, _: u64) -> bool {
+            false // This fixture never allocates RAM frames.
+        }
         pub fn prepare_page(&self, index: u64) -> Result<(u64, u64), mnu_abi::status::Error> {
             if index
                 .checked_mul(4096)
@@ -317,18 +338,15 @@ static FRAMES: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
 static MAPPING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static GATE_ALLOCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAIL_GATE_ALLOC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kernel {
-    Memory(result::Memory),
+macro_rules! record {
+    ($($arg:tt)*) => { let _ = format_args!($($arg)*); };
 }
-mod result {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Memory {
-        Busy,
-        InvalidAddress,
-    }
-    pub type Result<T> = core::result::Result<T, crate::Kernel>;
-}
+pub(crate) use record as warn;
+pub(crate) use record as debug;
+pub(crate) use record as info;
+#[path = "../../../core/src/result.rs"]
+mod result;
+use result::{Kernel, OperationError};
 mod frame {
     pub struct Frame(pub u64);
     impl Frame {
@@ -342,11 +360,11 @@ mod frame {
             self.0
         }
     }
-    pub fn allocate_zeroed_frame() -> Result<Frame, ()> {
+    pub fn allocate_frame() -> Result<Frame, ()> {
         if crate::FAIL_FRAME_ALLOC.with(|failure| failure.replace(false)) {
             return Err(());
         }
-        let frame = Box::into_raw(Box::new([0u8; 4096])) as u64;
+        let frame = Box::into_raw(Box::new([0xa5u8; 4096])) as u64;
         crate::FRAMES.lock().unwrap().insert(frame, 1);
         Ok(Frame(frame))
     }
@@ -709,11 +727,11 @@ fn refresh_publication_is_range_scoped_and_keeps_reservation_until_pte_cleanup()
     object.page(1).unwrap();
     let pin = object.prepare_shared_page(0).unwrap();
     let mut refresh = object.prepare_refresh(0, 4096).unwrap();
-    assert!(matches!(object.page(0), Err(vm_object::VmPageError::Operation(EXTENT_NOT_READY))));
+    assert!(matches!(object.page(0), Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::NotReady)))));
     refresh.writeback().unwrap();
     without_allocations(|| refresh.publish()).unwrap();
     assert_eq!(without_allocations(|| refresh.publish()), Err(EXTENT_INVALID_ARGUMENT));
-    assert!(matches!(object.page(1), Err(vm_object::VmPageError::Operation(EXTENT_NOT_READY))));
+    assert!(matches!(object.page(1), Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::NotReady)))));
     drop(refresh);
     assert_eq!(pin.map_to(4096, 8192, false, false), Err(mnu_abi::status::Error::NotReady));
     LOWER.lock().unwrap().bytes.fill(b'n');
@@ -802,7 +820,7 @@ fn backing_read_errors_preserve_completed_prefix_without_caching_a_false_eof() {
         let fault = object.page(1);
         READ_FAILURE.with(|value| value.set(None));
         assert_eq!(result, Err(error));
-        assert!(matches!(fault, Err(vm_object::VmPageError::Operation(value)) if value == error));
+        assert!(matches!(fault, Err(vm_object::VmPageError::Operation(value)) if value.into_raw() == error));
         assert_eq!(object.read_at(4096, &mut output[..4096]), Ok(4096));
         assert_eq!(&output[..4096], &[b'b'; 4096]);
 
@@ -1168,26 +1186,30 @@ fn shared_frame_failures_use_native_errors_and_keep_cache_ownership_retryable() 
     assert!(matches!(
         object.prepare_shared_page(0),
         Err(vm_object::VmPageError::Operation(error))
-            if error == mnu_abi::status::Error::ResourceUnavailable.into_raw()
+            if error == OperationError::Native(mnu_abi::status::Error::ResourceUnavailable)
     ));
     assert!(FRAMES.lock().unwrap().is_empty());
     assert_eq!(object.memory_generation(), generation);
 
-    PHYSICAL_OFFSET.set(None);
-    let failed = object.prepare_shared_page(0);
-    PHYSICAL_OFFSET.set(Some(0));
-    assert!(matches!(
-        failed,
-        Err(vm_object::VmPageError::Operation(EXTENT_BACKING_FAILURE))
-    ));
-    // A frame allocated before a rejected physical copy must be released.
-    assert!(FRAMES.lock().unwrap().is_empty());
+    for invalid in [None, Some(u64::MAX)] {
+        PHYSICAL_OFFSET.set(invalid);
+        let failed = object.prepare_shared_page(0);
+        PHYSICAL_OFFSET.set(Some(0));
+        assert!(matches!(
+            failed,
+            Err(vm_object::VmPageError::Operation(OperationError::Native(
+                mnu_abi::status::Error::BackingFailure
+            )))
+        ));
+        // A frame allocated before a rejected physical copy must be released.
+        assert!(FRAMES.lock().unwrap().is_empty());
+    }
 
     FAIL_FRAME_RETAIN.set(true);
     assert!(matches!(
         object.prepare_shared_page(0),
         Err(vm_object::VmPageError::Operation(error))
-            if error == mnu_abi::status::Error::ResourceUnavailable.into_raw()
+            if error == OperationError::Native(mnu_abi::status::Error::ResourceUnavailable)
     ));
     // The cache keeps its own frame, but the failed pin owns no reference.
     assert_eq!(
@@ -1200,6 +1222,14 @@ fn shared_frame_failures_use_native_errors_and_keep_cache_ownership_retryable() 
         [2]
     );
     assert_eq!(&object.page(0).unwrap()[..3], b"old");
+    let frames = FRAMES.lock().unwrap();
+    let address = *frames.keys().next().unwrap();
+    // SAFETY: the cache and pin both own this host allocation. The test
+    // serializes access and no writer is active.
+    let bytes = unsafe { &*(address as *const [u8; 4096]) };
+    assert_eq!(&bytes[..3], b"old");
+    assert!(bytes[3..].iter().all(|&b| b == 0));
+    drop(frames);
     assert_eq!(LOWER.lock().unwrap().reads, reads);
     assert_eq!(object.memory_generation(), generation);
     drop(pin);
@@ -1222,7 +1252,7 @@ fn invalid_cache_operations_fail_natively_without_lower_io_or_dirty_publication(
     assert_eq!(object.mark_page_dirty(1), Err(EXTENT_BACKING_FAILURE));
     assert!(matches!(
         object.page(u64::MAX),
-        Err(vm_object::VmPageError::Operation(EXTENT_INVALID_ARGUMENT))
+        Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::InvalidArgument)))
     ));
     assert_eq!(object.memory_generation(), generation);
     assert_eq!(LOWER.lock().unwrap().reads, reads);
@@ -1369,11 +1399,11 @@ fn reserved_backing_rejects_population_dirtying_and_both_final_install_paths() {
     for page in [0, 1] {
         assert!(matches!(
             object.page(page),
-            Err(vm_object::VmPageError::Operation(EXTENT_NOT_READY))
+            Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::NotReady)))
         ));
         assert!(matches!(
             object.prepare_shared_page(page),
-            Err(vm_object::VmPageError::Operation(EXTENT_NOT_READY))
+            Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::NotReady)))
         ));
     }
     assert_eq!(object.mark_page_dirty(0), Err(EXTENT_NOT_READY));
@@ -1432,7 +1462,7 @@ fn reservation_wins_at_lower_reply_frame_and_staged_write_admission_edges() {
             if mode == 1 {
                 assert!(matches!(
                     object.prepare_shared_page(0),
-                    Err(vm_object::VmPageError::Operation(EXTENT_NOT_READY))
+                    Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::NotReady)))
                 ));
             } else {
                 assert_eq!(object.stage_write_at(0, b"new"), Err(EXTENT_NOT_READY));
@@ -1441,7 +1471,7 @@ fn reservation_wins_at_lower_reply_frame_and_staged_write_admission_edges() {
             LOWER_EDGE.with(|edge| *edge.borrow_mut() = Some(reserve));
             assert!(matches!(
                 object.page(0),
-                Err(vm_object::VmPageError::Operation(EXTENT_NOT_READY))
+                Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::NotReady)))
             ));
         }
         assert!(held.borrow().is_some());
@@ -1591,7 +1621,7 @@ fn cache_publication_keeps_backing_reserved_through_journal_completion() {
     );
     assert!(matches!(
         alias.page(0),
-        Err(vm_object::VmPageError::Operation(EXTENT_NOT_READY))
+        Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::NotReady)))
     ));
     assert_eq!(
         alias.with_memory_generation_native(alias.memory_generation(), || panic!(
@@ -1647,7 +1677,7 @@ fn reserved_invalidation_cannot_change_epoch_or_release_publication_admission() 
         assert_eq!(prepared.publish(), Err(EXTENT_INVALID_ARGUMENT));
         assert!(matches!(
             object.page(0),
-            Err(vm_object::VmPageError::Operation(EXTENT_NOT_READY))
+            Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::NotReady)))
         ));
         drop(prepared);
         assert_eq!(
@@ -1774,11 +1804,11 @@ fn unavailable_cached_backing_cannot_lose_failure_when_original_owners_drop() {
     );
     assert!(matches!(
         alias.page(0),
-        Err(vm_object::VmPageError::Operation(EXTENT_BACKING_FAILURE))
+        Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::BackingFailure)))
     ));
     assert!(matches!(
         alias.prepare_shared_page(0),
-        Err(vm_object::VmPageError::Operation(EXTENT_BACKING_FAILURE))
+        Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::BackingFailure)))
     ));
     assert_eq!(alias.read_at(0, &mut [0; 8]), Err(EXTENT_BACKING_FAILURE));
     assert!(matches!(
@@ -1818,7 +1848,7 @@ fn unavailable_cached_backing_cannot_lose_failure_when_original_owners_drop() {
     alias.invalidate().unwrap();
     assert!(matches!(
         alias.page(0),
-        Err(vm_object::VmPageError::Operation(EXTENT_BACKING_FAILURE))
+        Err(vm_object::VmPageError::Operation(OperationError::Native(mnu_abi::status::Error::BackingFailure)))
     ));
     assert!(FRAMES.lock().unwrap().is_empty());
 }

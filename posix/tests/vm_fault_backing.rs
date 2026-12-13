@@ -123,8 +123,11 @@ fn shared_faults_check_backing_before_pinning_or_allocating_frames() {
     let body = body.split("pub fn mark_page_dirty(").next().unwrap();
     let checked = body.find("self.fault_page_with_len(page_index)?").unwrap();
     assert!(checked < body.find("PAGE_CACHE.lock()").unwrap());
-    assert!(checked < body.find("allocate_zeroed_frame()").unwrap());
-    assert!(checked < body.find("retain_shared_user_frame(").unwrap());
+    let allocated = body.find("crate::mem::frame::allocate_frame()").unwrap();
+    let copied = body.find("copy_to_frame(frame_phys, 0, bytes)").unwrap();
+    let published = body.find(".frame_phys = Some(frame_phys)").unwrap();
+    assert!(checked < allocated && allocated < copied && copied < published);
+    assert!(published < body.find("retain_shared_user_frame(").unwrap());
     let process = include_str!("../../../core/src/syscall/process.rs");
     assert!(process.contains("object.page(*page_index)"));
     assert!(process.contains("object.prepare_shared_page(*page_index)"));

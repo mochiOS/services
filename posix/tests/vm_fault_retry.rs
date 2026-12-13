@@ -79,8 +79,8 @@ mod syscall {
     );
     program.push_str(faults);
     program.push_str(r#"
-        pub(crate) fn handle_user_memory_fault(address:u64, write:bool, execute:bool)->Result<(),MemoryFault> {
-            assert_eq!(address,0x5000); assert!(write); assert!(!execute);
+        pub(crate) fn handle_user_memory_fault(address:u64, write:bool, execute:bool, was_not_present:bool)->Result<(),MemoryFault> {
+            assert_eq!(address,0x5000); assert!(write); assert!(!execute); assert!(!was_not_present);
             crate::RESOLVES.with(|count|count.set(count.get()+1));
             crate::OUTCOME.with(Cell::get)
         }

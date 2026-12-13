@@ -108,6 +108,10 @@ fn frames() -> &'static std::sync::Mutex<std::collections::BTreeMap<u64, usize>>
     FRAMES.get_or_init(Default::default)
 }
 thread_local! {
+    static RAW_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ZERO_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_RAW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LAST_FREED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PHYSICAL_OFFSET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(Some(0)) };
     static FAIL_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_RETAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -125,15 +129,27 @@ mod frame {
             self.0
         }
     }
+    pub fn allocate_frame() -> Result<Frame, ()> {
+        let frame = allocate(0xa5)?;
+        super::RAW_FRAMES.set(super::RAW_FRAMES.get() + 1);
+        super::LAST_RAW.set(frame.0);
+        Ok(frame)
+    }
     pub fn allocate_zeroed_frame() -> Result<Frame, ()> {
+        let frame = allocate(0)?;
+        super::ZERO_FRAMES.set(super::ZERO_FRAMES.get() + 1);
+        Ok(frame)
+    }
+    fn allocate(fill: u8) -> Result<Frame, ()> {
         if super::FAIL_FRAME.get() {
             return Err(());
         }
         let layout = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
-        let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
+        let pointer = unsafe { std::alloc::alloc(layout) };
         if pointer.is_null() {
             return Err(());
         }
+        unsafe { pointer.write_bytes(fill, 4096) };
         super::frames().lock().unwrap().insert(pointer as u64, 1);
         Ok(Frame(pointer as u64))
     }
@@ -155,6 +171,7 @@ mod paging {
         let references = frames.get_mut(&address).expect("double release");
         *references -= 1;
         if *references == 0 {
+            super::LAST_FREED.set(address);
             frames.remove(&address);
             unsafe {
                 std::alloc::dealloc(
@@ -164,6 +181,53 @@ mod paging {
             }
         }
     }
+}
+
+#[test]
+fn complete_first_writes_initialize_without_clearing_and_preserve_pins() {
+    let memory = shared_memory::SharedMemory::new(4 * 4096, 4).unwrap();
+    let input: Vec<u8> = (0..4 * 4096 - 2).map(|i| (i % 127) as u8).collect();
+    let (raw, zero) = (RAW_FRAMES.get(), ZERO_FRAMES.get());
+    memory.write_at(1, &input).unwrap();
+    assert_eq!(RAW_FRAMES.get() - raw, 2);
+    assert_eq!(ZERO_FRAMES.get() - zero, 2);
+    let mut output = vec![0xcc; 4 * 4096];
+    memory.read_at(0, &mut output).unwrap();
+    assert_eq!(&output[1..output.len() - 1], input.as_slice());
+    assert_eq!((output[0], output[output.len() - 1]), (0, 0));
+    let (pin, generation) = memory.prepare_page(1).unwrap();
+    FAIL_FRAME.set(true);
+    let result = memory.write_at(4096, &[0x3c; 4096]);
+    FAIL_FRAME.set(false);
+    assert_eq!(result, Ok(4096));
+    let next = memory.prepare_page(1).unwrap();
+    assert_eq!(next, (pin, generation));
+    paging::release_user_frame(next.0);
+    paging::release_user_frame(pin);
+    memory.read_at(4096, &mut output[..4096]).unwrap();
+    assert_eq!(&output[..4096], &[0x3c; 4096]);
+}
+
+#[test]
+fn failed_full_page_initialization_keeps_the_slot_empty_and_retryable() {
+    let memory = shared_memory::SharedMemory::new(4096, 1).unwrap();
+    FAIL_FRAME.set(true);
+    let result = memory.write_at(0, &[0x3b; 4096]);
+    FAIL_FRAME.set(false);
+    assert_eq!(result, Err(NativeError::ResourceUnavailable));
+    assert!(!memory.page_is_resident(0));
+    PHYSICAL_OFFSET.set(Some(u64::MAX));
+    let result = memory.write_at(0, &[0x3b; 4096]);
+    PHYSICAL_OFFSET.set(Some(0));
+    assert_eq!(result, Err(NativeError::BackingFailure));
+    assert!(!memory.page_is_resident(0));
+    assert_ne!(LAST_RAW.get(), 0);
+    assert_eq!(LAST_FREED.get(), LAST_RAW.get());
+    memory.write_at(4095, &[7]).unwrap();
+    let mut out = [0xcc; 4096];
+    memory.read_at(0, &mut out).unwrap();
+    assert!(out[..4095].iter().all(|&b| b == 0));
+    assert_eq!(out[4095], 7);
 }
 
 #[test]
