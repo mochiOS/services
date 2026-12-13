@@ -24,6 +24,37 @@ fn shared_transfers_touch_only_the_requested_bytes_across_pages() {
 }
 
 #[test]
+fn direct_first_write_only_publishes_a_complete_new_page() {
+    let memory = shared_memory::SharedMemory::new_resizable(8191, 2).unwrap();
+    assert_eq!(memory.try_write_resident_page(1, 7, 0x2003), Ok(false));
+    assert_eq!(memory.try_write_resident_page(4096, 7, 0x2003), Ok(false));
+    assert_eq!(RAW_FRAMES.get(), 0);
+    FAIL_FRAME.set(true);
+    assert_eq!(
+        memory.try_write_resident_page(0, 7, 0x2003),
+        Err(NativeError::ResourceUnavailable)
+    );
+    FAIL_FRAME.set(false);
+    assert!(!memory.page_is_resident(0));
+
+    // The second source translation misses after a prefix was initialized.
+    assert_eq!(memory.try_write_resident_page(0, 7, 0xffd), Ok(false));
+    assert_eq!(RAW_FRAMES.get(), 1);
+    assert_eq!(LAST_FREED.get(), LAST_RAW.get());
+    assert!(!memory.page_is_resident(0));
+    let mut out = [0xff; 4096];
+
+    assert_eq!(memory.try_write_resident_page(0, 7, 0x2003), Ok(true));
+    assert!(memory.page_is_resident(0));
+    let pinned = memory.retain_page(0).unwrap();
+    assert_eq!(memory.try_write_resident_page(0, 7, 0x3004), Ok(false));
+    assert_eq!((RAW_FRAMES.get(), ZERO_FRAMES.get()), (2, 0));
+    assert_eq!(memory.read_at(0, &mut out), Ok(4096));
+    assert_eq!(out, std::array::from_fn(|i| (i + 3) as u8));
+    paging::release_user_frame(pinned);
+}
+
+#[test]
 fn observing_sparse_backing_residency_does_not_materialize_a_page() {
     let memory = shared_memory::SharedMemory::new_resizable(8192, 2).unwrap();
     assert!(!memory.page_is_resident(0));
@@ -155,6 +186,20 @@ mod frame {
     }
 }
 mod paging {
+    pub fn copy_from_user_uninit(
+        table: u64,
+        src: u64,
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<(), ()> {
+        assert_eq!((table, dst.len()), (7, 4096));
+        for (i, byte) in dst.iter_mut().enumerate() {
+            if src + i as u64 == 4096 {
+                return Err(());
+            }
+            byte.write((src as usize + i) as u8);
+        }
+        Ok(())
+    }
     pub fn physical_memory_offset() -> Option<u64> {
         super::PHYSICAL_OFFSET.get()
     }

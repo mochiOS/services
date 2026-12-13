@@ -63,6 +63,8 @@ mod task {
     }
     pub struct MemoryRegion {pub start:u64,pub object:Option<Arc<Object>>}
     impl MemoryRegion {
+        pub fn allows_write_at(&self,_:u64)->bool{!DENIED.with(Cell::get)}
+        pub fn allows_execute_at(&self,_:u64)->bool{false}
         pub fn start(&self)->u64{self.start} pub fn end(&self)->Option<u64>{Some(self.start+4096)}
         pub fn backing(&self)->&Self{self} pub fn file_object(&self)->Option<&Arc<Object>>{self.object.as_ref()}
     }
@@ -70,6 +72,9 @@ mod task {
     impl Process {
         pub fn page_table(&self)->Option<u64>{ROOT.with(Cell::get)}
         pub fn memory_regions(&self)->&[MemoryRegion]{&self.regions}
+        pub fn find_memory_region(&self,address:u64)->Option<&MemoryRegion>{
+            self.regions.iter().find(|r|r.start<=address && address<r.end().unwrap())
+        }
     }
     pub fn with_process<T>(pid:u64,body:impl FnOnce(&Process)->T)->Option<T>{
         assert_eq!(pid,7);LOCKED.with(|value|assert!(!value.replace(true)));
@@ -120,6 +125,7 @@ mod mem {
     for (source, name) in [
         (process, "pub(crate) fn resolve_user_copy_on_write("),
         (syscall, "fn copy_out_of_current_root("),
+        (syscall, "fn with_readable_root<"),
         (syscall, "fn copy_into_current_root("),
         (syscall, "fn retry_usercopy<"),
         (syscall, "fn fault_in_user_range("),
@@ -135,7 +141,7 @@ struct Address;impl Address {fn as_u64(&self)->u64{0x2000}}
 macro_rules! warn {($($args:tt)*)=>{let _=format_args!($($args)*);};}
 fn leave_to_user(entered:bool){assert!(entered);LEAVES.with(|value|value.set(value.get()+1));}
 fn interrupt_cow(){
-    let is_user_mode=true;let user_page_table=Some(4096);let entered_from_user=true;
+    let is_user_mode=true;let user_page_table=&Some(4096);let entered_from_user=true;
     let faulting_addr=Address;let error_code=x86_64::structures::idt::PageFaultErrorCode;
 "#);
     // The actual interrupt path resolves through the syscall module.
@@ -152,7 +158,7 @@ pub mod process {
         pub fn is_retryable(self)->bool{self.0}
         pub fn cause(self)->mnu_abi::MemoryFaultCause{mnu_abi::MemoryFaultCause::AccessDenied}
     }
-    pub fn handle_user_memory_fault(address:u64,_:bool,_:bool)->Result<(),Fault>{
+    pub fn handle_user_memory_fault(address:u64,_:bool,_:bool,_:bool)->Result<(),Fault>{
         assert!(!crate::LOCKED.with(std::cell::Cell::get));assert_eq!(address,0x1000);
         crate::FAULTS.with(|count|count.set(count.get()+1));
         if crate::DENIED.with(std::cell::Cell::get){return Err(Fault(false));}

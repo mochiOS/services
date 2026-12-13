@@ -179,6 +179,23 @@ mod elf {
 }
 mod task {
     #[allow(dead_code)]
+    pub mod process {
+        #[derive(Clone, Copy)]
+        pub enum ApplicationProvenance {
+            BuiltIn,
+            VerifiedPackage,
+        }
+        pub struct ApplicationIdentity(pub [u8; 32], pub ApplicationProvenance);
+        impl ApplicationIdentity {
+            pub fn provenance(&self) -> ApplicationProvenance {
+                self.1
+            }
+            pub fn subject_key_id(&self) -> &[u8; 32] {
+                &self.0
+            }
+        }
+    }
+    #[allow(dead_code)]
     pub struct MemoryRegion(u64);
     impl MemoryRegion {
         pub fn anonymous(_: u64, _: u64, _: u64, _: u64) -> Self {
@@ -193,6 +210,16 @@ mod mem {
             pub owner: core::marker::PhantomData<&'a mut ()>,
         }
         impl TableEdit<'_> {
+            pub fn map_verified_code(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: &[u8],
+                _: &[u8; 32],
+                _: bool,
+            ) -> Result<(), ()> {
+                panic!("anonymous image must not use verified code")
+            }
             pub fn map_segment(
                 &mut self,
                 address: u64,
@@ -246,6 +273,7 @@ fn elf_metadata_allocation_failures_precede_page_table_mutation() {
                 owner: core::marker::PhantomData,
             },
             &mut ExecMeasurement,
+            None,
         );
         let consumed = FAIL_AFTER.with(|fail| fail.replace(None).is_none());
         assert!(consumed);
@@ -262,6 +290,7 @@ fn elf_metadata_allocation_failures_precede_page_table_mutation() {
             owner: core::marker::PhantomData,
         },
         &mut ExecMeasurement,
+        None,
     )
     .unwrap();
     assert_eq!(layout.entry, 0x400000);

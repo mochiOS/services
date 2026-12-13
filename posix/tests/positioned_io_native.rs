@@ -22,6 +22,8 @@ thread_local!{{
     static WRITE:Cell<bool>=const{{Cell::new(false)}};
     static LOCKED:Cell<bool>=const{{Cell::new(false)}};
     static FAIL_ALLOC:Cell<bool>=const{{Cell::new(false)}};
+    static DIRECT:Cell<bool>=const{{Cell::new(false)}};
+    static PAGES:Cell<usize>=const{{Cell::new(0)}};
     static ADMISSION:Cell<Option<Error>>=const{{Cell::new(None)}};
     static CACHE_ERROR:Cell<u64>=const{{Cell::new(0)}};
     static LOCK_ERROR:Cell<Option<Error>>=const{{Cell::new(None)}};
@@ -70,6 +72,14 @@ fn backend(position:u64,length:usize)->Result<usize,u64>{{
     Ok(SHORT.get().unwrap_or(length))
 }}
 impl Memory{{
+    fn ram_backing(&self)->Option<&Self>{{Some(self)}}
+    fn try_write_resident_page(&self,p:u64,table:u64,src:u64)->Result<bool,Error>{{
+        if !DIRECT.get(){{return Ok(false);}}
+        let count=PAGES.get();
+        assert_eq!((p,table,src),(4096*count as u64,7,4099+p));
+        if count>=FAIL_AFTER.get(){{return Err(Error::ResourceUnavailable);}}
+        PAGES.set(count+1);Ok(true)
+    }}
     fn read_at(&self,p:u64,out:&mut[u8])->Result<usize,u64>{{out.fill(0x6b);backend(p,out.len())}}
     fn write_at(&self,p:u64,data:&[u8])->Result<usize,u64>{{assert!(data.iter().all(|b|*b==0x5a));backend(p,data.len())}}
 }}
@@ -83,7 +93,9 @@ fn provider_read_at_raw(_: &ProviderObject,p:u64,out:&mut[u8])->Result<usize,u64
 fn provider_write_at_raw(_: &ProviderObject,p:u64,data:&[u8])->Result<usize,u64>{{
     assert_eq!(LOCKED.get(),IDENTITY.get());assert!(data.iter().all(|b|*b==0x5a));backend(p,data.len())
 }}
-mod mem{{pub mod vm_object{{
+mod mem{{pub mod shared_memory{{pub type SharedMemory=crate::Memory;}}
+pub mod vm_object{{
+    pub const PAGE_BYTES:usize=4096;
     pub struct Guard;
     impl Drop for Guard{{fn drop(&mut self){{assert!(crate::LOCKED.replace(false));}}}}
     pub fn lock_provider_io(_: &crate::ProviderObject,identity:u64)->Result<Guard,crate::Error>{{
@@ -99,6 +111,12 @@ mod mem{{pub mod vm_object{{
     }}
 }}}}
 mod syscall{{
+    pub fn current_user_page_table()->Option<u64>{{Some(7)}}
+    pub fn with_readable_root<T>(table:u64,address:u64,length:u64,f:impl FnOnce()->Result<T,()>)->Result<T,()>{{
+        assert_eq!((table,length),(7,4096));
+        if address==0{{return Err(());}}
+        f()
+    }}
     fn copy(pointer:u64)->Result<(),crate::Error>{{
         use crate::*;
         assert!(!LOCKED.get(),"user copy under provider I/O guard");
@@ -115,6 +133,13 @@ mod syscall{{
         status = root.join("core/crates/abi/src/status.rs"),
         capacity = mnu_abi::provider::MAX_DATA_LEN,
     );
+    program.push_str("mod memory {\n");
+    program.push_str(probe::between(
+        include_str!("../../../core/src/syscall/handle/memory.rs"),
+        "pub(super) fn try_write_page(",
+        "/// Creates backing",
+    ));
+    program.push_str("}\n");
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/handle.rs"),
         "pub fn read_at(",
@@ -126,12 +151,34 @@ fn reset(write:bool){
     BACKEND_ERROR.set(0);COPY_ERROR.set(None);FAIL_AFTER.set(0);SHORT.set(None);IDENTITY.set(true);
     COPIES.set(0);BACKENDS.set(0);OVERLAYS.set(0);UPDATES.set(0);POSITIONS.with_borrow_mut(Vec::clear);
     FEATURES.set(false);SHARED_CALLS.set(0);SHARED_RESULT.set(None);
+    DIRECT.set(false);PAGES.set(0);
 }
 fn invoke(raw:u64,pointer:u64,length:u64,offset:u64)->u64{
     if WRITE.get(){write_at(raw,pointer,length,offset)}else{read_at(raw,pointer,length,offset)}
 }
 fn main(){
     let chunk=provider::MAX_DATA_LEN as u64;
+    reset(true);DIRECT.set(true);FAIL_AFTER.set(2);FAIL_ALLOC.set(true);
+    let written=invoke(1,4099,8192,0);
+    assert!(FAIL_ALLOC.replace(false),"unexpected scratch allocation");
+    assert_eq!((written,PAGES.get(),COPIES.get(),BACKENDS.get()),(8192,2,0,0));
+    reset(true);DIRECT.set(true);FAIL_AFTER.set(1);
+    assert_eq!(invoke(1,4099,8192,0),4096);
+    reset(true);DIRECT.set(true);FAIL_AFTER.set(1);FAIL_ALLOC.set(true);
+    assert_eq!(invoke(1,4099,4096+37,0),4096);
+    assert!(!FAIL_ALLOC.get());
+    reset(true);DIRECT.set(true);FAIL_AFTER.set(1);
+    assert_eq!(invoke(1,4099,4096+37,0),4096+37);
+    assert_eq!((PAGES.get(),COPIES.get(),BACKENDS.get()),(1,1,1));
+    reset(true);DIRECT.set(true);ADMISSION.set(Some(Error::AccessDenied));
+    assert_eq!(invoke(1,4099,4096,0),Error::AccessDenied.into_raw());
+    assert_eq!(PAGES.get(),0);
+    reset(true);DIRECT.set(true);
+    assert_eq!(invoke(1,0,4096,0),Error::InvalidAddress.into_raw());
+    assert_eq!((PAGES.get(),COPIES.get()),(0,1));
+    reset(true);DIRECT.set(true);
+    assert_eq!(invoke(1,4099,4096,1),4096);
+    assert_eq!((PAGES.get(),COPIES.get()),(0,1));
     for result in [chunk+1,Error::NotReady.into_raw(),(-5i64)as u64]{
         reset(false);FEATURES.set(true);SHARED_RESULT.set(Some(result));
         assert_eq!(invoke(2,4096,chunk+1,81),result);

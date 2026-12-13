@@ -1,5 +1,56 @@
 use std::{fs, process::Command};
 
+#[allow(dead_code)]
+#[path = "support/native_error_probe.rs"]
+mod probe;
+
+#[test]
+fn resident_page_copy_translates_both_parts_of_an_unaligned_source() {
+    let mut program = String::from(
+        r#"
+use std::mem::MaybeUninit;
+#[derive(Debug)] enum Memory { NotMapped, InvalidAddress }
+#[derive(Debug)] enum Kernel { Memory(Memory) }
+type Result<T> = std::result::Result<T,Kernel>;
+const USER_SPACE_END: u64 = 0x2fff;
+fn physical_memory_offset()->Option<u64> {Some(0)}
+fn nospec_usercopy_barrier() {}
+struct Address(u64);
+impl Address {fn as_u64(&self)->u64 {self.0}}
+static FIRST:[u8;4096]=[0x11;4096];
+static SECOND:[u8;4096]=[0x22;4096];
+fn translate_user_addr_in_table(root:u64,addr:u64)->Option<(Address,())>{
+    let bytes=match addr>>12 {1=>&FIRST,2 if root==7=>&SECOND,_=>return None};
+    Some((Address(&bytes[(addr&4095) as usize] as *const u8 as u64),()))
+}
+"#,
+    );
+    program.push_str(probe::between(
+        include_str!("../../../core/src/mem/paging.rs"),
+        "pub fn copy_from_user_in_table(",
+        "pub fn copy_to_user_in_table(",
+    ));
+    program.push_str(
+        r#"
+fn main(){
+    let mut bytes=[MaybeUninit::uninit();4096];
+    assert!(copy_from_user_uninit(8,0x1ffd,&mut bytes).is_err());
+    for src in [0,0x2001,u64::MAX] {
+        assert!(copy_from_user_uninit(7,src,&mut bytes).is_err());
+    }
+    copy_from_user_uninit(7,0x1ffd,&mut bytes).unwrap();
+    let bytes=bytes.map(|b|unsafe{b.assume_init()});
+    assert_eq!(&bytes[..3],&[0x11;3]);
+    assert_eq!(&bytes[3..],&[0x22;4093]);
+    let mut normal=[0;4096];
+    copy_from_user_in_table(7,0x1ffd,&mut normal).unwrap();
+    assert_eq!(bytes,normal);
+}
+"#,
+    );
+    probe::run(&program);
+}
+
 #[test]
 fn production_resident_read_holds_root_lock_and_rejects_stale_or_missing_identity() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

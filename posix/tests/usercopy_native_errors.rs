@@ -24,10 +24,9 @@ fn obsolete_errno_copy_and_scalar_helpers_are_removed() {
         include_str!("../../../core/src/syscall/process.rs")
             .contains("copy_from_user_native(name_ptr")
     );
-    assert!(
-        include_str!("../../../core/src/syscall/upcall.rs")
-            .contains("copy_to_user_native(delivery.stack_top")
-    );
+    let upcall = include_str!("../../../core/src/syscall/upcall.rs");
+    assert!(upcall.contains("exception_argument_slot(delivery.stack_top)"));
+    assert!(upcall.contains("copy_to_user_native(slot, &(cause as u64).to_ne_bytes())"));
 }
 
 #[test]
@@ -86,7 +85,7 @@ mod mem {pub mod paging {
     pub fn is_user_range_writable_in_table(a:u64,b:u64,c:u64)->bool{is_user_range_mapped_in_table(a,b,c)}
 }}
 mod process {
-    pub fn handle_user_memory_fault(_:u64,_:bool,_:bool)->Result<(),crate::Fault>{
+    pub fn handle_user_memory_fault(_:u64,_:bool,_:bool,_:bool)->Result<(),crate::Fault>{
         crate::STATE.with_borrow_mut(|s|{assert!(!s.locked,"fault preparation must not hold PROC");
             let result=s.faults.pop_front().expect("extra backing fault");if result.is_ok(){s.resident=true;}result
         })
