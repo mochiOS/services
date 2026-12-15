@@ -448,7 +448,13 @@ fn native_image_preparation_routes_owned_storage_through_fallible_paths() {
         .split("\n}")
         .next()
         .unwrap();
-    assert!(read.contains("object_snapshot::read(length, maximum_length"));
+    assert!(read.contains("memory.snapshot_memory(maximum_length)"));
+    let shared = include_str!("../../../core/src/mem/shared_memory.rs");
+    let snapshot = shared.split_once("pub(crate) fn snapshot(").unwrap().1;
+    let limit = snapshot.find("n <= maximum").unwrap();
+    let reserve = snapshot.find("try_reserve_exact(length)").unwrap();
+    assert!(limit < reserve && reserve < snapshot.find("pages.resident_pages()").unwrap());
+    assert!(read.contains("object_snapshot::read_extent(length, maximum_length"));
     assert!(read.contains("object_snapshot::read_to_end("));
     assert!(!read.contains("provider_seek_result("));
     assert!(!read.contains("HandleRights::SEEK"));

@@ -195,7 +195,16 @@ fn capture_is_immutable_not_a_live_process_reference() {
 #[test]
 fn production_creation_replacement_and_vm_snapshot_preserve_measurement() {
     let exec = include_str!("../../../core/src/syscall/exec.rs");
-    assert!(exec.contains("proc.set_image_digest(Sha256::digest(data).into())"));
+    // Created images retain the hash checked against the authorization.
+    // Only the bootstrap path needs to hash its input at installation.
+    let create = exec.split_once("pub fn process_create_syscall(").unwrap().1;
+    let measured = create.find("let digest: [u8; 32] = snapshot_digest(&executable)").unwrap();
+    let checked = create.find("if digest != authorization.executable_digest").unwrap();
+    let launch = create.find("launch: ImageLaunch::Created(startup, digest)").unwrap();
+    assert!(measured < checked && checked < launch);
+    assert!(exec.contains("proc.set_image_digest(match launch {"));
+    assert!(exec.contains("ImageLaunch::Created(_, digest) => digest,"));
+    assert!(exec.contains("ImageLaunch::Bootstrap(_) => Sha256::digest(data).into(),"));
     assert!(exec.contains("process.set_image_digest(authorization.executable_digest)"));
     let snapshot = include_str!("../../../core/src/mem/address_space.rs");
     assert!(snapshot.contains("ImageOrigin::capture(process)"));
