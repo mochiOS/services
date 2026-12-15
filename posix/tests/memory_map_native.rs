@@ -305,7 +305,7 @@ thread_local!{{static RESULT:Cell<u64>=const{{Cell::new(0)}};static BOUNDED:Cell
     program.push_str(probe::between(
         include_str!("../../../user/crates/syscall/src/lib.rs"),
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct SysError",
-        "#[inline(always)]",
+        "pub use arch::{",
     ));
     program.push_str(&format!(r#"
  #[derive(Debug,PartialEq)]pub enum SyscallNumber{{MemoryMap}}
