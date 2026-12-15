@@ -146,7 +146,7 @@ fn select(
     }
     let (root_path, size, digest) = declarations.remove(0);
     let mut root = Vec::new();
-    crate::resource_tokens::read_code(&root_path, size as usize, true, Some(&mut root))?;
+    crate::resource_tokens::read_executable(&root_path, size as usize, &mut root)?;
     if <[u8; 32]>::from(Sha256::digest(&root)) != digest {
         return Err(error(-13));
     }
@@ -154,7 +154,7 @@ fn select(
         declarations,
         total - size as usize,
         candidate,
-        |path, size, bytes| crate::resource_tokens::read_code(path, size, false, bytes),
+        crate::resource_tokens::library_reader(),
     )?;
     let after = p::execution_peer::capture(sender)?;
     if peer.context != after.context || peer.image != after.image {

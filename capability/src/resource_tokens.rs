@@ -357,67 +357,59 @@ pub(crate) fn request(
     Ok(Some(result))
 }
 
-/// Walk canonical components through explicit directory references. Reject
-/// symlinks at every step and nonregular final objects before any data read.
+#[path = "resource_tokens/walk.rs"]
+mod walk;
+
+struct Reference(ObjectHandleAttachment<u32>);
+
+impl Drop for Reference {
+    fn drop(&mut self) {
+        let _ = p::handle::close(self.0.handle);
+    }
+}
+
 pub(crate) fn read_asset(path: &str, limit: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    read_with_mode(path, limit, 0, Some(&mut bytes))?;
+    read_with_mode(path, limit, 0, Some(&mut bytes), None)?;
     Ok(bytes)
 }
-pub(crate) fn read_code(
-    path: &str,
-    limit: usize,
-    executable: bool,
-    bytes: Option<&mut Vec<u8>>,
-) -> Result<Option<Binding>, Error> {
-    read_with_mode(path, limit, if executable { 0o555 } else { 0o444 }, bytes)
+
+pub(crate) fn read_executable(path: &str, limit: usize, bytes: &mut Vec<u8>) -> Result<(), Error> {
+    read_with_mode(path, limit, 0o555, Some(bytes), None)?;
+    Ok(())
 }
+
+/// Only the library walk in this capture may reuse a read-only System parent.
+/// No directory handle escapes into a grant or a subsequent launch.
+pub(crate) fn library_reader()
+-> impl FnMut(&str, usize, Option<&mut Vec<u8>>) -> Result<Option<Binding>, Error> {
+    let mut directory = None;
+    move |path, size, bytes| read_with_mode(path, size, 0o444, bytes, Some(&mut directory))
+}
+
 fn read_with_mode(
     path: &str,
     limit: usize,
     required_mode: u32,
     bytes: Option<&mut Vec<u8>>,
+    directory: Option<&mut Option<(String, Reference)>>,
 ) -> Result<Option<Binding>, Error> {
-    use mochios_posix_protocol as flags;
-    struct Reference(u32);
-    impl Drop for Reference {
-        fn drop(&mut self) {
-            let _ = p::handle::close(self.0);
-        }
-    }
-    let relative = path.strip_prefix('/').ok_or_else(|| error(-13))?;
-    if !p::package::resources::valid_resource_name(relative) {
-        return Err(error(-13));
-    }
-    let mut directory = crate::persistent_grant::with_client(|client| {
-        client.open_at(
-            OpenAtBase::ProcessRoot,
-            flags::OPEN_READ | flags::OPEN_DIRECTORY | flags::OPEN_NOFOLLOW | flags::OPEN_NONBLOCK,
-            0,
-            "/",
-        )
-    })?;
-    let mut owner = Reference(directory.handle);
-    let parts: Vec<_> = relative.split('/').collect();
-    let mut file = None;
-    for (index, part) in parts.iter().enumerate() {
-        let last = index + 1 == parts.len();
-        let options = flags::OPEN_READ
-            | flags::OPEN_NOFOLLOW
-            | flags::OPEN_NONBLOCK
-            | if last { 0 } else { flags::OPEN_DIRECTORY };
-        let opened = crate::persistent_grant::with_client(|client| {
-            client.open_at(OpenAtBase::Directory(directory), options, 0, part)
-        })?;
-        let opened_owner = Reference(opened.handle);
-        if last {
-            file = Some((opened, opened_owner));
-            break;
-        }
-        directory = opened;
-        owner = opened_owner;
-    }
-    let (file, _file_owner) = file.ok_or_else(|| error(-13))?;
+    let owner = walk::open(
+        path,
+        directory,
+        |base, name, options| {
+            let base = base.map_or(OpenAtBase::ProcessRoot, |parent| {
+                OpenAtBase::Directory(parent.0)
+            });
+            crate::persistent_grant::with_client(|client| client.open_at(base, options, 0, name))
+                .map(Reference)
+        },
+        |parent| {
+            crate::persistent_grant::with_client(|client| client.volume_status(parent.0))
+                .is_ok_and(|volume| volume.flags == mochios_filesystem_protocol::volume_status::READ_ONLY)
+        },
+    )?;
+    let file = owner.0;
     let status = crate::persistent_grant::with_client(|client| client.fstat(file))?;
     if status.mode & 0o170000 != 0o100000
         || status.mode & required_mode != required_mode

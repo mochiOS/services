@@ -192,3 +192,100 @@ fn a_later_read_cannot_change_a_previously_captured_library() {
     });
     assert_eq!(result.err().unwrap().raw(), -13);
 }
+
+#[path = "../src/resource_tokens/walk.rs"]
+mod walk;
+
+#[test]
+fn siblings_reopen_the_leaf_but_walk_one_immutable_parent_per_capture() {
+    use mochios_posix_protocol as flags;
+    let mut calls = Vec::new();
+    let mut cache = None;
+    let mut open = |base: Option<&String>, name: &str, options: u32| {
+        assert_ne!(options & flags::OPEN_NOFOLLOW, 0);
+        assert_ne!(options & flags::OPEN_NONBLOCK, 0);
+        assert_eq!(options & flags::OPEN_READ, flags::OPEN_READ);
+        let directory = options & flags::OPEN_DIRECTORY != 0;
+        calls.push((base.cloned(), name.to_owned(), directory));
+        if name == "denied.so" {
+            return Err(SysError::from_raw(-13));
+        }
+        Ok(format!("{}/{}", base.map_or("", String::as_str), name))
+    };
+    for path in [A, B, "/system/libraries/denied.so"] {
+        let result = walk::open(path, Some(&mut cache), &mut open, |_| true);
+        if path == "/system/libraries/denied.so" {
+            assert_eq!(result.unwrap_err().raw(), -13);
+        } else {
+            assert!(result.unwrap().ends_with(path));
+        }
+    }
+    assert_eq!(calls.len(), 6);
+    assert!(calls[..3].iter().all(|c| c.2));
+    assert!(calls[3..].iter().all(|c| !c.2 && c.0 == calls[3].0));
+}
+
+#[test]
+fn directory_reuse_requires_the_exact_system_parent_and_read_only_volume() {
+    for (first, next, immutable) in [
+        (A, "/system/libraries/nested/b.so", true),
+        (A, "/system/libraries-extra/b.so", true),
+        (A, B, false),
+        ("/tmp/a.so", "/tmp/b.so", true),
+    ] {
+        let mut roots = 0;
+        let mut cache = None;
+        for name in [first, next] {
+            walk::open(
+                name,
+                Some(&mut cache),
+                |base, _, _| {
+                    if base.is_none() {
+                        roots += 1;
+                    }
+                    Ok(())
+                },
+                |_| immutable,
+            )
+            .unwrap();
+        }
+        assert_eq!(roots, 2);
+    }
+}
+
+#[test]
+fn cached_parent_never_accepts_a_noncanonical_name_or_hides_a_walk_error() {
+    let mut cache = None;
+    walk::open(A, Some(&mut cache), |_, _, _| Ok(()), |_| true).unwrap();
+    for path in [
+        "/system/libraries/..",
+        "/system/libraries/",
+        "/system/libraries/.",
+        "/system/libraries/a\\b",
+        "/system/libraries//c",
+        "system/libraries/foo",
+    ] {
+        assert!(
+            walk::open(
+                path,
+                Some(&mut cache),
+                |_, _, _| panic!("opened invalid name"),
+                |_| true
+            )
+            .is_err()
+        );
+    }
+    let result = walk::open(
+        "/system/libraries/other/lib.so",
+        Some(&mut cache),
+        |_, name, _| {
+            if name == "other" {
+                Err(SysError::from_raw(-40))
+            } else {
+                Ok(())
+            }
+        },
+        |_| true,
+    );
+    assert_eq!(result.unwrap_err().raw(), -40);
+}
