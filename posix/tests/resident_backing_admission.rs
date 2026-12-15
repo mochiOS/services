@@ -63,8 +63,8 @@ mod task {
     }
     pub struct MemoryRegion {pub start:u64,pub object:Option<Arc<Object>>}
     impl MemoryRegion {
-        pub fn allows_write_at(&self,_:u64)->bool{!DENIED.with(Cell::get)}
-        pub fn allows_execute_at(&self,_:u64)->bool{false}
+        pub fn allows_write_at(&self, address:u64)->bool{locked();assert_eq!(address,0x2000);!DENIED.with(Cell::get)}
+        pub fn allows_execute_at(&self,_:u64)->bool{MODE.with(Cell::get)==4}
         pub fn start(&self)->u64{self.start} pub fn end(&self)->Option<u64>{Some(self.start+4096)}
         pub fn backing(&self)->&Self{self} pub fn file_object(&self)->Option<&Arc<Object>>{self.object.as_ref()}
     }
@@ -73,7 +73,7 @@ mod task {
         pub fn page_table(&self)->Option<u64>{ROOT.with(Cell::get)}
         pub fn memory_regions(&self)->&[MemoryRegion]{&self.regions}
         pub fn find_memory_region(&self,address:u64)->Option<&MemoryRegion>{
-            self.regions.iter().find(|r|r.start<=address && address<r.end().unwrap())
+            locked();self.regions.iter().find(|r| r.start()<=address && r.end().is_some_and(|end| address<end))
         }
     }
     pub fn with_process<T>(pid:u64,body:impl FnOnce(&Process)->T)->Option<T>{
@@ -158,7 +158,8 @@ pub mod process {
         pub fn is_retryable(self)->bool{self.0}
         pub fn cause(self)->mnu_abi::MemoryFaultCause{mnu_abi::MemoryFaultCause::AccessDenied}
     }
-    pub fn handle_user_memory_fault(address:u64,_:bool,_:bool,_:bool)->Result<(),Fault>{
+    pub fn handle_user_memory_fault(address:u64,write:bool,execute:bool,not_present:bool)->Result<(),Fault>{
+        assert!(!execute);assert_eq!(not_present,!write);
         assert!(!crate::LOCKED.with(std::cell::Cell::get));assert_eq!(address,0x1000);
         crate::FAULTS.with(|count|count.set(count.get()+1));
         if crate::DENIED.with(std::cell::Cell::get){return Err(Fault(false));}
@@ -203,6 +204,11 @@ fn main(){
             assert_eq!(YIELDS.with(Cell::get),1);assert_eq!(READS.with(Cell::get)+WRITES.with(Cell::get),0);
             assert_eq!(output,[0x22;8192]);DATA.with(|data|assert_eq!(*data.borrow(),[0x11;8192]));
         }
+    }
+    for mode in [2,4]{
+        reset(mode);DENIED.with(|deny|deny.set(mode==2));
+        assert_eq!(resolve_user_copy_on_write(4096,0x2000),Err(Kernel::Memory(result::Memory::PermissionDenied)));
+        assert_eq!(COWS.with(Cell::get),0);
     }
     reset(0);
     assert_eq!(resolve_user_copy_on_write(4096,0x2000),Err(Kernel::Memory(result::Memory::Busy)));
