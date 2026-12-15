@@ -897,15 +897,17 @@ fn providers_and_inconsistent_extents_are_rejected_without_provider_io() {
     assert!(query.contains("object_with_rights_native(raw, HandleRights::empty())"));
     assert!(query.contains("KernelObject::VmObject(object)"));
     assert!(query.contains(".memory_length()"));
-    let ram = include_str!("../../../core/src/mem/vm_object.rs")
-        .split("pub fn memory_length(")
-        .nth(1)
-        .unwrap()
-        .split("pub(crate) fn resize_memory(")
-        .next()
-        .unwrap();
-    assert!(ram.contains("VmObjectSource::Memory(memory) => Some(memory.length())"));
-    assert!(ram.contains("_ => None"));
+    let vm_object = include_str!("../../../core/src/mem/vm_object.rs");
+    let method = |signature: &str| {
+        let (_, body) = vm_object.split_once(signature).expect("VM object method");
+        body.split_once("\n    }").expect("end of method").0
+    };
+    let length = method("fn memory_length(");
+    assert!(length.contains("self.ram_backing().map(|memory| memory.length())"));
+    let backing = method("fn ram_backing(");
+    assert!(backing.contains("VmObjectSource::Memory(memory) => Some(memory)"));
+    assert!(backing.contains("_ => None"));
+    assert!(!backing.contains("VmObjectSource::Provider"));
 }
 
 #[test]
