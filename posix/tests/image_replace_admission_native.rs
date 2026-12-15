@@ -85,7 +85,7 @@ mod syscall {
 mod arch {pub mod interrupts {pub fn disable(){panic!("failed preparation must not change interrupt state")}}}
 mod mem {pub mod paging {pub unsafe fn switch_page_table(_:u64){panic!("must not commit")}}}
 fn caller_has_process_spawn_capability()->bool {CAPABLE.get()}
-struct Sha256;impl Sha256 {fn digest(bytes:&[u8])->[u8;32] {assert!(bytes.is_empty());[7;32]}}
+fn snapshot_digest(bytes:&[u8])->[u8;32] {assert!(bytes.is_empty());[7;32]}
 struct ExecMeasurement;impl ExecMeasurement {fn start()->Self {Self}}
 fn replace_current_process_image(bytes:&[u8],identity:&str,authorization:task::process::PendingExecSecurity,startup:mnu_abi::process_image::StartupImage<'_>,ceiling:u64,_:ExecMeasurement)->Result<(u64,u64,u64),u64> {
     assert!(bytes.is_empty());assert_eq!(identity,"authorized");assert_eq!(authorization.executable_digest,[7;32]);

@@ -124,7 +124,7 @@ fn create_from_address_space(image:u64,request:&mnu_abi::process_create::Request
     assert_eq!(values.len(),1);assert_eq!(values[0].value,u64::MAX);
     CREATES.set(CREATES.get()+1);991
 }
-struct Sha256;impl Sha256 {fn digest(_:&[u8])->[u8;32] {panic!("VM request has no ELF digest step")}}
+fn snapshot_digest(_:&[u8])->[u8;32] {panic!("VM request has no ELF digest step")}
 enum ImageLaunch<'a>{Created(mnu_abi::process_image::StartupImage<'a>,[u8;32])}
 struct ExecMeasurement;impl ExecMeasurement {fn start()->Self {Self}fn finish(self,result:u64)->u64 {result}}
 fn exec_with_data(_:PreparedLaunch<'_>,_:&mut ExecMeasurement)->u64 {panic!("not an ELF request")}
