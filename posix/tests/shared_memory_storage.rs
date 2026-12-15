@@ -774,3 +774,40 @@ fn shared_write_run_stops_on_allocation_or_retain_failure_and_bounds_speculation
         paging::release_user_frame(frame);
     }
 }
+
+#[test]
+fn ram_snapshot_materializes_only_destination_bytes_and_owns_its_prefix() {
+    let length = 5 * 4096 + 17;
+    let memory = shared_memory::SharedMemory::new_resizable(length, 6).unwrap();
+    memory.write_at(4096, &[0x91; 4096]).unwrap();
+    memory.write_at(8192, &[0xa2; 4096]).unwrap();
+    memory.write_at(5 * 4096, &[0xc3; 17]).unwrap();
+    assert_eq!(memory.snapshot(4095), Err(NativeError::LimitExceeded));
+    FAIL_FRAME.set(true);
+    let bytes = memory.snapshot(length as usize).unwrap();
+    FAIL_FRAME.set(false);
+    for i in [0, 3, 4] {
+        assert!(!memory.page_is_resident(i));
+    }
+    memory.write_at(4096, &[7]).unwrap();
+    memory.resize_with(0, |_, _| Ok(())).unwrap();
+    assert_eq!(memory.snapshot(0).unwrap(), []);
+    assert_eq!(bytes.len(), length as usize);
+    assert_eq!(bytes[..4096], [0; 4096]);
+    assert_eq!(bytes[4096..8192], [0x91; 4096]);
+    assert_eq!(bytes[8192..12288], [0xa2; 4096]);
+    assert_eq!(bytes[12288..20480], [0; 8192]);
+    assert_eq!(bytes[20480..], [0xc3; 17]);
+}
+
+#[test]
+fn ram_snapshot_never_returns_an_incomplete_copy() {
+    let memory = shared_memory::SharedMemory::new_resizable(8193, 3).unwrap();
+    assert_eq!(memory.snapshot(8193).unwrap(), vec![0; 8193]);
+    memory.write_at(8192, &[43]).unwrap();
+    PHYSICAL_OFFSET.set(Some(u64::MAX));
+    let invalid = memory.snapshot(8193);
+    PHYSICAL_OFFSET.set(Some(0));
+    assert_eq!(invalid, Err(NativeError::BackingFailure));
+    assert_eq!(memory.snapshot(8193).unwrap()[8192], 43);
+}

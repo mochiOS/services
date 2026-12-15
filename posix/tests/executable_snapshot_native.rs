@@ -71,6 +71,10 @@ mod task {
 use task::HandleRights;
 struct Memory;
 impl Memory {
+    fn snapshot_memory(&self, maximum:usize)->Result<Vec<u8>,u64> {
+        let length=self.memory_length().ok_or(Error::InvalidArgument.into_raw())?;
+        crate::util::object_snapshot::read(length,maximum,|bytes|self.read_at(0,bytes))
+    }
     fn memory_length(&self)->Option<u64> {if MODE.get()==3 {None}else{Some(LENGTH.get())}}
     fn read_at(&self,offset:u64,output:&mut [u8])->Result<usize,u64> {
         assert_eq!(offset,0);READS.set(READS.get()+1);

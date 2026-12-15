@@ -82,7 +82,7 @@ mod syscall {
         if let Some(error)=crate::READ_ERROR.get(){Err(error)}else{Ok(Vec::new())}
     }}
 }
-mod x86_64 {pub mod instructions {pub mod interrupts {pub fn disable(){panic!("failed preparation must not change interrupt state")}}}}
+mod arch {pub mod interrupts {pub fn disable(){panic!("failed preparation must not change interrupt state")}}}
 mod mem {pub mod paging {pub unsafe fn switch_page_table(_:u64){panic!("must not commit")}}}
 fn caller_has_process_spawn_capability()->bool {CAPABLE.get()}
 struct Sha256;impl Sha256 {fn digest(bytes:&[u8])->[u8;32] {assert!(bytes.is_empty());[7;32]}}
