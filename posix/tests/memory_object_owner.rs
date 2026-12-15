@@ -864,6 +864,10 @@ fn memory_backing_errors_are_propagated_without_posix_translation_or_fake_cleanu
 }
 mod handle {
     pub type Handle = u32;
+    pub fn duplicate(handle: Handle, rights: u64) -> super::syscall::SysResult<Handle> {
+        super::syscall::call2(super::syscall::SyscallNumber::HandleDuplicate, handle as u64, rights)?;
+        Ok(8)
+    }
     pub fn close(handle: Handle) -> super::syscall::SysResult<()> {
         super::syscall::call1(super::syscall::SyscallNumber::HandleClose, handle as u64).map(|_| ())
     }
@@ -1296,4 +1300,68 @@ fn explicit_release_failures_return_ownership_and_success_does_not_drop_twice() 
             );
         }
     });
+}
+
+use crate as p;
+use mochios_posix_client::image_preparation::LinkTarget;
+#[path = "../../capability/src/app_image/link_destination.rs"]
+mod link_destination;
+
+fn status(errno: i32) -> syscall::SysError {
+    syscall::SysError::from_raw(-i64::from(errno))
+}
+
+#[test]
+fn broker_output_is_unmapped_before_reducing_rights_and_releasing_the_writer() {
+    use syscall::SyscallNumber as N;
+    reset();
+    let mut storage = vec![0u8; mnu_abi::provider::MAX_SHARED_READ_LEN + 4096];
+    let address = storage.as_mut_ptr() as u64;
+    STATE.with_borrow_mut(|s| s.map_address = Some(address));
+    let mut output = link_destination::LinkDestination::default();
+    let length = storage.len() - 1;
+    let bytes = output.allocate(length).unwrap().unwrap();
+    assert_eq!(bytes.len(), length);
+    bytes[length-1] = 42;
+    let image = output.finish().unwrap();
+    assert_eq!(image.handle(), 8);
+    assert_eq!(&storage[length-1..], &[42, 0]);
+    STATE.with_borrow(|s| {
+        assert_eq!(s.calls, [
+            (N::MemoryObjectCreate, vec![length as u64, mnu_abi::MEMORY_OBJECT_RESIZABLE]),
+            (N::MemoryMap, vec![0, storage.len() as u64, 3, mnu_abi::MEMORY_MAP_SHARED, 7, 0]),
+            (N::MemoryUnmap, vec![address, storage.len() as u64]),
+            (N::HandleDuplicate, vec![7, mochios_posix_protocol::CHECK_EXECUTABLE_RIGHTS]),
+            (N::HandleClose, vec![7]),
+        ]);
+    });
+}
+
+#[test]
+fn unavailable_mapping_falls_back_but_unmap_failure_cannot_publish() {
+    use syscall::SyscallNumber as N;
+    let mut storage = vec![0u8; mnu_abi::provider::MAX_SHARED_READ_LEN];
+    for failure in [N::MemoryObjectCreate, N::MemoryMap, N::MemoryUnmap] {
+        reset();
+        STATE.with_borrow_mut(|s| {
+            s.map_address = Some(storage.as_mut_ptr() as u64);
+            s.native_failure = Some((failure, -12));
+        });
+        let mut output = link_destination::LinkDestination::default();
+        assert!(output.allocate(4096).unwrap().is_none());
+        STATE.with_borrow(|s| assert!(s.calls.is_empty()));
+        let bytes = output.allocate(storage.len()).unwrap();
+        if failure == N::MemoryUnmap {
+            assert!(bytes.is_some());
+            assert!(output.finish().is_err());
+        } else {
+            assert!(bytes.is_none());
+            drop(output);
+        }
+        STATE.with_borrow(|s| {
+            assert!(!s.calls.iter().any(|call| call.0 == N::HandleDuplicate));
+            assert_eq!(s.calls.iter().filter(|call| call.0 == N::HandleClose).count(),
+                       usize::from(failure != N::MemoryObjectCreate));
+        });
+    }
 }

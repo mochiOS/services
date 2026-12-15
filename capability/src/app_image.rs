@@ -54,7 +54,6 @@ pub(crate) fn capture(handle: u32) -> Result<Vec<u8>, Error> {
 }
 
 pub(crate) fn readonly(bytes: &[u8]) -> Result<p::memory_object::MemoryObject, Error> {
-    let rights = mochios_posix_protocol::CHECK_EXECUTABLE_RIGHTS;
     let image = p::memory_object::MemoryObject::create_resizable(bytes.len() as u64)?;
     let mut written = 0;
     while written < bytes.len() {
@@ -64,12 +63,12 @@ pub(crate) fn readonly(bytes: &[u8]) -> Result<p::memory_object::MemoryObject, E
         }
         written += count;
     }
-    let read = p::handle::duplicate(image.handle(), rights)?;
-    // Only the attenuated reference survives. Native creation captures it again
-    // and verifies the approved output digest before installing any mappings.
-    drop(image);
-    Ok(unsafe { p::memory_object::MemoryObject::from_owned_handle(read) })
+    link_destination::attenuate(image)
 }
+
+#[path = "app_image/link_destination.rs"]
+mod link_destination;
+pub(crate) use link_destination::LinkDestination;
 
 pub(crate) struct Mechanisms<'a>(
     pub(crate) &'a Catalog,

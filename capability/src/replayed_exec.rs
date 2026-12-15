@@ -218,6 +218,7 @@ fn authorize_input(
     let reader;
     let mut replay_owner = Preparation::default();
     let mut direct_owner = Preparation::default();
+    let mut destination = app_image::LinkDestination::default();
     let prepared = match mode {
         Source::Replay(bytes, _, _) => {
             mechanisms = app_image::Mechanisms(&catalog, None);
@@ -226,17 +227,19 @@ fn authorize_input(
         }
         Source::Captured(pool, environment) => {
             mechanisms = app_image::Mechanisms(&catalog, Some(&pool.libraries));
-            direct_owner.measure_captured(
+            direct_owner.measure_captured_into(
                 &mechanisms,
                 pool.libraries.bytes(),
                 source,
                 environment,
                 credentials.into(),
+                &mut destination,
             )
         }
     }
     .map_err(app_image::status)?;
     let digest: [u8; 32] = Sha256::digest(prepared.bytes).into();
+    let (objects, executable) = (prepared.loaded_objects, prepared.executable);
     // Finish every fallible output allocation before publishing a permit.
     let authorized = match mode {
         Source::Replay(_, expected, resources) => {
@@ -266,7 +269,11 @@ fn authorize_input(
             metadata.resize(size, 0);
             linked_image::encode(process, &mut metadata).ok_or_else(denied)?;
             Authorized::Linked(Linked {
-                image: app_image::readonly(prepared.bytes)?,
+                image: if prepared.in_place {
+                    destination.finish()?
+                } else {
+                    app_image::readonly(prepared.bytes)?
+                },
                 metadata: app_image::readonly(&metadata)?,
                 resources: crate::resource_tokens::issue_linked(
                     &catalog,
@@ -303,11 +310,8 @@ fn authorize_input(
             &catalog,
             source,
             &digest,
-            prepared.loaded_objects,
-            prepared
-                .executable
-                .map(|image| image.load_bias)
-                .unwrap_or(0),
+            objects,
+            executable.map(|image| image.load_bias).unwrap_or(0),
             credentials.real_uid,
         ) {
             p::logln!(
