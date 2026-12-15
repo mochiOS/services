@@ -309,7 +309,7 @@ fn rootfs_manifest_step_binds_only_the_explicit_build_configuration() {
             let mut manifest = DECLARATION.to_owned();
             for path in ["mperf", "selftest-ext2-write", "selftest-system-layout"] {
                 manifest.push_str(&format!(
-                    "\n[[binary]]\npath='/bin/{path}'\nkind='application'\nrequires=[]\n"
+                    "\n[[binary]]\npath='/system/bin/{path}'\nkind='application'\nrequires=[]\n"
                 ));
                 if (path == "mperf" && performance) || (path != "mperf" && selftests) {
                     fixture.code(&format!("system/bin/{path}"), CODE, 0o755);

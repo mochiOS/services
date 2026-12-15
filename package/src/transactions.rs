@@ -42,10 +42,18 @@ impl Drop for Snapshot {
         });
     }
 }
-fn session(process: u32) -> Result<posix::SessionInfo, Error> {
+fn session(endpoint: u64) -> Result<posix::SessionInfo, Error> {
+    // The POSIX service authenticates the subject from the received Process
+    // object, so the reference must carry TRANSFER in addition to the WAIT
+    // right that the service validates. A capture observation deliberately
+    // holds only WAIT and therefore cannot be delegated over IPC.
+    let process = Reference(platform::process::open_handle_for_endpoint(
+        endpoint,
+        platform::handle::HANDLE_RIGHT_WAIT | platform::handle::HANDLE_RIGHT_TRANSFER,
+    )?);
     posix_io::with_client(|c| {
         c.process_session_info(ObjectHandleAttachment {
-            handle: process,
+            handle: process.0,
             rights: platform::handle::HANDLE_RIGHT_WAIT,
         })
     })
@@ -58,7 +66,7 @@ fn current(
     let peer = platform::execution_peer::capture(sender)?;
     if peer.image != owner.image
         || !platform::handle::same_object(peer.process.0, owner.process.0)?
-        || session(peer.process.0)? != credentials
+        || session(sender)? != credentials
     {
         return Err(denied());
     }
@@ -349,7 +357,7 @@ impl Registry {
             return Err(denied());
         }
         let owner = platform::execution_peer::capture(sender)?;
-        let credentials = session(owner.process.0)?;
+        let credentials = session(sender)?;
         if self.entries.len() >= wire::MAX_PENDING
             || self
                 .entries
