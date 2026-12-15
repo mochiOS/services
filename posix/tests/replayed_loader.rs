@@ -354,3 +354,59 @@ fn broker_link_rejects_a_changed_root_before_publishing_anything() {
     ), Err(EACCES)));
     assert_eq!(IMAGES.with_borrow(|s| s.0), before);
 }
+
+#[derive(Default)]
+struct Destination {
+    storage: Vec<u8>,
+    skip: bool,
+    short: bool,
+}
+
+impl mochios_posix_client::image_preparation::LinkTarget for Destination {
+    fn allocate(&mut self, length: usize) -> Result<Option<&mut [u8]>, i32> {
+        if self.skip { return Ok(None); }
+        assert!(self.storage.is_empty());
+        self.storage.resize(length - usize::from(self.short), 0xad);
+        Ok(Some(&mut self.storage))
+    }
+}
+
+#[test]
+fn broker_can_emit_directly_into_an_exact_destination_or_fall_back() {
+    let root = elf();
+    let mut ordinary = Preparation::default();
+    let expected = ordinary.measure_captured(
+        &Memory, &root, &root, Environment::default(), Default::default(),
+    ).unwrap();
+    for skip in [false, true] {
+        let mut target = Destination { skip, ..Default::default() };
+        let mut broker = Preparation::default();
+        let linked = broker.measure_captured_into(
+            &Memory, &root, &root, Environment::default(), Default::default(), &mut target,
+        ).unwrap();
+        assert_eq!(linked.in_place, !skip);
+        assert_eq!(linked.bytes, expected.bytes);
+        let address = linked.bytes.as_ptr();
+        let (objects, executable) = (linked.loaded_objects, linked.executable);
+        assert_eq!(target.storage.is_empty(), skip);
+        if !skip { assert_eq!(address, target.storage.as_ptr()); }
+        assert_eq!(objects, expected.loaded_objects);
+        assert_eq!(executable, expected.executable);
+    }
+}
+
+#[test]
+fn broker_rejects_bad_input_before_allocating_and_refuses_short_destinations() {
+    let root = elf();
+    let mut target = Destination { short: true, ..Default::default() };
+    let mut invalid = root.clone();
+    invalid[256] ^= 1;
+    for (bytes, error) in [(&invalid, EACCES), (&root, EIO)] {
+        let mut broker = Preparation::default();
+        let result = broker.measure_captured_into(
+            &Memory, bytes, bytes, Environment::default(), Default::default(), &mut target,
+        );
+        assert!(matches!(result, Err(code) if code == error));
+        if error == EACCES { assert!(target.storage.is_empty()); }
+    }
+}

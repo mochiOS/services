@@ -42,11 +42,22 @@ impl Libraries {
         &self.bytes
     }
 
-    pub(crate) fn get(&self, path: &[u8]) -> Option<&[u8]> {
-        let entry = self
-            .entries
+    fn entry(&self, path: &[u8]) -> Option<&Entry> {
+        self.entries
             .iter()
-            .find(|e| e.declaration.0.as_bytes() == path)?;
+            .find(|e| e.declaration.0.as_bytes() == path)
+    }
+
+    /// Capture checked these bytes against the declaration before publishing
+    /// the immutable pool. A pathname or an offset alone proves no such thing.
+    pub(crate) fn verified_digest(&self, path: &[u8], bytes: &[u8]) -> Option<[u8; 32]> {
+        let entry = self.entry(path)?;
+        let captured = self.bytes.get(entry.range.clone())?;
+        core::ptr::eq(captured, bytes).then_some(entry.declaration.2)
+    }
+
+    pub(crate) fn get(&self, path: &[u8]) -> Option<&[u8]> {
+        let entry = self.entry(path)?;
         self.bytes.get(entry.range.clone())
     }
 
@@ -95,13 +106,11 @@ impl Libraries {
             .try_reserve_exact(total)
             .map_err(|_| SysError::from_raw(-12))?;
         for declaration in declarations {
-            let (path, size, digest) = &declaration;
+            let (path, size, _) = &declaration;
             let start = bytes.len();
             let binding = open(path, *size as usize, Some(&mut bytes))?;
             let range = start..bytes.len();
-            if range.len() as u64 != *size
-                || <[u8; 32]>::from(Sha256::digest(&bytes[range.clone()])) != *digest
-            {
+            if bytes.len().checked_sub(start).map(|n| n as u64) != Some(*size) {
                 return Err(SysError::from_raw(-13));
             }
             entries.push(Entry {
@@ -109,6 +118,16 @@ impl Libraries {
                 binding,
                 range,
             });
+        }
+        // A reader is given the growing buffer. Authenticate its final contents
+        // after the last mutable borrow, before anyone may reuse a digest.
+        for entry in &entries {
+            let captured = bytes
+                .get(entry.range.clone())
+                .ok_or_else(|| SysError::from_raw(-13))?;
+            if <[u8; 32]>::from(Sha256::digest(captured)) != entry.declaration.2 {
+                return Err(SysError::from_raw(-13));
+            }
         }
         Ok(Arc::new(Self { entries, bytes }))
     }

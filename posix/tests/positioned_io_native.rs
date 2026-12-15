@@ -23,6 +23,10 @@ thread_local!{{
     static LOCKED:Cell<bool>=const{{Cell::new(false)}};
     static FAIL_ALLOC:Cell<bool>=const{{Cell::new(false)}};
     static DIRECT:Cell<bool>=const{{Cell::new(false)}};
+    static RANGES:Cell<usize>=const{{Cell::new(0)}};
+    static READ_END:Cell<u64>=const{{Cell::new(u64::MAX)}};
+    static ADMITTED:Cell<Option<(u64,u64)>>=const{{Cell::new(None)}};
+    static MISS:Cell<Option<usize>>=const{{Cell::new(None)}};
     static PAGES:Cell<usize>=const{{Cell::new(0)}};
     static ADMISSION:Cell<Option<Error>>=const{{Cell::new(None)}};
     static CACHE_ERROR:Cell<u64>=const{{Cell::new(0)}};
@@ -74,8 +78,11 @@ fn backend(position:u64,length:usize)->Result<usize,u64>{{
 impl Memory{{
     fn ram_backing(&self)->Option<&Self>{{Some(self)}}
     fn try_write_resident_page(&self,p:u64,table:u64,src:u64)->Result<bool,Error>{{
+        let (start,end)=ADMITTED.get().unwrap();
+        assert!(start<=src && src+4096<=end);
         if !DIRECT.get(){{return Ok(false);}}
         let count=PAGES.get();
+        if MISS.get()==Some(count){{DIRECT.set(false);return Ok(false);}}
         assert_eq!((p,table,src),(4096*count as u64,7,4099+p));
         if count>=FAIL_AFTER.get(){{return Err(Error::ResourceUnavailable);}}
         PAGES.set(count+1);Ok(true)
@@ -113,12 +120,20 @@ pub mod vm_object{{
 mod syscall{{
     pub fn current_user_page_table()->Option<u64>{{Some(7)}}
     pub fn with_readable_root<T>(table:u64,address:u64,length:u64,f:impl FnOnce()->Result<T,()>)->Result<T,()>{{
-        assert_eq!((table,length),(7,4096));
-        if address==0{{return Err(());}}
-        f()
+        assert_eq!(table,7);
+        assert!(length>0 && length%4096==0 && length<=16*4096);
+        crate::RANGES.set(crate::RANGES.get()+1);
+        let end=address.checked_add(length).ok_or(())?;
+        if address==0 || end>crate::READ_END.get(){{return Err(());}}
+        assert!(crate::ADMITTED.replace(Some((address,end))).is_none());
+        let result=f();
+        crate::ADMITTED.set(None);
+        result
     }}
     fn copy(pointer:u64)->Result<(),crate::Error>{{
         use crate::*;
+        assert!(ADMITTED.get().is_none(),"user copy under process lock");
+        if pointer>=READ_END.get(){{return Err(Error::InvalidAddress);}}
         assert!(!LOCKED.get(),"user copy under provider I/O guard");
         let count=COPIES.get();COPIES.set(count+1);
         if count>=FAIL_AFTER.get(){{if let Some(error)=COPY_ERROR.get(){{return Err(error);}}}}
@@ -136,7 +151,7 @@ mod syscall{{
     program.push_str("mod memory {\n");
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/handle/memory.rs"),
-        "pub(super) fn try_write_page(",
+        "pub(super) fn try_write_pages(",
         "/// Creates backing",
     ));
     program.push_str("}\n");
@@ -151,13 +166,26 @@ fn reset(write:bool){
     BACKEND_ERROR.set(0);COPY_ERROR.set(None);FAIL_AFTER.set(0);SHORT.set(None);IDENTITY.set(true);
     COPIES.set(0);BACKENDS.set(0);OVERLAYS.set(0);UPDATES.set(0);POSITIONS.with_borrow_mut(Vec::clear);
     FEATURES.set(false);SHARED_CALLS.set(0);SHARED_RESULT.set(None);
-    DIRECT.set(false);PAGES.set(0);
+    DIRECT.set(false);PAGES.set(0);RANGES.set(0);READ_END.set(u64::MAX);MISS.set(None);
 }
 fn invoke(raw:u64,pointer:u64,length:u64,offset:u64)->u64{
     if WRITE.get(){write_at(raw,pointer,length,offset)}else{read_at(raw,pointer,length,offset)}
 }
 fn main(){
     let chunk=provider::MAX_DATA_LEN as u64;
+    reset(true);DIRECT.set(true);FAIL_AFTER.set(64);
+    assert_eq!(invoke(1,4099,256*1024,0),256*1024);
+    assert_eq!((PAGES.get(),RANGES.get(),COPIES.get()),(64,4,0));
+    reset(true);DIRECT.set(true);FAIL_AFTER.set(21);
+    assert_eq!(invoke(1,4099,256*1024,0),21*4096);
+    assert_eq!((PAGES.get(),RANGES.get(),COPIES.get()),(21,2,0));
+    reset(true);DIRECT.set(true);FAIL_AFTER.set(3);READ_END.set(4099+2*4096);
+    assert_eq!(invoke(1,4099,3*4096,0),2*4096);
+    assert_eq!((PAGES.get(),BACKENDS.get()),(2,0));
+    reset(true);DIRECT.set(true);FAIL_AFTER.set(4);MISS.set(Some(2));
+    assert_eq!(invoke(1,4099,4*4096,0),4*4096);
+    assert_eq!((PAGES.get(),COPIES.get()),(2,2));
+    POSITIONS.with_borrow(|p|assert_eq!(p.as_slice(),&[8192,12288]));
     reset(true);DIRECT.set(true);FAIL_AFTER.set(2);FAIL_ALLOC.set(true);
     let written=invoke(1,4099,8192,0);
     assert!(FAIL_ALLOC.replace(false),"unexpected scratch allocation");

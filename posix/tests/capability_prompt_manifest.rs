@@ -14,6 +14,9 @@ mod pci_resources;
 #[path = "../../capability/src/resolver.rs"]
 mod resolver;
 #[allow(dead_code)]
+#[path = "../../capability/src/captured_libraries.rs"]
+mod captured_libraries;
+#[allow(dead_code)]
 #[path = "../../capability/src/image_catalog.rs"]
 mod image_catalog;
 mod package_index {

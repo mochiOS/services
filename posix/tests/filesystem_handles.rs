@@ -2198,6 +2198,19 @@ fn duplicated_open_descriptions_share_mutable_status_flags() {
 #[test]
 fn mkdir_at_is_anchored_to_an_open_directory() {
     let mut filesystem = test_filesystem();
+    // mke2fs -d preserves the build user's UID. Give the test caller the
+    // same directory ownership and permissions on every host.
+    let setup = filesystem.handle(
+        protocol::Header {
+            opcode: protocol::OP_SETATTR,
+            flags: protocol::SETATTR_UID | protocol::SETATTR_MODE,
+            offset: 1000,
+            mode: 0o755,
+            ..protocol::Header::default()
+        },
+        b"/removed",
+    );
+    assert_eq!(setup.header.status, 0);
     let base = filesystem
         .open_at(
             protocol::Header {

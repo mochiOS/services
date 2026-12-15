@@ -97,6 +97,45 @@ fn dependency(path: &[u8]) -> Source<'_> {
 }
 
 #[test]
+fn a_verified_library_is_still_bound_to_the_current_catalog() {
+    let approved = catalog();
+    let capture = |bytes: &[u8]| {
+        captured_libraries::Libraries::capture(
+            vec![(LIB.into(), bytes.len() as u64, Sha256::digest(bytes).into())],
+            bytes.len(),
+            None,
+            |_, _, dst| {
+                dst.unwrap().extend_from_slice(bytes);
+                Ok(None)
+            },
+        )
+        .unwrap()
+    };
+    let path = LIB.as_bytes();
+    let pool = capture(LIBRARY);
+    let bytes = pool.get(path).unwrap();
+    approved
+        .validate_captured(dependency(path), bytes, Some(&pool))
+        .unwrap();
+    assert_eq!(
+        approved.diagnostic_input(b"library.so"),
+        Some((LIB.into(), Sha256::digest(LIBRARY).into()))
+    );
+
+    let mut changed = LIBRARY.to_vec();
+    changed[0] ^= 1;
+    let stale = capture(&changed);
+    let wrong = stale.get(path).unwrap();
+    for source in [&pool, &stale] {
+        assert!(
+            approved
+                .validate_captured(dependency(path), wrong, Some(source))
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn exact_inputs_use_one_authenticated_snapshot_without_reopening_executables() {
     let approved = catalog();
     assert_eq!(approved.identity().package_id, "org.mochios.test");
