@@ -64,6 +64,9 @@ fn generated_builtin_records_authenticate_every_installed_code_binding() {
     assert!(!manifests.is_empty());
     let mut paths = std::collections::BTreeSet::new();
     let mut binaries = 0;
+    // Load the full signed package set before resolving cross-package imports.
+    FILES.with_borrow_mut(|files| *files = Files::default());
+    let mut installed = BTreeMap::new();
     for source in &manifests {
         let declaration = std::fs::read(source).unwrap();
         let manifest_path = format!(
@@ -78,12 +81,16 @@ fn generated_builtin_records_authenticate_every_installed_code_binding() {
         let record = std::fs::read(source.with_file_name("verification.bin")).unwrap();
         let manifest = package::parse_manifest(std::str::from_utf8(&declaration).unwrap()).unwrap();
         FILES.with_borrow_mut(|files| {
-            *files = Files::default();
-            files
-                .bytes
-                .insert(manifest_path.clone(), declaration.clone());
+            files.bytes.insert(manifest_path.clone(), declaration);
             files.bytes.insert(record_path, record);
         });
+        assert!(
+            installed
+                .insert(manifest.package_id.clone(), (manifest_path, manifest))
+                .is_none()
+        );
+    }
+    for (manifest_path, manifest) in installed.values() {
         for binary in &manifest.binaries {
             assert!(
                 paths.insert(binary.path.clone()),
@@ -99,7 +106,7 @@ fn generated_builtin_records_authenticate_every_installed_code_binding() {
                 .unwrap_or_else(|| binary.path.strip_prefix('/').unwrap().into());
             let mut bytes = std::fs::read(rootfs.join(path)).unwrap();
             assert!(!bytes.is_empty());
-            let verified = resolver::verified_manifest(&manifest_path, read_file).unwrap();
+            let verified = resolver::verified_manifest(manifest_path, read_file).unwrap();
             let decision = verified.decide_capabilities(&binary.path).unwrap();
             assert!(decision.is_allowed(), "{}", binary.path);
             assert!(
@@ -109,7 +116,15 @@ fn generated_builtin_records_authenticate_every_installed_code_binding() {
                     .all(|name| mnu_abi::capability::metadata(name).is_some())
             );
             let catalog = if binary.kind.as_deref() == Some("application") {
-                Some(image_catalog::Catalog::new(verified, &binary.path).unwrap())
+                Some(
+                    image_catalog::Catalog::resolve(verified, &binary.path, |id| {
+                        let (path, _) = installed.get(id).unwrap_or_else(|| {
+                            panic!("missing dependency {id} for {}", binary.path)
+                        });
+                        resolver::verified_manifest(path, read_file)
+                    })
+                    .unwrap_or_else(|error| panic!("{}: {error:?}", binary.path)),
+                )
             } else {
                 None
             };
@@ -117,7 +132,7 @@ fn generated_builtin_records_authenticate_every_installed_code_binding() {
                 if let Some(catalog) = &catalog {
                     catalog.validate(Source::Root, bytes)
                 } else {
-                    image_catalog::validate_declared_root(&manifest, &binary.path, bytes)
+                    image_catalog::validate_declared_root(manifest, &binary.path, bytes)
                 }
             };
             assert_eq!(validate(&bytes), Ok(()), "{}", binary.path);
@@ -134,14 +149,16 @@ fn generated_builtin_records_authenticate_every_installed_code_binding() {
             assert!(validate(&bytes).is_err(), "extended code {}", binary.path);
             binaries += 1;
         }
+    }
+    for (manifest_path, _) in installed.values() {
         FILES.with_borrow_mut(|files| {
             files
                 .bytes
-                .get_mut(&manifest_path)
+                .get_mut(manifest_path)
                 .unwrap()
                 .extend_from_slice(b"\n# changed manifest\n")
         });
-        assert!(resolver::verified_manifest(&manifest_path, read_file).is_err());
+        assert!(resolver::verified_manifest(manifest_path, read_file).is_err());
     }
     eprintln!(
         "Authenticated {} packages and {binaries} code bindings through the production resolver and catalog",
