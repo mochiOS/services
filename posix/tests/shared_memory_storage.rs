@@ -726,3 +726,51 @@ fn population_and_pin_failures_keep_storage_owned_and_can_be_retried() {
     paging::release_user_frame(frame);
     assert!(!frames().lock().unwrap().contains_key(&frame));
 }
+
+#[test]
+fn shared_write_run_retains_the_existing_bytes_and_only_the_available_prefix() {
+    let memory = shared_memory::SharedMemory::new_resizable(4 * 4096 + 1, 5).unwrap();
+    memory.write_at(4096, &[37]).unwrap();
+    let alias = memory.retain_page(1).unwrap();
+    let mut leaves = [0, 0, 71, 0];
+    let free = leaves.iter_mut().take_while(|slot| **slot == 0);
+    assert_eq!(memory.install_write_run(1, free, |slot, frame| *slot = frame), 2);
+    assert_eq!(leaves[0], alias);
+    assert_eq!(&leaves[2..], &[71, 0]);
+    assert!(!memory.page_is_resident(0));
+    assert!(!memory.page_is_resident(3));
+    let mut bytes = [0xff; 2];
+    memory.read_at(4096, &mut bytes).unwrap();
+    assert_eq!(bytes, [37, 0]);
+    paging::release_user_frame(alias);
+    for frame in &leaves[..2] {
+        paging::release_user_frame(*frame);
+    }
+    let mut tail = [0; 3];
+    assert_eq!(memory.install_write_run(4, tail.iter_mut(), |slot, frame| *slot = frame), 1);
+    assert_eq!(&tail[1..], &[0, 0]);
+    paging::release_user_frame(tail[0]);
+    memory.resize_with(4096, |_, _| Ok(())).unwrap();
+    assert_eq!(memory.install_write_run(1, tail.iter_mut(), |_, _| unreachable!()), 0);
+}
+
+#[test]
+fn shared_write_run_stops_on_allocation_or_retain_failure_and_bounds_speculation() {
+    let memory = shared_memory::SharedMemory::new_resizable(64 * 4096, 64).unwrap();
+    let mut leaves = [0; 64];
+    FAIL_FRAME.set(true);
+    assert_eq!(memory.install_write_run(0, leaves.iter_mut(), |_, _| unreachable!()), 0);
+    FAIL_FRAME.set(false);
+    FAIL_RETAIN.set(true);
+    assert_eq!(memory.install_write_run(0, leaves.iter_mut(), |_, _| unreachable!()), 0);
+    FAIL_RETAIN.set(false);
+    assert!(!memory.page_is_resident(1));
+    let count = memory.install_write_run(0, leaves.iter_mut(), |slot, frame| *slot = frame);
+    assert_eq!(count, 32);
+    assert!(!memory.page_is_resident(32));
+    drop(memory);
+    for &frame in &leaves[..32] {
+        assert_eq!(frames().lock().unwrap()[&frame], 1);
+        paging::release_user_frame(frame);
+    }
+}

@@ -98,3 +98,53 @@ fn main() {
 "#);
     probe::run(&program);
 }
+
+#[test]
+fn shared_write_window_requires_a_stream_and_respects_protection_and_leaf_boundaries() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let mut program = probe::kernel_abi(&root);
+    program.push_str(r#"
+struct Region { start: u64, end: u64, access: u64, shared: bool, dirty_pages: Vec<u64> }
+impl Region {
+    fn access_span(&self, page: u64) -> Option<(u64, u64)> {
+        (page >= self.start && page < self.end).then_some((self.access, self.end))
+    }
+    fn is_shared(&self) -> bool { self.shared }
+"#);
+    program.push_str(probe::between(
+        include_str!("../../../core/src/task/process.rs"),
+        "    pub(crate) fn shared_write_window(",
+        "    pub fn is_writable(",
+    ));
+    program.push_str(r#"
+}
+fn main() {
+    const PAGE: u64 = 4096;
+    let mut r = Region {
+        start: 0, end: 1024 * PAGE, access: mnu_abi::MEMORY_ACCESS_WRITE,
+        shared: true, dirty_pages: vec![0, 2],
+    };
+    assert_eq!(r.shared_write_window(3 * PAGE), 0);
+    r.dirty_pages = (0..70).collect();
+    assert_eq!(r.shared_write_window(70 * PAGE), 32);
+    r.end = 73 * PAGE;
+    assert_eq!(r.shared_write_window(70 * PAGE), 3);
+    r.access |= mnu_abi::MEMORY_ACCESS_EXECUTE;
+    assert_eq!(r.shared_write_window(70 * PAGE), 0);
+    r.access = mnu_abi::MEMORY_ACCESS_READ;
+    assert_eq!(r.shared_write_window(70 * PAGE), 0);
+    r.access = mnu_abi::MEMORY_ACCESS_WRITE;
+    r.shared = false;
+    assert_eq!(r.shared_write_window(70 * PAGE), 0);
+    r.shared = true;
+    r.end = 1024 * PAGE;
+    r.dirty_pages = (0..511).collect();
+    assert_eq!(r.shared_write_window(510 * PAGE), 2);
+    assert_eq!(r.shared_write_window(511 * PAGE), 0);
+}
+"#);
+    probe::run(&program);
+}
