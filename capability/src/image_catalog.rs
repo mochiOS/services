@@ -529,6 +529,15 @@ impl Catalog {
         source: Source<'_>,
         bytes: &[u8],
     ) -> Result<(), syscall::SysError> {
+        self.validate_captured(source, bytes, None)
+    }
+
+    pub(crate) fn validate_captured(
+        &self,
+        source: Source<'_>,
+        bytes: &[u8],
+        pool: Option<&crate::captured_libraries::Libraries>,
+    ) -> Result<(), syscall::SysError> {
         let selected = match source {
             Source::Root => &self.root,
             Source::Dependency { path, .. } | Source::Interpreter { path } => self
@@ -537,9 +546,16 @@ impl Catalog {
                 .find(|image| image.path.as_bytes() == path)
                 .ok_or_else(denied)?,
         };
-        if bytes.len() as u64 != selected.size
-            || Sha256::digest(bytes).as_slice() != selected.digest
-        {
+        if bytes.len() as u64 != selected.size {
+            return Err(denied());
+        }
+        // Only dependencies can be borrowed directly from the sealed pool.
+        // Always compare against the currently authenticated manifest.
+        let measured = match source {
+            Source::Dependency { path, .. } => pool.and_then(|p| p.verified_digest(path, bytes)),
+            _ => None,
+        };
+        if measured.unwrap_or_else(|| Sha256::digest(bytes).into()) != selected.digest {
             return Err(denied());
         }
         if let Source::Dependency { needed, .. } = source

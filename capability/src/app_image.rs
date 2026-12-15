@@ -71,10 +71,10 @@ pub(crate) fn readonly(bytes: &[u8]) -> Result<p::memory_object::MemoryObject, E
     Ok(unsafe { p::memory_object::MemoryObject::from_owned_handle(read) })
 }
 
-pub(crate) trait Libraries {
-    fn get(&self, path: &[u8]) -> Option<&[u8]>;
-}
-pub(crate) struct Mechanisms<'a>(pub(crate) &'a Catalog, pub(crate) Option<&'a dyn Libraries>);
+pub(crate) struct Mechanisms<'a>(
+    pub(crate) &'a Catalog,
+    pub(crate) Option<&'a crate::captured_libraries::Libraries>,
+);
 unsafe extern "C" {
     fn malloc(length: usize) -> *mut c_void;
     fn free(pointer: *mut c_void);
@@ -122,7 +122,9 @@ unsafe impl Backend for Mechanisms<'_> {
         Ok(())
     }
     fn validate_captured(&self, source: Source<'_>, bytes: &[u8]) -> Result<(), i32> {
-        self.0.validate(source, bytes).map_err(native)
+        self.0
+            .validate_captured(source, bytes, self.1)
+            .map_err(native)
     }
     fn entropy(&self, output: &mut [u8]) -> Result<(), i32> {
         let count = p::syscall::call2(

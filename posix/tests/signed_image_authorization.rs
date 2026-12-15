@@ -26,6 +26,9 @@ mod library_image_tests;
 #[path = "../../capability/src/standalone_image.rs"]
 mod standalone_image;
 #[allow(dead_code)]
+#[path = "../../capability/src/captured_libraries.rs"]
+mod captured_libraries;
+#[allow(dead_code)]
 #[path = "../../capability/src/image_catalog.rs"]
 mod image_catalog;
 #[path = "../../capability/src/installed_image.rs"]

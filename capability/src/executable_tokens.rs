@@ -34,11 +34,6 @@ impl Code {
         self.root.len() + self.libraries.bytes().len()
     }
 }
-impl app_image::Libraries for Code {
-    fn get(&self, path: &[u8]) -> Option<&[u8]> {
-        self.libraries.get(path)
-    }
-}
 struct Grant {
     identity: ApplicationIdentity,
     caller_image: [u8; 32],
@@ -217,7 +212,7 @@ pub(crate) fn request(
     let bytes = if request.operation == wire::ROOT {
         code.root()
     } else {
-        app_image::Libraries::get(&*code, request.name.as_bytes()).ok_or_else(|| error(-2))?
+        code.libraries.get(request.name.as_bytes()).ok_or_else(|| error(-2))?
     };
     let object = app_image::readonly(bytes)?;
     let after = p::execution_peer::capture(sender)?;

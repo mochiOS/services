@@ -30,6 +30,9 @@ mod consent;
 #[path = "../../capability/src/consent_peer.rs"]
 mod consent_peer;
 #[allow(dead_code)]
+#[path = "../../capability/src/captured_libraries.rs"]
+mod captured_libraries;
+#[allow(dead_code)]
 #[path = "../../capability/src/image_catalog.rs"]
 mod image_catalog;
 #[allow(dead_code)]

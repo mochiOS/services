@@ -225,7 +225,7 @@ fn authorize_input(
             reader.measure(&mut replay_owner, credentials.into())
         }
         Source::Captured(pool, environment) => {
-            mechanisms = app_image::Mechanisms(&catalog, Some(pool));
+            mechanisms = app_image::Mechanisms(&catalog, Some(&pool.libraries));
             direct_owner.measure_captured(
                 &mechanisms,
                 pool.libraries.bytes(),

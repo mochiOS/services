@@ -54,6 +54,20 @@ fn parent() -> Arc<Libraries> {
 }
 
 #[test]
+fn digest_reuse_needs_the_exact_verified_slice_and_path() {
+    let pool = parent();
+    let bytes = pool.get(A.as_bytes()).unwrap();
+    assert_eq!(
+        pool.verified_digest(A.as_bytes(), bytes),
+        Some(signed()[0].2)
+    );
+    assert_eq!(pool.verified_digest(B.as_bytes(), bytes), None);
+    assert_eq!(pool.verified_digest(A.as_bytes(), &bytes[..2]), None);
+    assert_eq!(pool.verified_digest(A.as_bytes(), &bytes.to_vec()), None);
+    assert_eq!(parent().verified_digest(A.as_bytes(), bytes), None);
+}
+
+#[test]
 fn two_children_share_the_original_slices_without_payload_reads() {
     let original = parent();
     let mut opens = 0;
@@ -166,4 +180,15 @@ fn budget_eviction_preserves_inflight_references_and_frees_on_last_release() {
     assert_eq!(pool.bytes(), b"onetwo");
     drop(pool);
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn a_later_read_cannot_change_a_previously_captured_library() {
+    let result = Libraries::capture(signed(), 6, None, |path, size, mut out| {
+        if path == B {
+            out.as_mut().unwrap()[0] ^= 1;
+        }
+        read(path, size, out)
+    });
+    assert_eq!(result.err().unwrap().raw(), -13);
 }
