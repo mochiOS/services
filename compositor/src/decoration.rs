@@ -608,7 +608,14 @@ pub(crate) fn handle_request(
             if opcode == OP_DECOR_MINIMIZE {
                 windows[window_index].minimize();
             } else {
+                // A legacy 12-byte request uses the full display. Only the authenticated
+                // decorator can supply a bottom inset or refit an already maximized window.
+                let inset = read_u32(request, 12).unwrap_or(0);
+                let refit = read_u32(request, 16) == Some(1);
                 let maximizing = windows[window_index].state != WINDOW_STATE_MAXIMIZED;
+                if refit && (maximizing || windows[window_index].pending_restore) {
+                    return reply;
+                }
                 if let Some(content_index) =
                     content_surface_index_for_window(surfaces, &windows[window_index])
                 {
@@ -620,12 +627,15 @@ pub(crate) fn handle_request(
                         windows[window_index].normal_y = surfaces[content_index].y;
                         windows[window_index].normal_width = current_width;
                         windows[window_index].normal_height = current_height;
+                    }
+                    if maximizing || refit {
                         let insets = windows[window_index].insets;
                         let width = display_width
                             .saturating_sub(insets.left)
                             .saturating_sub(insets.right)
                             .max(1);
                         let height = display_height
+                            .saturating_sub(inset)
                             .saturating_sub(insets.top)
                             .saturating_sub(insets.bottom)
                             .max(1);
