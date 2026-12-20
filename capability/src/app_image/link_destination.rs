@@ -1,4 +1,4 @@
-use super::{p, status};
+use super::{native, p, status};
 use mochios_posix_client::newlib_errno as errno;
 type Error = p::syscall::SysError;
 
@@ -27,28 +27,33 @@ pub(crate) struct LinkDestination {
 
 impl mochios_posix_client::image_preparation::LinkTarget for LinkDestination {
     fn allocate(&mut self, length: usize) -> Result<Option<&mut [u8]>, i32> {
-        // Small images cost less to copy than to map. Keep the ordinary
-        // allocation path available if the process has no spare mapping.
+        // Never fall back to a large, lazily committed heap buffer on ENOMEM.
         if length < mnu_abi::provider::MAX_SHARED_READ_LEN {
             return Ok(None);
         }
-        let Ok(image) = p::memory_object::MemoryObject::create_resizable(length as u64) else {
-            return Ok(None);
-        };
+        let image = p::memory_object::MemoryObject::create_resizable(length as u64)
+            .map_err(native)?;
         let access = p::syscall::MEMORY_ACCESS_READ | p::syscall::MEMORY_ACCESS_WRITE;
-        let Ok(mapping) = image.map(0, length as u64, access) else {
-            return Ok(None);
-        };
+        let mapping = image.map(0, length as u64, access).map_err(native)?;
         let address = mapping.address() as *mut u8;
         if address.is_null() || mapping.capacity() < length as u64 || length > isize::MAX as usize {
             return Err(errno::EIO);
         }
-        self.mapped = Some((mapping, image));
         // SAFETY: this fresh zero-backed object has a single mapping and no
         // delegated handles. Its unique borrow is bounded by the owner above.
-        Ok(Some(unsafe {
-            core::slice::from_raw_parts_mut(address, length)
-        }))
+        let output = unsafe { core::slice::from_raw_parts_mut(address, length) };
+        // Populate through fallible kernel copyout before the linker stores
+        // into demand-paged memory. A direct memcpy cannot recover from a
+        // page fault on an exhausted guest. The source is a separate, private zero object.
+        let zero = p::memory_object::MemoryObject::create(64 * 1024).map_err(native)?;
+        for chunk in output.chunks_mut(64 * 1024) {
+            let written = p::handle::read_at(zero.handle(), chunk, 0).map_err(native)?;
+            if written != chunk.len() {
+                return Err(errno::ENOMEM);
+            }
+        }
+        self.mapped = Some((mapping, image));
+        Ok(Some(output))
     }
 }
 
