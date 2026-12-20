@@ -186,6 +186,14 @@ fn import_legacy(
                 limit: 16 * 1024,
             }],
         ),
+        "org.mochios.terra" => (
+            "/libraries/applications/org.mochios.terra/users",
+            &[LegacyEntry {
+                name: "browser-v1.json",
+                backup: "",
+                limit: 2 * 1024 * 1024,
+            }],
+        ),
         "org.mochios.calendar" => (
             "/libraries/applications/org.mochios.calendar/users",
             &[LegacyEntry {
@@ -247,7 +255,7 @@ fn import_legacy(
             let input = match client
                 .open_at(OpenAtBase::Directory(*legacy), flags, 0, name)
                 .or_else(|error| match error {
-                    ClientError::Remote(-2) => {
+                    ClientError::Remote(-2) if !backup.is_empty() => {
                         client.open_at(OpenAtBase::Directory(*legacy), flags, 0, backup)
                     }
                     error => Err(error),
