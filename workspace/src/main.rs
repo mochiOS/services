@@ -78,7 +78,7 @@ struct PendingFilePanel {
 
 #[derive(Debug)]
 struct RegisteredControlCenterCard {
-    owner_process: u64,
+    owner: (u8, [u8; 32], Vec<u8>),
     bundle_id: String,
     item_id: String,
     title: String,
@@ -255,7 +255,7 @@ impl WorkspaceService {
             | protocol::OP_FILE_TARGET_ABORT
             | protocol::OP_APPLICATION_REGISTER
             | protocol::OP_APPLICATION_ACTIVATE => "ipc.client",
-            protocol::OP_APPLICATION_LAUNCH => "process.spawn",
+            protocol::OP_APPLICATION_LAUNCH | protocol::OP_CONTROL_CENTER_CARD_REFRESH => "process.spawn",
             protocol::OP_CONTROL_CENTER_CARD_REGISTER => "control-center.register",
             protocol::OP_CONTROL_CENTER_CARD_SNAPSHOT => "control-center.read",
             protocol::OP_NOTIFICATION_POST => "notification.send",
@@ -324,6 +324,19 @@ impl WorkspaceService {
             }
             protocol::OP_APPLICATION_REGISTER => self.application_register(sender, request),
             protocol::OP_APPLICATION_ACTIVATE => self.application_activate(sender, request),
+            protocol::OP_CONTROL_CENTER_CARD_REFRESH => {
+                let result = if platform::capability::check_thread(sender, "control-center.read") == Ok(1)
+                    && platform::execution_peer::capture_builtin(sender, b"org.mochios.binder").is_ok()
+                {
+                    refresh_card(request.payload)
+                } else {
+                    Err(platform::syscall::EACCES)
+                };
+                match result {
+                    Ok(pid) => self.reply_status(sender, request.request_id, 0, pid),
+                    Err(code) => self.reply_status(sender, request.request_id, code as i32, 0),
+                }
+            }
             protocol::OP_APPLICATION_LAUNCH => {
                 let result = std::str::from_utf8(request.payload)
                     .ok()
@@ -384,20 +397,24 @@ impl WorkspaceService {
             );
             return;
         }
-        let Some(owner_process) = platform::ipc::endpoint_owner_process(sender).ok() else {
-            self.reply_status(
-                sender,
-                request.request_id,
-                mochi_user_syscall::EACCES as i32,
-                0,
-            );
+        let Ok(peer) = platform::execution_peer::capture(sender) else {
+            self.reply_status(sender, request.request_id, mochi_user_syscall::EACCES as i32, 0);
             return;
         };
+        let identity = &peer.context;
+        if identity.package_id.get(..identity.package_id_len as usize) != Some(card.bundle_id.as_bytes()) {
+            self.reply_status(sender, request.request_id, mochi_user_syscall::EACCES as i32, 0);
+            return;
+        }
+        // A provider may exit between refreshes. Bind updates to the measured
+        // publisher and package across restarts rather than a recycled PID.
+        let owner = (identity.provenance, identity.subject_key_id,
+            identity.developer_id[..identity.developer_id_len as usize].to_vec());
         let key = (card.bundle_id.to_owned(), card.item_id.to_owned());
         if self
             .control_center_cards
             .get(&key)
-            .is_some_and(|existing| existing.owner_process != owner_process)
+            .is_some_and(|existing| existing.owner != owner)
         {
             self.reply_status(
                 sender,
@@ -408,7 +425,7 @@ impl WorkspaceService {
             return;
         }
         let registered = RegisteredControlCenterCard {
-            owner_process,
+            owner,
             bundle_id: key.0.clone(),
             item_id: key.1.clone(),
             title: card.title.to_owned(),
@@ -2243,6 +2260,33 @@ fn parse_string_literals(text: &str) -> Vec<String> {
     values
 }
 
+fn declares_background_card(manifest: &str, id: &str) -> bool {
+    manifest.split("[[application.control_center_items]]").skip(1).take(8).any(|section| {
+        let fields = section.lines().take_while(|line| !line.trim_start().starts_with('['))
+            .collect::<Vec<_>>().join("\n");
+        parse_string_field(&fields, "id").as_deref() == Some(id)
+            && parse_string_field(&fields, "action").as_deref() == Some("show-card")
+            && parse_string_field(&fields, "refresh").as_deref() == Some("background")
+    })
+}
+
+fn refresh_card(payload: &[u8]) -> Result<u64, u64> {
+    let (bundle, item) = std::str::from_utf8(payload).ok()
+        .and_then(|value| value.split_once('\0')).ok_or(platform::syscall::EINVAL)?;
+    if !valid_identifier(bundle, protocol::MAX_BUNDLE_ID_LEN)
+        || item.is_empty() || item.len() > protocol::MAX_CONTROL_CENTER_ITEM_ID_LEN
+        || !item.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    { return Err(platform::syscall::EINVAL); }
+    let apps = installed_applications();
+    let app = application_by_bundle(&apps, bundle).ok_or(platform::syscall::ENOENT)?;
+    let root = Path::new(&app.entry_path).parent().ok_or(platform::syscall::EINVAL)?;
+    let manifest = fs::read_to_string(root.join("manifest.toml")).map_err(|_| platform::syscall::ENOENT)?;
+    if parse_string_field(&manifest, "id").as_deref() != Some(bundle)
+        || !declares_background_card(&manifest, item)
+    { return Err(platform::syscall::EACCES); }
+    launch_executable(&app.entry_path, &[format!("--control-center-card={item}")])
+}
+
 fn launch_application(application: &InstalledApplication) -> Result<u64, u64> {
     launch_executable(&application.entry_path, &[])
 }
@@ -2681,6 +2725,24 @@ mod tests {
         payload.extend_from_slice(&10u16.to_le_bytes());
         payload.extend_from_slice(b"txttext/plainbad bundle");
         assert!(decode_association_request(&payload).is_none());
+    }
+
+    #[test]
+    fn background_refresh_requires_opt_in_on_the_same_card() {
+        let manifest = r#"[[application.control_center_items]]
+id = "one"
+action = "show-card"
+[[application.control_center_items]]
+id = "two"
+action = "show-card"
+refresh = "background"
+"#;
+        assert!(!declares_background_card(manifest, "one"));
+        assert!(declares_background_card(manifest, "two"));
+        assert!(!declares_background_card(manifest, "missing"));
+        assert!(!declares_background_card(&manifest.replace("show-card","open-application"), "two"));
+        assert!(refresh_card(b"org.example\0../file").is_err());
+        assert!(refresh_card(b"org.example\0two\0extra").is_err());
     }
 
     #[test]
