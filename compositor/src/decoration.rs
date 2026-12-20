@@ -440,7 +440,7 @@ pub(crate) fn handle_request(
                     windows[window_index].fit_initial_frame(
                         &mut surfaces[content_index],
                         display_width,
-                        display_height,
+                        display_height.saturating_sub(read_u32(request, 36).unwrap_or(0)),
                     )
                 });
             reposition_window_surfaces(surfaces, &windows[window_index]);
