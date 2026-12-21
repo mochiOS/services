@@ -1,3 +1,6 @@
+#[path = "support/process_activity.rs"]
+mod process_activity;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -9,12 +12,7 @@ fn native_counter_accumulates_concurrent_threads_and_survives_retirement() {
         .find("#[derive(Clone, Copy, Debug, PartialEq, Eq)]")
         .unwrap()
         + start;
-    let authority = include_str!("../../../core/src/task/authority_transition.rs");
-    let authority = authority.split("const FROZEN").nth(1).unwrap()
-        .split("pub(crate) struct Mutation").next().unwrap();
-    let mut program = String::from("mod authority_transition {\nuse core::sync::atomic::{AtomicU64, Ordering};\nconst FROZEN");
-    program.push_str(authority);
-    program.push_str("\n}\n");
+    let mut program = process_activity::module();
     program.push_str(
         r#"
 mod native {
@@ -163,9 +161,11 @@ fn both_timer_sources_classify_the_interrupted_cpu_mode_before_switching_address
         .split("let should_schedule")
         .next()
         .unwrap();
-    assert_eq!(tick.matches("thread.note_cpu_tick(user_mode)").count(), 2);
+    assert!(tick.contains("with_thread_at_slot_mut(slot, account_tick)"));
+    assert!(tick.contains("with_thread_mut(id, account_tick)"));
+    assert_eq!(tick.matches("thread.note_cpu_tick(user_mode)").count(), 1);
     assert!(
         tick.find("thread.note_cpu_tick(user_mode)").unwrap()
-            < tick.find("t.in_syscall()").unwrap()
+            < tick.find("thread.in_syscall()").unwrap()
     );
 }

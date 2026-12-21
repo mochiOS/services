@@ -1,3 +1,6 @@
+#[path = "support/process_activity.rs"]
+mod process_activity;
+
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -88,6 +91,7 @@ pub fn run() {
     )));
     fs::create_dir(&temporary.0).unwrap();
     let binary = temporary.0.join("probe");
+    probe.insert_str(0, &process_activity::module());
     probe.insert_str(0, include_str!("support/unmeasured_memory.inc"));
     let mut compiler = Command::new("rustc")
         .args(["--edition=2021", "-Awarnings", "-"])

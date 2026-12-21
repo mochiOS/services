@@ -1,6 +1,9 @@
 //! Execute production wait admission/cleanup, exit-waiter storage and the
 //! retained lifecycle object. Scheduler/timer callbacks are controlled host
 //! boundaries, not an end-to-end context-switch test.
+#[path = "support/process_activity.rs"]
+mod process_activity;
+
 #[allow(dead_code)]
 #[path = "support/native_error_probe.rs"]
 mod probe;
@@ -55,7 +58,10 @@ impl<T> SpinLock<T>{const fn new(value:T)->Self{Self(std::sync::Mutex::new(value
         "#[path={:?}]mod abi;pub use abi::*;\n",
         root.join("core/crates/abi/src/lib.rs")
     ));
-    program.push_str("mod task {pub type ThreadId=u64;#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct ProcessId(pub u64);impl ProcessId{pub fn as_u64(self)->u64{self.0}}pub struct ThreadQueue;impl ThreadQueue{pub const MAX_THREADS:usize=4;}\npub mod process {use crate::{mnu_abi,SpinLock};use super::ProcessId;use std::{vec::Vec,sync::{Arc,atomic::{AtomicU8,AtomicU64,Ordering}}};\n");
+    program.push_str(include_str!("support/unmeasured_memory.inc"));
+    program.push_str("mod task {");
+    program.push_str(&process_activity::module());
+    program.push_str("pub type ThreadId=u64;#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct ProcessId(pub u64);impl ProcessId{pub fn as_u64(self)->u64{self.0}}pub struct ThreadQueue;impl ThreadQueue{pub const MAX_THREADS:usize=4;}\npub mod process {use crate::{mnu_abi,SpinLock};use super::ProcessId;use std::{vec::Vec,sync::{Arc,atomic::{AtomicU8,AtomicU64,Ordering}}};\n");
     program.push_str(probe::between(
         process,
         "#[derive(Debug)]\npub struct ProcessObject",

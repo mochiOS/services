@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 #[test]
 fn actual_selection_releases_queue_before_process_lookup_and_scheduler_update() {
     let source = include_str!("../../../core/src/task/scheduler.rs");
+    let helper = source.find("fn running_slot(").unwrap();
     let start = source.find("fn select_next_thread()").unwrap();
     let end = start + source[start..].find("\n}\n").unwrap() + 3;
     let mut program = String::from(
@@ -51,6 +52,10 @@ mod task {
 }
 #[macro_export] macro_rules! debug { ($($tokens:tt)*) => {} }
 fn current_thread_id() -> Option<u64> { Some(1) }
+fn current_thread_slot() -> Option<usize> {
+    // Exercise the fallback when the cached slot belongs to another thread.
+    Some(usize::from(MISSING.load(std::sync::atomic::Ordering::Acquire)))
+}
 fn time_slice_ticks_for_thread(foreground: bool, priority: u32, interactive: u32, burst: u32) -> u64 {
     assert_eq!((interactive, burst), (11, 12));
     if MISSING.load(std::sync::atomic::Ordering::Acquire) { assert_eq!((foreground, priority), (false, 0)); 1 }
@@ -66,6 +71,7 @@ static SCHEDULER: SchedulerLock = SchedulerLock(Mutex::new(Scheduler { slice: 0,
 fn scheduler() -> &'static SchedulerLock { &SCHEDULER }
 "#,
     );
+    program.push_str(&source[helper..start].replace("super::thread::ThreadQueue", "Queue"));
     program.push_str(&source[start..end]);
     program.push_str(
         r#"

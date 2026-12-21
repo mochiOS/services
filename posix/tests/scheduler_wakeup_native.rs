@@ -8,17 +8,24 @@ fn remote_wake_is_sent_after_queue_unlock_and_preserves_wake_latches() {
 #![allow(dead_code)]
 use std::sync::{Mutex, MutexGuard};
 #[derive(Clone,Copy,PartialEq,Eq,Debug)] enum ThreadState { Sleeping, Blocked, Ready, Running, Terminated }
-#[derive(Clone,Copy)] struct ThreadId(u64);
+#[derive(Clone,Copy,PartialEq)] struct ThreadId(u64);
 struct Thread { state: ThreadState, cpu: Option<usize>, pending: bool, interactive: bool }
 impl Thread {
     fn state(&self) -> ThreadState { self.state }
     fn cpu_affinity(&self) -> Option<usize> { self.cpu }
     fn note_interactive_wakeup(&mut self) { self.interactive = true; }
+    fn id(&self) -> ThreadId { ThreadId(1) }
+    fn take_pending_wakeup(&mut self) -> bool { std::mem::take(&mut self.pending) }
+    fn is_scheduling_suspended(&self) -> bool { false }
+    fn note_voluntary_yield(&mut self) {}
     fn set_pending_wakeup(&mut self) { self.pending = true; }
 }
+fn current_thread_slot() -> Option<usize> { Some(0) }
+fn current_thread_id() -> Option<ThreadId> { Some(ThreadId(1)) }
 struct Queue(Thread);
 impl Queue {
     fn slot_index(&self, id: ThreadId) -> Option<usize> { (id.0 == 1).then_some(0) }
+    fn get_slot(&self, _: usize) -> Option<&Thread> { Some(&self.0) }
     fn get_slot_mut(&mut self, _: usize) -> Option<&mut Thread> { Some(&mut self.0) }
     fn set_state_at_slot(&mut self, _: usize, state: ThreadState) { self.0.state = state; }
 }
@@ -42,6 +49,10 @@ mod smp {
         "pub fn wake_thread(",
         "/// 現在のスレッドをスリープ状態にする。",
     ));
+    let scheduler = include_str!("../../../core/src/task/scheduler.rs");
+    program.push_str(&probe::definition(scheduler, "fn running_slot(")
+        .replace("super::thread::ThreadQueue", "Queue"));
+    program.push_str(&probe::definition(scheduler, "pub fn sleep_thread_unless_woken("));
     program.push_str(r#"
 fn main() {
     for state in [ThreadState::Sleeping, ThreadState::Blocked, ThreadState::Ready, ThreadState::Running, ThreadState::Terminated] {
@@ -62,6 +73,17 @@ fn main() {
     INTERRUPTS.lock().unwrap().clear();
     wake_registered_waiter(ThreadId(99));
     assert!(INTERRUPTS.lock().unwrap().is_empty());
+
+    let id = ThreadId(1);
+    THREAD_QUEUE.lock().0 = Thread { state: ThreadState::Running, cpu: Some(1), pending: false, interactive: false };
+    wake_registered_waiter(id);
+    assert!(!sleep_thread_unless_woken(id));
+    assert_eq!(THREAD_QUEUE.lock().0.state, ThreadState::Running);
+    assert!(sleep_thread_unless_woken(id));
+    assert_eq!(THREAD_QUEUE.lock().0.state, ThreadState::Sleeping);
+    wake_registered_waiter(id);
+    assert_eq!(THREAD_QUEUE.lock().0.state, ThreadState::Ready);
+    assert_eq!(*INTERRUPTS.lock().unwrap(), vec![(1, WAKE_VECTOR)]);
 }
 "#);
     probe::run(&program);

@@ -44,15 +44,16 @@ mod task {
     pub fn with_thread<T>(_: u64, callback: impl FnOnce(&Thread) -> T) -> Option<T> { Some(callback(&Thread)) }
     pub static WAKES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
     pub fn wake_registered_waiter(thread: u64) { WAKES.lock().unwrap().push(thread); }
+    pub static YIELDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub fn sleep_thread_unless_woken(_: u64) -> bool {
         let action = crate::ACTION.swap(0, std::sync::atomic::Ordering::AcqRel);
         assert_ne!(action, 0, "unexpected indefinite wait");
         if action == 1 { crate::NOW.store(5, std::sync::atomic::Ordering::Release); }
         else if action == 2 { crate::UPCALL.store(1, std::sync::atomic::Ordering::Release); }
-        else { assert_eq!(crate::actual::wake(action, 1), 1); }
+        else { assert_eq!(crate::actual::wake(action, 1), 1); return false; }
         true
     }
-    pub fn yield_now() {}
+    pub fn yield_now() { YIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
 fn copy_from_user_native(address: u64, bytes: &mut [u8]) -> Result<(), Error> {
     if let Some(error)=COPY_ERROR.with(|value|value.get()){return Err(error);}
@@ -147,8 +148,10 @@ pub fn test() {
     let same = [primary, 0u64];
     ACTION.store(primary, Ordering::Release);
     assert_eq!(wait_guarded(primary, 0, 8, u64::MAX, same.as_ptr() as u64), 0);
+    assert_eq!(task::YIELDS.load(Ordering::Relaxed), 0);
     ACTION.store(1, Ordering::Release);
     assert_eq!(wait_guarded(primary, 0, 8, 5, guard), 2);
+    assert_eq!(task::YIELDS.load(Ordering::Relaxed), 1);
     NOW.store(0, Ordering::Release);
     ARM_OK.store(0, Ordering::Release);
     assert_eq!(wait_guarded(primary, 0, 8, 5, guard), Error::ResourceUnavailable.into_raw());
