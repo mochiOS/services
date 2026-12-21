@@ -35,7 +35,7 @@ static THREAD_QUEUE: Lock = Lock(Mutex::new(Queue(Thread {
     state: ThreadState::Sleeping, cpu: Some(1), pending: false, interactive: false,
 })));
 static INTERRUPTS: Mutex<Vec<(u32,u8)>> = Mutex::new(Vec::new());
-mod percpu { pub fn current_cpu_id() -> usize { 0 } }
+mod percpu { pub const MAX_CPUS: usize = 2; pub fn current_cpu_id() -> usize { 0 } }
 mod smp {
     pub fn send_fixed_ipi(cpu: u32, vector: u8) -> bool {
         assert!(crate::THREAD_QUEUE.0.try_lock().is_ok(), "IPI was sent under the queue lock");
@@ -50,6 +50,7 @@ mod smp {
         "/// 現在のスレッドをスリープ状態にする。",
     ));
     let scheduler = include_str!("../../../core/src/task/scheduler.rs");
+    program.push_str(probe::between(scheduler, "static WAKE_PENDING:", "fn running_slot("));
     program.push_str(&probe::definition(scheduler, "fn running_slot(")
         .replace("super::thread::ThreadQueue", "Queue"));
     program.push_str(&probe::definition(scheduler, "pub fn sleep_thread_unless_woken("));
@@ -59,12 +60,15 @@ fn main() {
         for cpu in [None, Some(0), Some(1)] {
             for registered in [false, true] {
                 THREAD_QUEUE.lock().0 = Thread { state, cpu, pending: false, interactive: false };
+                for pending in &WAKE_PENDING { pending.store(false, std::sync::atomic::Ordering::Relaxed); }
                 INTERRUPTS.lock().unwrap().clear();
                 if registered { wake_registered_waiter(ThreadId(1)); } else { wake_thread(ThreadId(1)); }
                 let queue = THREAD_QUEUE.lock();
                 let transitioned = matches!(state, ThreadState::Sleeping | ThreadState::Blocked);
                 assert_eq!(queue.0.state, if transitioned { ThreadState::Ready } else { state });
                 assert_eq!(queue.0.interactive, transitioned);
+                assert_eq!(wake_pending(), transitioned && cpu == Some(0));
+                assert_eq!(WAKE_PENDING[1].load(std::sync::atomic::Ordering::Relaxed), transitioned && cpu == Some(1));
                 assert_eq!(queue.0.pending, state == ThreadState::Ready || state == ThreadState::Running && registered);
                 assert_eq!(*INTERRUPTS.lock().unwrap(), if transitioned && cpu == Some(1) { vec![(1,WAKE_VECTOR)] } else { vec![] });
             }

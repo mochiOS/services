@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 #[test]
 fn actual_selection_releases_queue_before_process_lookup_and_scheduler_update() {
     let source = include_str!("../../../core/src/task/scheduler.rs");
-    let helper = source.find("fn running_slot(").unwrap();
+    let helper = source.find("static WAKE_PENDING:").unwrap();
     let start = source.find("fn select_next_thread()").unwrap();
     let end = start + source[start..].find("\n}\n").unwrap() + 3;
     let mut program = String::from(
@@ -40,7 +40,7 @@ static THREAD_QUEUE: QueueLock = QueueLock(Mutex::new(Queue { threads: [
     Thread { id: 2, pid: 20, state: ThreadState::Ready, affinity: None }
 ] }));
 static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-mod percpu { pub fn current_cpu_id() -> usize { 0 } }
+mod percpu { pub const MAX_CPUS: usize = 2; pub fn current_cpu_id() -> usize { 0 } }
 mod task {
     pub struct Process;
     impl Process { pub fn priority(&self) -> u32 { 7 } pub fn is_foreground(&self) -> bool { true } }
@@ -78,10 +78,12 @@ fn scheduler() -> &'static SchedulerLock { &SCHEDULER }
 fn main() {
     for missing in [false, true] {
         MISSING.store(missing, std::sync::atomic::Ordering::Release);
+        WAKE_PENDING[0].store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(select_next_thread(), Some((2, 1)));
         let queue = THREAD_QUEUE.lock();
         assert_eq!(queue.threads[1].state, ThreadState::Running);
         assert_eq!(queue.threads[1].affinity, Some(0)); drop(queue);
+        assert!(!wake_pending());
         assert_eq!(SCHEDULER.lock().slice, if missing { 1 } else { 2 });
     }
     assert_eq!(SCHEDULER.lock().resets, 2);
