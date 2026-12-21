@@ -79,6 +79,11 @@ unsafe extern "C" {
     fn malloc(length: usize) -> *mut c_void;
     fn free(pointer: *mut c_void);
 }
+// Large transient linker buffers must release their pages before a child
+// starts. Store the owner inline so deallocation needs no global registry.
+#[repr(align(16))]
+struct Scratch(Option<LinkDestination>);
+
 // This Rust broker installs no callbacks that abandon Rust frames. Its C
 // allocator supplies max_align_t storage; owned references are always fresh.
 unsafe impl Backend for Mechanisms<'_> {
@@ -86,10 +91,36 @@ unsafe impl Backend for Mechanisms<'_> {
         operation()
     }
     fn allocate(length: usize) -> *mut u8 {
-        unsafe { malloc(length) }.cast()
+        use mochios_posix_client::image_preparation::LinkTarget;
+        let null = core::ptr::null_mut();
+        let Some(size) = length.checked_add(core::mem::size_of::<Scratch>()) else {
+            return null;
+        };
+        let mut storage = LinkDestination::default();
+        let (base, owner) = match storage.allocate(size) {
+            Ok(Some(bytes)) => (bytes.as_mut_ptr().cast::<Scratch>(), Some(storage)),
+            Ok(None) => (unsafe { malloc(size) }.cast::<Scratch>(), None),
+            Err(_) => return null,
+        };
+        if base.is_null() {
+            return null;
+        }
+        // Both allocators provide at least 16-byte alignment.
+        unsafe {
+            base.write(Scratch(owner));
+            base.add(1).cast()
+        }
     }
     unsafe fn deallocate(pointer: *mut u8) {
-        unsafe { free(pointer.cast()) };
+        if pointer.is_null() {
+            return;
+        }
+        // Move the owner off the mapping before its destructor unmaps it.
+        let base = unsafe { pointer.cast::<Scratch>().sub(1) };
+        let Scratch(owner) = unsafe { base.read() };
+        if owner.is_none() {
+            unsafe { free(base.cast()) };
+        }
     }
     fn close(handle: u32) {
         let _ = p::handle::close(handle);
