@@ -270,52 +270,65 @@ pub(crate) fn request(
     if request.operation == wire::CHECK {
         return Ok(None);
     }
-    let mut tree = mochios_filesystem_protocol::readonly_tree::begin();
-    let mut count = 0;
-    for file in &set.files {
-        if request.operation == wire::OPEN && file.name != request.name {
-            continue;
+    let selected = || set.files.iter().filter(|file| {
+        request.operation != wire::OPEN || file.name == request.name
+    });
+    let mut layout = tree_stream::Layout::default();
+    for file in selected() {
+        layout.add(&file.name, file.size).map_err(|_| error(-27))?;
+    }
+    if request.operation == wire::OPEN && layout.count != 1 {
+        return Err(error(-2));
+    }
+    // The writable handle stays private until every signed digest matches.
+    let output = p::memory_object::MemoryObject::create_resizable(layout.len as u64)?;
+    let mut position = 0;
+    let mut emit = |mut data: &[u8]| -> Result<(), Error> {
+        while !data.is_empty() {
+            let n = p::handle::write_at(output.handle(), data, position)?;
+            if n == 0 || n > data.len() {
+                return Err(error(-5));
+            }
+            position += n as u64;
+            data = &data[n..];
         }
-        let limit = usize::try_from(file.size).map_err(|_| error(-27))?;
-        if limit > 128 * 1024 * 1024 {
-            return Err(error(-27));
+        Ok(())
+    };
+    emit(&layout.header())?;
+    let mut buffer = vec![0u8; 32 * 1024];
+    for file in selected() {
+        emit(&tree_stream::entry(&file.name, file.size))?;
+        emit(file.name.as_bytes())?;
+        let (owner, _) = open_checked(&file.path, file.size as usize, 0, None)?;
+        let mut hash = Sha256::new();
+        let mut offset = 0u64;
+        while offset < file.size {
+            let limit = buffer.len().min((file.size - offset) as usize);
+            let n = p::handle::read_at(owner.0.handle, &mut buffer[..limit], offset)?;
+            if n == 0 || n > limit {
+                return Err(error(-5));
+            }
+            hash.update(&buffer[..n]);
+            emit(&buffer[..n])?;
+            offset += n as u64;
         }
-        let bytes = read_asset(&file.path, limit).map_err(|error| {
-            let _ = p::logger::write_status_fmt(format_args!(
-                "capability.service: resource capture failed raw={}\n",
-                error.raw()
-            ));
-            error
-        })?;
-        // Use the retained snapshot, never a later package-index lookup.
-        if bytes.len() != limit
-            || !file
-                .digest
-                .eq_ignore_ascii_case(&alloc::format!("sha256:{:x}", Sha256::digest(&bytes)))
+        if p::handle::read_at(owner.0.handle, &mut [0], offset)? != 0
+            || !file.digest.eq_ignore_ascii_case(&format!("sha256:{:x}", hash.finalize()))
         {
             return Err(error(-13));
         }
-        mochios_filesystem_protocol::readonly_tree::append(&mut tree, &file.name, &bytes)
-            .map_err(|_| error(-27))?;
-        count += 1;
     }
-    if request.operation == wire::OPEN && count != 1 {
-        return Err(error(-2));
+    if position != layout.len as u64 {
+        return Err(error(-5));
     }
-    let ram = crate::app_image::readonly(&tree).map_err(|error| {
-        let _ = p::logger::write_status_fmt(format_args!(
-            "capability.service: resource backing failed raw={}\n",
-            error.raw()
-        ));
-        error
-    })?;
+    let ram = crate::app_image::attenuate(output)?;
     let root = crate::persistent_grant::with_client(|client| {
         client.create_readonly_tree(
             ObjectHandleAttachment {
                 handle: ram.handle(),
                 rights: mnu_abi::HANDLE_RIGHT_READ | mnu_abi::HANDLE_RIGHT_TRANSFER,
             },
-            tree.len(),
+            layout.len,
         )
     })
     .map_err(|error| {
@@ -368,11 +381,7 @@ impl Drop for Reference {
     }
 }
 
-pub(crate) fn read_asset(path: &str, limit: usize) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    read_with_mode(path, limit, 0, Some(&mut bytes), None)?;
-    Ok(bytes)
-}
+mod tree_stream;
 
 pub(crate) fn read_executable(path: &str, limit: usize, bytes: &mut Vec<u8>) -> Result<(), Error> {
     read_with_mode(path, limit, 0o555, Some(bytes), None)?;
@@ -394,6 +403,40 @@ fn read_with_mode(
     bytes: Option<&mut Vec<u8>>,
     directory: Option<&mut Option<(String, Reference)>>,
 ) -> Result<Option<Binding>, Error> {
+    let (owner, binding) = open_checked(path, limit, required_mode, directory)?;
+    let file = owner.0;
+    let Some(bytes) = bytes else {
+        return Ok(binding);
+    };
+    let start = bytes.len();
+    bytes.try_reserve_exact(limit).map_err(|_| error(-12))?;
+    bytes.resize(start + limit, 0);
+    let bytes = &mut bytes[start..];
+    let mut offset = 0;
+    while offset < limit {
+        let end = limit.min(offset + mnu_abi::provider::MAX_SHARED_READ_LEN);
+        let n = p::handle::read_at(file.handle, &mut bytes[offset..end], offset as u64)?;
+        if n == 0 || n > end - offset {
+            return Err(error(-5));
+        }
+        offset += n;
+    }
+    // Detect appended bytes as well as truncation; the hash below binds the
+    // captured content even when a privileged package update races this read.
+    let mut probe = [0];
+    if p::handle::read_at(file.handle, &mut probe, limit as u64)? != 0 {
+        return Err(error(-13));
+    }
+    drop(owner);
+    Ok(binding)
+}
+
+fn open_checked(
+    path: &str,
+    limit: usize,
+    required_mode: u32,
+    directory: Option<&mut Option<(String, Reference)>>,
+) -> Result<(Reference, Option<Binding>), Error> {
     let owner = walk::open(
         path,
         directory,
@@ -426,30 +469,7 @@ fn read_with_mode(
     } else {
         None
     };
-    let Some(bytes) = bytes else {
-        return Ok(binding);
-    };
-    let start = bytes.len();
-    bytes.try_reserve_exact(limit).map_err(|_| error(-12))?;
-    bytes.resize(start + limit, 0);
-    let bytes = &mut bytes[start..];
-    let mut offset = 0;
-    while offset < limit {
-        let end = limit.min(offset + mnu_abi::provider::MAX_SHARED_READ_LEN);
-        let n = p::handle::read_at(file.handle, &mut bytes[offset..end], offset as u64)?;
-        if n == 0 || n > end - offset {
-            return Err(error(-5));
-        }
-        offset += n;
-    }
-    // Detect appended bytes as well as truncation; the hash below binds the
-    // captured content even when a privileged package update races this read.
-    let mut probe = [0];
-    if p::handle::read_at(file.handle, &mut probe, limit as u64)? != 0 {
-        return Err(error(-13));
-    }
-    drop(owner);
-    Ok(binding)
+    Ok((owner, binding))
 }
 
 #[cfg(test)]

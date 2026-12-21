@@ -68,6 +68,7 @@ pub(crate) fn readonly(bytes: &[u8]) -> Result<p::memory_object::MemoryObject, E
 
 #[path = "app_image/link_destination.rs"]
 mod link_destination;
+pub(crate) use link_destination::attenuate;
 pub(crate) use link_destination::LinkDestination;
 
 pub(crate) struct Mechanisms<'a>(

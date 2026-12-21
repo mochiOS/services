@@ -2,7 +2,7 @@ use super::{native, p, status};
 use mochios_posix_client::newlib_errno as errno;
 type Error = p::syscall::SysError;
 
-pub(super) fn attenuate(
+pub(crate) fn attenuate(
     image: p::memory_object::MemoryObject,
 ) -> Result<p::memory_object::MemoryObject, Error> {
     let read = p::handle::duplicate(
