@@ -18,7 +18,7 @@ impl Thread {
     fn id(&self) -> u64 { self.id }
     fn process_id(&self) -> u64 { self.pid }
     fn cpu_affinity(&self) -> Option<usize> { self.affinity }
-    fn set_cpu_affinity(&mut self, cpu: Option<usize>) { self.affinity = cpu; }
+    fn note_dispatch(&mut self, cpu: usize) { self.affinity = Some(cpu); }
     fn interactive_score(&self) -> u32 { 11 }
     fn cpu_burst_score(&self) -> u32 { 12 }
 }
