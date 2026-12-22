@@ -10,6 +10,7 @@ use mochios_posix_client::{
 use std::{cell::RefCell, collections::BTreeMap};
 thread_local! {static IMAGES:RefCell<(u32,BTreeMap<u32,Vec<u8>>)>=RefCell::new((1,BTreeMap::new()));}
 thread_local! {
+    static READS: RefCell<Vec<(u32, usize, usize)>> = const { RefCell::new(Vec::new()) };
     static HINT: std::cell::Cell<Option<(u32, usize)>> = const { std::cell::Cell::new(None) };
 }
 struct Memory;
@@ -85,6 +86,7 @@ unsafe impl Backend for Memory {
         }))
     }
     fn read_at(&self, h: u32, b: &mut [u8], at: usize) -> Result<usize, i32> {
+        READS.with_borrow_mut(|reads| reads.push((h, at, b.len())));
         IMAGES.with_borrow(|s| {
             let data = s.1.get(&h).ok_or(EIO)?;
             let at = at.min(data.len());
@@ -200,6 +202,21 @@ fn exec_keeps_validation_and_only_records_transformed_roots() {
     let mut changed = static_elf();
     changed[256] ^= 1;
     assert_eq!(recorder.validate_captured(Source::Root, &changed), Err(EACCES));
+}
+
+#[test]
+fn bounded_exec_hint_starts_with_a_full_read_and_still_checks_eof() {
+    let bytes = static_elf();
+    let root = image(&bytes);
+    let recorded = Recording::for_exec(Memory, Environment::default(), Some((root, bytes.len()))).unwrap();
+    READS.with_borrow_mut(Vec::clear);
+    let mut owner = Preparation::default();
+    let prepared = owner.prepare(&recorded, root, Environment::default(), Default::default()).unwrap();
+    assert_eq!(prepared.source, bytes);
+    READS.with_borrow(|reads| {
+        assert_eq!(reads.as_slice(), &[(root, 0, bytes.len()), (root, bytes.len(), 1)]);
+    });
+    Memory::close(root);
 }
 
 #[test]

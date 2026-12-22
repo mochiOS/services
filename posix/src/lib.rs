@@ -1661,30 +1661,43 @@ impl<H: Copy> PosixService<H> {
         filesystem: &mut F,
         processes: &mut P,
     ) -> Result<usize, i32> {
-        self.reap_discarded_children_for(None, filesystem, processes)
+        let candidates = self.discard_candidates(None);
+        self.reap_discarded_candidates(candidates, filesystem, processes)
     }
 
-    fn reap_discarded_children_for<F: FilesystemBackend<H>, P: ProcessBackend<H>>(
+    fn discard_candidates(&self, parent_filter: Option<u64>) -> Vec<(u64, u64)> {
+        let mut candidates = Vec::new();
+        let mut consider = |child, parent| {
+            let discarded = self.process_wait_states.get(&child)
+                .is_some_and(|state| state.discard_exit_status);
+            if discarded || self.discards_child_status(parent) {
+                candidates.push((child, parent));
+            }
+        };
+        // A wait only needs this parent's children. Keep the global sweep
+        // for background cleanup and recheck ownership before observation.
+        if let Some(parent) = parent_filter {
+            if let Some(children) = self.children.get(&parent) {
+                for &child in children {
+                    if self.parents.get(&child) == Some(&parent) {
+                        consider(child, parent);
+                    }
+                }
+            }
+        } else {
+            for (&child, &parent) in &self.parents {
+                consider(child, parent);
+            }
+        }
+        candidates
+    }
+
+    fn reap_discarded_candidates<F: FilesystemBackend<H>, P: ProcessBackend<H>>(
         &mut self,
-        parent_filter: Option<u64>,
+        candidates: Vec<(u64, u64)>,
         filesystem: &mut F,
         processes: &mut P,
     ) -> Result<usize, i32> {
-        let candidates: Vec<_> = self
-            .parents
-            .iter()
-            .filter_map(|(&child, &parent)| {
-                if parent_filter.is_some_and(|filter| filter != parent) {
-                    return None;
-                }
-                let discarded = self
-                    .process_wait_states
-                    .get(&child)
-                    .is_some_and(|state| state.discard_exit_status);
-                let ignored = self.discards_child_status(parent);
-                (discarded || ignored).then_some((child, parent))
-            })
-            .collect();
         let mut reaped = 0;
         for (child, parent) in candidates {
             // A native exec can clear SA_NOCLDWAIT without a request from
@@ -2238,9 +2251,13 @@ impl<H: Copy> PosixService<H> {
         P: ProcessBackend<H>,
         R: FnOnce(protocol::WaitInfo, WaitedChildUsage) -> bool,
     {
-        self.matching_child_ids(peer, request)?;
-        self.reap_discarded_children_for(Some(peer.process_id), filesystem, processes)?;
-        let candidates = self.matching_child_ids(peer, request)?;
+        let mut candidates = self.matching_child_ids(peer, request)?;
+        let discarded = self.discard_candidates(Some(peer.process_id));
+        // A discarded child can disappear or leave new children to the reaper.
+        if !discarded.is_empty() {
+            self.reap_discarded_candidates(discarded, filesystem, processes)?;
+            candidates = self.matching_child_ids(peer, request)?;
+        }
         let mut can_change = false;
         for child in candidates {
             if self.reap_is_pinned(child) {
@@ -2402,6 +2419,10 @@ impl<H: Copy> PosixService<H> {
             .children
             .get(&peer.process_id)
             .ok_or(protocol::STATUS_ECHILD)?;
+        if request.selector > 0 && request.options & protocol::WAIT_SELECT_GROUP == 0 {
+            let child = request.selector as u64;
+            return children.get(&child).map(|&id| vec![id]).ok_or(protocol::STATUS_ECHILD);
+        }
         let requested_group = if request.selector < -1 {
             request.selector.checked_neg().map(|value| value as u64)
         } else {
@@ -2418,7 +2439,6 @@ impl<H: Copy> PosixService<H> {
                     let group = if group == 0 { caller_group } else { group as u64 };
                     self.process_groups.get(child).copied() == Some(group)
                 }
-                selector if selector > 0 => *child == selector as u64,
                 -1 => true,
                 0 => self.process_groups.get(child).copied() == Some(caller_group),
                 _ => self.process_groups.get(child).copied() == requested_group,
