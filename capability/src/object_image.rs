@@ -33,11 +33,8 @@ impl<'a> Source<'a> {
         state: &crate::state::CapabilityServiceState,
     ) -> Result<crate::signed_image::Captured<'a>, SysError> {
         let snapshot = crate::signed_image::capture(self.handle, self.length)?;
-        use sha2::{Digest, Sha256};
-        if <[u8; 32]>::from(Sha256::digest(&snapshot)) != self.digest {
-            return Err(SysError::from_raw(EACCES as i64));
-        }
-        let selection = crate::signed_image::select_snapshot(state, None, &snapshot)?;
+        let selection =
+            crate::signed_image::select_object_snapshot(state, &snapshot, Some(&self.digest))?;
         Ok(crate::signed_image::Captured {
             selection,
             source: snapshot,

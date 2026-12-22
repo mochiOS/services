@@ -140,8 +140,7 @@ pub fn publish(pid:u64,handle:u32,output:*mut i32)->i32{{
 }}}}
 fn process_exit(_:i32)->!{{panic!("unexpected exit")}}
 fn report_spawn_error(_:u32,_:i32)->!{{panic!("unexpected report")}}
-struct FdObject;struct FdTable<T>(std::marker::PhantomData<T>);
-fn clone_registered_process_owned(startup:&mut CloneStartup,policy:&mut Option<fork_policy::Preparation>,mut track:impl FnMut(Option<(u64,bool)>))->Result<(u64,FdTable<FdObject>,Option<u32>),i32>{{
+fn clone_registered_process_owned(startup:&mut CloneStartup,policy:&mut Option<fork_policy::Preparation>,mut track:impl FnMut(Option<(u64,bool)>))->Result<(u64,Option<u32>),i32>{{
  {{
   let guard=defer_native_delivery();
   *policy=Some(fork_policy::Preparation::new(&CLIENT)?);
@@ -149,7 +148,7 @@ fn clone_registered_process_owned(startup:&mut CloneStartup,policy:&mut Option<f
  }}
  let preparation=policy.as_mut().unwrap();
  let mode=MODE.load(Ordering::Relaxed);
- if mode==20{{preparation.disarm_child();startup.ready();return Ok((0,FdTable(std::marker::PhantomData),None))}}
+ if mode==20{{preparation.disarm_child();startup.ready();return Ok((0,None))}}
  if mode==21{{return Err(13)}}
  {{let guard=defer_native_delivery();track(Some((42,false)));drop(guard);}}
  if mode==30{{escape_now()}}
@@ -162,7 +161,7 @@ fn clone_registered_process_owned(startup:&mut CloneStartup,policy:&mut Option<f
  let pid=match mode{{24=>u64::MAX,25=>0,_=>37}};
  let handle=if mode==26{{None}}else if mode==27{{Some(43)}}else{{Some(42)}};
  if mode==28{{let guard=defer_native_delivery();track(Some((42,false)));drop(guard);}}
- Ok((pid,FdTable(std::marker::PhantomData),handle))
+ Ok((pid,handle))
 }}
 "#,
         root.join("user/crates/posix-client/src/upcall_guard.rs"),
@@ -250,7 +249,7 @@ fn main(){
   reset(mode);let mut pid=-37;let result=actual::with(|resources|{
    match resources.clone_registered(){
     Err(error)=>error,
-    Ok((id,_,_))=>{assert_eq!(resources.wait(),Ok(mochios_posix_client::spawn::ExecStatus::Succeeded));resources.publish(id,&mut pid)}
+    Ok((id,_))=>{assert_eq!(resources.wait(),Ok(mochios_posix_client::spawn::ExecStatus::Succeeded));resources.publish(id,&mut pid)}
    }
   });
   if mode==0{assert_eq!(result,0);assert_eq!(pid,37);check(&["create","close 22","wait","close 11","publish","close 42"]);}

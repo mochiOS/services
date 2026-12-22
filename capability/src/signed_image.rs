@@ -152,18 +152,35 @@ pub(crate) fn select_snapshot(
     snapshot: &[u8],
 ) -> Result<crate::execution_approval::Selection, SysError> {
     if public_key.is_none() {
-        use sha2::{Digest, Sha256};
-        let digest: [u8; 32] = Sha256::digest(&snapshot).into();
-        if let Some(selection) = crate::installed_image::select(
-            &state.package_index,
-            &digest,
-            snapshot.len() as u64,
-            crate::persistent_grant::read_file,
-        )? {
-            return Ok(crate::execution_approval::Selection::Installed(selection));
-        }
+        return select_object_snapshot(state, snapshot, None);
     }
     let evidence = verify_snapshot(public_key, snapshot)?;
+    crate::standalone_image::select(&evidence).map(crate::execution_approval::Selection::Standalone)
+}
+
+/// The sender's digest is only a consistency check. Measure the retained
+/// bytes once and use that local measurement for the installed-code lookup.
+pub(crate) fn select_object_snapshot(
+    state: &crate::state::CapabilityServiceState,
+    snapshot: &[u8],
+    expected: Option<&[u8; 32]>,
+) -> Result<crate::execution_approval::Selection, SysError> {
+    use sha2::{Digest, Sha256};
+
+    let digest: [u8; 32] = Sha256::digest(snapshot).into();
+    if expected.is_some_and(|value| value != &digest) {
+        return Err(SysError::from_raw(EACCES as i64));
+    }
+    if let Some(selection) = crate::installed_image::select(
+        &state.package_index,
+        &digest,
+        snapshot.len() as u64,
+        crate::persistent_grant::read_file,
+    )? {
+        return Ok(crate::execution_approval::Selection::Installed(selection));
+    }
+
+    let evidence = verify_snapshot(None, snapshot)?;
     crate::standalone_image::select(&evidence).map(crate::execution_approval::Selection::Standalone)
 }
 

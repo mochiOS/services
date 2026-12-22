@@ -227,7 +227,7 @@ fn runtime_storage_and_child_reset_are_wired_before_reinstalling_upcalls() {
     assert!(child < reset);
     let end = reset
         + runtime[reset..]
-            .find("return Ok((0, inherited_fds, None));")
+            .find("return Ok((0, None));")
             .unwrap();
     let branch = &runtime[child..end];
     assert!(

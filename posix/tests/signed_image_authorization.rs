@@ -380,6 +380,27 @@ fn install_code(
 }
 
 #[test]
+fn mismatched_object_digest_rejects_installed_code_before_manifest_lookup() {
+    let code = fixture::unsigned();
+    let (_, mut attached) = setup(code.clone());
+    let mut state = empty_state();
+    install_code(&mut state, "org.mochios.fixture", "/system/bin/fixture", &code,
+        "application", &["process.spawn"]);
+
+    let mut digest: [u8; 32] = Sha256::digest(&code).into();
+    digest[0] ^= 1;
+    let mut request = [0; 300];
+    let length = mochios_capability_protocol::encode_authorize_exec_object_request(
+        "opaque:signed", &digest, &mut request,
+    ).unwrap();
+    attached.handles[0].rights = handle::HANDLE_RIGHT_READ;
+    let result = object_image::authorize(&state, 77, &request[..length], &attached);
+    assert_eq!(result.unwrap_err().raw(), EACCES as i64);
+    STATE.with_borrow(|state| assert!(state.file_reads.is_empty()));
+    no_issue();
+}
+
+#[test]
 fn both_transports_authenticate_installed_code_and_drop_the_shell_identity() {
     for legacy in [false, true] {
         let code = fixture::unsigned();

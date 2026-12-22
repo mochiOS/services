@@ -210,15 +210,16 @@ mod mem {
             pub owner: core::marker::PhantomData<&'a mut ()>,
         }
         impl TableEdit<'_> {
-            pub fn map_verified_code(
+            pub fn map_verified_readonly(
                 &mut self,
                 _: u64,
                 _: u64,
                 _: &[u8],
+                _: bool,
                 _: &[u8; 32],
                 _: bool,
             ) -> Result<(), ()> {
-                panic!("anonymous image must not use verified code")
+                panic!("anonymous image must not use verified pages")
             }
             pub fn map_segment(
                 &mut self,

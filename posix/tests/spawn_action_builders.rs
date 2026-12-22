@@ -18,7 +18,12 @@ use std::ffi::{{c_int,c_char,c_void}};
 use std::ptr;
 use std::sync::atomic::{{AtomicU32,Ordering}};
 extern crate self as mnu_abi;
-#[derive(Debug,PartialEq)]pub enum SyscallNumber{{MemoryCopy}}
+extern crate self as libc;
+const PROT_READ:i32=1;
+const PROT_WRITE:i32=2;
+const MEMORY_ACCESS_READ:u64=1;
+const MEMORY_ACCESS_WRITE:u64=2;
+#[derive(Debug,PartialEq)]pub enum SyscallNumber{{MemoryCopy,MemoryUnmap,MemoryProtect}}
 pub mod memory_copy{{pub const MAX_BYTES:usize=4096;}}
 mod posix_protocol{{pub const MAX_PATH_LEN:usize=4096;}}
 const EFAULT:i32=14;const EINVAL:i32=22;const EIO:i32=5;const ENOMEM:i32=12;

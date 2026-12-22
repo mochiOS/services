@@ -68,12 +68,17 @@ mod signed_image {
                 self.key, None, &self.source)
         }
     }
-    pub fn select_snapshot(
+    pub fn select_object_snapshot(
         _: &crate::state::CapabilityServiceState,
-        _: Option<&[u8; 32]>,
         source: &[u8],
+        expected: Option<&[u8; 32]>,
     ) -> Result<Selection, crate::SysError> {
+        use sha2::{Digest, Sha256};
         assert_eq!(source, b"retained RAM");
+        let digest: [u8; 32] = Sha256::digest(source).into();
+        if expected != Some(&digest) {
+            return Err(crate::SysError::from_raw(crate::EACCES as i64));
+        }
         Ok(Selection)
     }
     pub fn capture(handle: u32, length: u64) -> Result<Vec<u8>, crate::SysError> {

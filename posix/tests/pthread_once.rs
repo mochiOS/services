@@ -67,7 +67,7 @@ fn snapshot_child_preserves_the_calling_threads_live_cleanup_stack() {
     let start = runtime.find("if image == 0 {").unwrap();
     let end = start
         + runtime[start..]
-            .find("return Ok((0, inherited_fds, None));")
+            .find("return Ok((0, None));")
             .unwrap();
     let child = &runtime[start..end];
     assert!(child.contains("!ptr::eq(other, thread_control)"));

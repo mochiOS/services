@@ -21,6 +21,12 @@ fn image(bytes: &[u8]) -> u32 {
         id
     })
 }
+fn static_elf() -> Vec<u8> {
+    let mut bytes = elf();
+    bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+    bytes
+}
+
 fn elf() -> Vec<u8> {
     let mut b = vec![0; 512];
     b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -94,7 +100,7 @@ unsafe impl Backend for Memory {
         Ok(())
     }
     fn validate_captured(&self, s: Source<'_>, b: &[u8]) -> Result<(), i32> {
-        if matches!(s, Source::Root) && b == elf()
+        if matches!(s, Source::Root) && (b == elf() || b == static_elf())
             || matches!(
                 s,
                 Source::Dependency {
@@ -168,6 +174,34 @@ fn replay_reconstructs_the_exact_common_loader_output_and_reclaims_handles() {
     Memory::close(root);
     IMAGES.with_borrow(|s| assert!(s.1.is_empty()));
 }
+#[test]
+fn exec_keeps_validation_and_only_records_transformed_roots() {
+    for bytes in [static_elf(), elf()] {
+        for size in [1, bytes.len(), bytes.len() + 1] {
+            let root = image(&bytes);
+            let recorder = Recording::for_exec(Memory, Environment::default(), Some((root, size)))
+                .unwrap();
+            let mut owner = Preparation::default();
+            let prepared = owner.prepare(&recorder, root, Environment::default(), Default::default())
+                .unwrap();
+            assert_eq!(prepared.source, bytes);
+            recorder.with_bytes(|record| {
+                if prepared.source == prepared.bytes {
+                    assert_eq!(record.len(), 20);
+                } else {
+                    assert_eq!(original(record).unwrap(), bytes);
+                }
+            });
+            Memory::close(root);
+        }
+    }
+
+    let recorder = Recording::for_exec(Memory, Environment::default(), None).unwrap();
+    let mut changed = static_elf();
+    changed[256] ^= 1;
+    assert_eq!(recorder.validate_captured(Source::Root, &changed), Err(EACCES));
+}
+
 #[test]
 fn recorded_size_hints_neither_truncate_nor_extend_the_source() {
     for size in [0, 1, 511, 512, 513, usize::MAX] {
