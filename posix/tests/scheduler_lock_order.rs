@@ -78,7 +78,7 @@ fn scheduler() -> &'static SchedulerLock { &SCHEDULER }
 fn main() {
     for missing in [false, true] {
         MISSING.store(missing, std::sync::atomic::Ordering::Release);
-        WAKE_PENDING[0].store(true, std::sync::atomic::Ordering::Relaxed);
+        WAKE_PENDING[0].store(REMOTE_WAKE, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(select_next_thread(), Some((2, 1)));
         let queue = THREAD_QUEUE.lock();
         assert_eq!(queue.threads[1].state, ThreadState::Running);

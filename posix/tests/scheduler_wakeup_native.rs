@@ -60,7 +60,7 @@ fn main() {
         for cpu in [None, Some(0), Some(1)] {
             for registered in [false, true] {
                 THREAD_QUEUE.lock().0 = Thread { state, cpu, pending: false, interactive: false };
-                for pending in &WAKE_PENDING { pending.store(false, std::sync::atomic::Ordering::Relaxed); }
+                for pending in &WAKE_PENDING { pending.store(0, std::sync::atomic::Ordering::Relaxed); }
                 INTERRUPTS.lock().unwrap().clear();
                 if registered { wake_registered_waiter(ThreadId(1)); } else { wake_thread(ThreadId(1)); }
                 let queue = THREAD_QUEUE.lock();
@@ -68,13 +68,18 @@ fn main() {
                 assert_eq!(queue.0.state, if transitioned { ThreadState::Ready } else { state });
                 assert_eq!(queue.0.interactive, transitioned);
                 assert_eq!(wake_pending(), transitioned && cpu == Some(0));
-                assert_eq!(WAKE_PENDING[1].load(std::sync::atomic::Ordering::Relaxed), transitioned && cpu == Some(1));
+                assert_eq!(WAKE_PENDING[1].load(std::sync::atomic::Ordering::Relaxed) == REMOTE_WAKE, transitioned && cpu == Some(1));
                 assert_eq!(queue.0.pending, state == ThreadState::Ready || state == ThreadState::Running && registered);
                 assert_eq!(*INTERRUPTS.lock().unwrap(), if transitioned && cpu == Some(1) { vec![(1,WAKE_VECTOR)] } else { vec![] });
             }
         }
     }
     INTERRUPTS.lock().unwrap().clear();
+    record_wake(0);
+    assert!(wake_pending() && !remote_wake_pending());
+    WAKE_PENDING[0].store(REMOTE_WAKE, std::sync::atomic::Ordering::Relaxed);
+    record_wake(0);
+    assert!(remote_wake_pending());
     wake_registered_waiter(ThreadId(99));
     assert!(INTERRUPTS.lock().unwrap().is_empty());
 
@@ -130,7 +135,7 @@ fn main() {
         let pending = flags & 2 != 0;
         let syscall = flags & 4 != 0;
         let running = flags & 8 != 0;
-        WAKE_PENDING[0].store(pending, std::sync::atomic::Ordering::Relaxed);
+        WAKE_PENDING[0].store(if pending { REMOTE_WAKE } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         *CURRENT.lock().unwrap() = Thread {
             state: if running { ThreadState::Running } else { ThreadState::Blocked },
             syscall,
@@ -141,6 +146,88 @@ fn main() {
         let expected = user && pending && !syscall && running;
         assert_eq!(CURRENT.lock().unwrap().preempted, expected);
         assert_eq!(*SWITCHED.lock().unwrap(), expected);
+    }
+}
+"#);
+    probe::run(&program);
+}
+
+#[test]
+fn syscall_return_handles_wakes_and_rechecks_exit_after_switch() {
+    let entry = include_str!("../../../core/src/syscall/entry_dispatch.rs");
+    let mut program = String::from(r#"
+use std::cell::Cell;
+#[derive(Clone, Copy, PartialEq)]
+enum ThreadState { Running, Terminated }
+struct Thread { active: bool, state: ThreadState }
+impl Thread {
+    fn state(&self) -> ThreadState { self.state }
+    fn in_syscall(&self) -> bool { self.active }
+    fn set_in_syscall(&mut self, active: bool) { self.active = active; }
+}
+thread_local! {
+    static THREAD: std::cell::RefCell<Thread> = std::cell::RefCell::new(Thread {
+        active: false, state: ThreadState::Running,
+    });
+    static FLAGS: Cell<u8> = Cell::new(0);
+    static SWITCHES: Cell<usize> = Cell::new(0);
+}
+mod task {
+    pub(crate) use super::{Thread, ThreadState};
+    use super::{THREAD, FLAGS, SWITCHES};
+    pub fn current_thread_id() -> Option<usize> { Some(7) }
+    pub fn current_thread_slot() -> Option<usize> { (FLAGS.get() & 1 != 0).then_some(2) }
+    pub fn with_thread<R>(id: usize, f: impl FnOnce(&Thread) -> R) -> Option<R> {
+        assert_eq!(id, 7);
+        Some(THREAD.with_borrow(f))
+    }
+    pub fn with_thread_mut<R>(id: usize, f: impl FnOnce(&mut Thread) -> R) -> Option<R> {
+        assert_eq!(id, 7);
+        Some(THREAD.with_borrow_mut(f))
+    }
+    pub fn with_thread_at_slot_mut<R>(slot: usize, f: impl FnOnce(&mut Thread) -> R) -> Option<R> {
+        assert_eq!(slot, 2);
+        Some(THREAD.with_borrow_mut(f))
+    }
+    pub mod scheduler {
+        pub fn remote_wake_pending() -> bool { crate::FLAGS.get() & 2 != 0 }
+    }
+    pub fn schedule_and_switch() {
+        SWITCHES.set(SWITCHES.get() + 1);
+        THREAD.with_borrow_mut(|t| {
+            assert!(t.active && t.state == ThreadState::Running);
+            if FLAGS.get() & 8 != 0 { t.state = ThreadState::Terminated; }
+        });
+    }
+    pub fn exit_current_task(_: u64) -> ! { std::panic::panic_any(7u32) }
+}
+fn dispatch(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    THREAD.with_borrow_mut(|t| {
+        assert!(t.active);
+        if FLAGS.get() & 4 != 0 { t.state = ThreadState::Terminated; }
+    });
+    42
+}
+mod entry {
+"#);
+    program.push_str(&probe::definition(entry, "fn dispatch_from_user("));
+    program.push_str(r#"
+}
+fn main() {
+    for flags in 0..16 {
+        FLAGS.set(flags);
+        SWITCHES.set(0);
+        THREAD.with_borrow_mut(|t| { t.active = false; t.state = ThreadState::Running; });
+        let switched = flags & 6 == 2;
+        let terminated = flags & 4 != 0 || (switched && flags & 8 != 0);
+        let result = std::panic::catch_unwind(|| entry::dispatch_from_user(1, [0; 6]));
+        if terminated {
+            assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&7));
+        } else {
+            assert_eq!(result.unwrap(), 42);
+        }
+        assert_eq!(SWITCHES.get(), usize::from(switched));
+        assert_eq!(THREAD.with_borrow(|t| t.active), terminated);
     }
 }
 "#);
