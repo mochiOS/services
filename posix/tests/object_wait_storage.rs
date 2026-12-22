@@ -284,7 +284,7 @@ fn main(){
     // Ten allocation sites, including nonzero-sized completion guards.
     for index in 0..10 {
         reset();FAIL.store(index,Ordering::Relaxed);
-        let result=handle::wait_many(1,5,100,0);
+        let result=handle::wait_many(1,6,100,0);
         FAIL.store(-1,Ordering::Relaxed);
         assert_eq!(result,Error::ResourceUnavailable.into_raw());assert_eq!(STAGE.get(),0);clean();
     }
@@ -299,7 +299,15 @@ fn main(){
     reset();FAIL_SCAN.set(6);assert_eq!(handle::wait_many(1,5,100,0),EINVAL);clean();
     reset();let before=ALLOCS.load(Ordering::Relaxed);
     assert_eq!(handle::wait_many(1,5,100,0),0);
-    assert_eq!(ALLOCS.load(Ordering::Relaxed)-before,10,"retry must reuse reserved storage");
+    assert_eq!(ALLOCS.load(Ordering::Relaxed)-before,9,"retry must reuse reserved storage");
+    assert_eq!(SLEEPS.get(),1);clean();
+    reset();let before=ALLOCS.load(Ordering::Relaxed);
+    assert_eq!(handle::wait_many(1,5,0,0),Error::NotReady.into_raw());
+    assert_eq!(ALLOCS.load(Ordering::Relaxed)-before,4,"poll needs no subscriptions");
+    clean();
+    reset();let before=ALLOCS.load(Ordering::Relaxed);
+    assert_eq!(handle::wait_many(1,2,100,0),0);
+    assert_eq!(ALLOCS.load(Ordering::Relaxed)-before,5,"process and endpoint need one subscription vector");
     assert_eq!(SLEEPS.get(),1);clean();
     reset();COPY_FAILURE.set(true);assert_eq!(handle::wait_many(1,5,100,0),Error::InvalidAddress.into_raw());clean();
     reset();UPCALL.set(true);assert_eq!(handle::wait_many(1,5,100,0),Error::NotReady.into_raw());clean();
