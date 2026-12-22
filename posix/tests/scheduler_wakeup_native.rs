@@ -92,3 +92,57 @@ fn main() {
 "#);
     probe::run(&program);
 }
+
+#[test]
+fn remote_wake_only_preempts_running_user_work() {
+    let scheduler = include_str!("../../../core/src/task/scheduler.rs");
+    let mut program = String::from(r#"
+use std::sync::Mutex;
+#[derive(Clone,Copy,PartialEq)] enum ThreadState { Running, Blocked }
+struct Thread { state: ThreadState, syscall: bool, preempted: bool }
+impl Thread {
+    fn state(&self) -> ThreadState { self.state }
+    fn in_syscall(&self) -> bool { self.syscall }
+    fn note_timer_preemption(&mut self, user: bool) { self.preempted = user; }
+}
+static CURRENT: Mutex<Thread> = Mutex::new(Thread {
+    state: ThreadState::Running, syscall: false, preempted: false,
+});
+static SWITCHED: Mutex<bool> = Mutex::new(false);
+fn is_scheduler_enabled() -> bool { true }
+fn current_thread_id() -> Option<u64> { Some(1) }
+fn with_thread_mut(id: u64, f: impl FnOnce(&mut Thread) -> bool) -> Option<bool> {
+    assert_eq!(id, 1);
+    Some(f(&mut CURRENT.lock().unwrap()))
+}
+fn schedule_and_switch() {
+    assert!(CURRENT.try_lock().unwrap().preempted);
+    *SWITCHED.lock().unwrap() = true;
+}
+mod percpu { pub const MAX_CPUS: usize = 1; pub fn current_cpu_id() -> usize { 0 } }
+"#);
+    program.push_str(probe::between(scheduler, "static WAKE_PENDING:", "fn running_slot("));
+    program.push_str(&probe::definition(scheduler, "pub(crate) fn reschedule_on_wake("));
+    program.push_str(r#"
+fn main() {
+    for flags in 0..16 {
+        let user = flags & 1 != 0;
+        let pending = flags & 2 != 0;
+        let syscall = flags & 4 != 0;
+        let running = flags & 8 != 0;
+        WAKE_PENDING[0].store(pending, std::sync::atomic::Ordering::Relaxed);
+        *CURRENT.lock().unwrap() = Thread {
+            state: if running { ThreadState::Running } else { ThreadState::Blocked },
+            syscall,
+            preempted: false,
+        };
+        *SWITCHED.lock().unwrap() = false;
+        reschedule_on_wake(user);
+        let expected = user && pending && !syscall && running;
+        assert_eq!(CURRENT.lock().unwrap().preempted, expected);
+        assert_eq!(*SWITCHED.lock().unwrap(), expected);
+    }
+}
+"#);
+    probe::run(&program);
+}

@@ -76,8 +76,11 @@ mod task {
     program = program.replace(
         "mod task {",
         &format!(
-            "mod task {{ #[path={:?}] pub mod deferred;",
-            root.join("core/src/task/deferred.rs")
+            "mod task {{ pub mod deferred {{ {} }}",
+            include_str!("../../../core/src/task/deferred.rs").replace(
+                "pending: SpinLock<Pending<T>>",
+                "pub(crate) pending: SpinLock<Pending<T>>",
+            )
         ),
     );
     // Inject only the concurrent final-close edge immediately after the real

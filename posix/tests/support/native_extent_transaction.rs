@@ -9,8 +9,6 @@ const NATIVE_INVALID_ARGUMENT: u64 = mnu_abi::status::Error::InvalidArgument.int
 const NATIVE_BACKING_FAILURE: u64 = mnu_abi::status::Error::BackingFailure.into_raw();
 const NATIVE_RESOURCE_UNAVAILABLE: u64 = mnu_abi::status::Error::ResourceUnavailable.into_raw();
 
-#[macro_export]
-macro_rules! warn { ($($args:tt)*) => { let _ = format_args!($($args)*); }; }
 thread_local! { static VM_HELD: Cell<bool> = const { Cell::new(false) }; }
 
 #[path = "../../../../core/src/task/deferred.rs"]
@@ -349,7 +347,7 @@ fn refresh_writeback_failure_restores_original_pages_and_releases_admission_only
         extent_transaction::flush(); // cannot recurse into VM exclusion
         assert_eq!(paging::flags(ROOT, BASE), Some(0x804));
     });
-    assert!(matches!(object.page(0), Err(vm_object::VmPageError::Operation(NATIVE_NOT_READY))));
+    assert!(matches!(object.page(0), Err(vm_object::VmPageError::Operation(error)) if error.into_raw() == NATIVE_NOT_READY));
     crate::without_allocations(extent_transaction::flush);
     assert_eq!(paging::flags(ROOT, BASE), Some(0x805));
     assert!(physical.iter().all(|frame| crate::FRAMES.lock().unwrap().contains_key(frame)));
@@ -398,9 +396,7 @@ fn cache_preflight_failure_after_tlb_ack_keeps_records_until_deferred_rollback()
     assert_eq!(paging::flags(ROOT, BASE + 4096), Some(0x804));
     assert!(matches!(
         object.page(0),
-        Err(crate::vm_object::VmPageError::Operation(
-            NATIVE_NOT_READY
-        ))
+        Err(crate::vm_object::VmPageError::Operation(error)) if error.into_raw() == NATIVE_NOT_READY
     ));
     crate::without_allocations(extent_transaction::flush);
     assert_eq!(paging::flags(ROOT, BASE), Some(0x805));
@@ -431,9 +427,7 @@ fn owner_drop_inside_vm_lock_only_enqueues_then_restores_without_allocations() {
     worker.join().unwrap();
     assert!(matches!(
         object.page(0),
-        Err(crate::vm_object::VmPageError::Operation(
-            NATIVE_NOT_READY
-        ))
+        Err(crate::vm_object::VmPageError::Operation(error)) if error.into_raw() == NATIVE_NOT_READY
     ));
     crate::without_allocations(|| {
         process::with_mapping_table(|_| {
@@ -528,9 +522,7 @@ fn published_owner_death_retries_remaining_finish_instead_of_restoring_old_exten
         assert_eq!(object.memory_generation(), generation);
         assert!(matches!(
             object.page(0),
-            Err(crate::vm_object::VmPageError::Operation(
-                NATIVE_NOT_READY
-            ))
+            Err(crate::vm_object::VmPageError::Operation(error)) if error.into_raw() == NATIVE_NOT_READY
         ));
         crate::without_allocations(|| drop(owner));
         paging::FAIL_LOOKUP.store(0, Ordering::Relaxed);
@@ -574,9 +566,7 @@ fn irrevocable_request_keeps_publication_intent_across_preflight_errors_and_owne
         assert_eq!(paging::flags(ROOT, BASE + 4096), Some(0x804));
         assert!(matches!(
             object.page(0),
-            Err(crate::vm_object::VmPageError::Operation(
-                NATIVE_NOT_READY
-            ))
+            Err(crate::vm_object::VmPageError::Operation(error)) if error.into_raw() == NATIVE_NOT_READY
         ));
     }
     paging::FAIL_LOOKUP.store(0, Ordering::Relaxed);
@@ -617,9 +607,7 @@ fn irrevocable_cache_failure_retains_retired_root_until_publication_finishes() {
         .all(|frame| crate::FRAMES.lock().unwrap().contains_key(frame)));
     assert!(matches!(
         object.page(0),
-        Err(crate::vm_object::VmPageError::Operation(
-            NATIVE_NOT_READY
-        ))
+        Err(crate::vm_object::VmPageError::Operation(error)) if error.into_raw() == NATIVE_NOT_READY
     ));
     crate::without_allocations(extent_transaction::flush);
     assert_eq!(paging::DESTROYED.load(Ordering::Relaxed), destroyed + 1);
@@ -689,9 +677,7 @@ fn deferred_rejection_retains_original_ticket_roots_and_admission_for_retry() {
     assert_eq!(paging::flags(ROOT, BASE + 4096), Some(0x804));
     assert!(matches!(
         object.page(0),
-        Err(crate::vm_object::VmPageError::Operation(
-            NATIVE_NOT_READY
-        ))
+        Err(crate::vm_object::VmPageError::Operation(error)) if error.into_raw() == NATIVE_NOT_READY
     ));
     paging::FAIL_LOOKUP.store(0, Ordering::Relaxed);
     crate::without_allocations(extent_transaction::flush);

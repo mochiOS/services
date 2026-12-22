@@ -143,7 +143,7 @@ fn main(){
    let(message,reference)=make_message(to,generation,0,tag);enqueue(0,message);weak.push(reference);
  }
  let(unrelated,other)=make_message(9,3,1,300);enqueue(1,unrelated);
- {let mut boxes=MAILBOXES.lock();boxes[0].reply_owner=Some((8,2));boxes[0].reply_targets.push(ReplyTarget{endpoint:42,call_id:202});boxes[0].waiter=8;}
+ {let mut boxes=MAILBOXES.lock();boxes[0].reply_owner=Some((8,2));boxes[0].reply_targets.push(ReplyTarget{source:IpcEndpoint{thread_id:19,slot:1,generation:37},endpoint:42,call_id:202});boxes[0].waiter=8;}
  OWNERS.lock().unwrap().insert(8,(0,2));
  retire_endpoint(old);
  assert_eq!(DROPPED.load(Ordering::SeqCst),2);
@@ -157,7 +157,7 @@ fn main(){
 
  // Delayed cleanup must not clear a same-ID newer-generation wait record.
  OWNERS.lock().unwrap().insert(7,(0,2));
- {let mut boxes=MAILBOXES.lock();boxes[0].waiter=7;boxes[0].reply_owner=Some((7,2));boxes[0].reply_targets.push(ReplyTarget{endpoint:42,call_id:204});}
+ {let mut boxes=MAILBOXES.lock();boxes[0].waiter=7;boxes[0].reply_owner=Some((7,2));boxes[0].reply_targets.push(ReplyTarget{source:IpcEndpoint{thread_id:19,slot:1,generation:37},endpoint:42,call_id:204});}
  retire_endpoint(old);
  {let boxes=MAILBOXES.lock();assert_eq!(boxes[0].waiter,7);assert_eq!(boxes[0].reply_owner,Some((7,2)));}
  OWNERS.lock().unwrap().remove(&7);
@@ -278,7 +278,7 @@ fn main(){
  let(old_message,old_resource)=make_message(7,71,0,800);
  let(new_message,new_resource)=make_message(7,72,0,801);
  enqueue(0,old_message);enqueue(0,new_message);
- {let mut boxes=MAILBOXES.lock();boxes[0].reply_owner=Some((7,71));boxes[0].reply_targets.push(ReplyTarget{endpoint:99,call_id:42});boxes[0].waiter=7;}
+ {let mut boxes=MAILBOXES.lock();boxes[0].reply_owner=Some((7,71));boxes[0].reply_targets.push(ReplyTarget{source:IpcEndpoint{thread_id:19,slot:1,generation:37},endpoint:99,call_id:42});boxes[0].waiter=7;}
  replace_thread_image_endpoint(task::ThreadId::from_u64(7),task::ipc_generation::Reserved(72));
  assert_eq!(OWNERS.lock().unwrap().get(&7),Some(&(0,72)));
  assert!(old_resource.upgrade().is_none());assert!(new_resource.upgrade().is_some());

@@ -291,6 +291,9 @@ mod shared_memory {
         pub length: u64,
     }
     impl SharedMemory {
+        pub fn snapshot(&self, _: usize) -> Result<Vec<u8>, mnu_abi::status::Error> {
+            unreachable!()
+        }
         pub fn id(&self) -> u64 {
             unreachable!()
         }
@@ -368,9 +371,21 @@ mod frame {
         crate::FRAMES.lock().unwrap().insert(frame, 1);
         Ok(Frame(frame))
     }
+    pub fn allocate_zeroed_frame() -> Result<Frame, ()> {
+        let frame = allocate_frame()?;
+        unsafe { (frame.0 as *mut [u8; 4096]).write([0; 4096]) };
+        Ok(frame)
+    }
     pub fn deallocate_frame(frame: Frame) -> Result<(), ()> {
         super::paging::release_user_frame(frame.0);
         Ok(())
+    }
+}
+mod arch {
+    pub mod interrupts {
+        pub fn without_interrupts<T>(operation: impl FnOnce() -> T) -> T {
+            operation()
+        }
     }
 }
 mod paging {

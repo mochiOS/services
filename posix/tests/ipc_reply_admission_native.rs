@@ -10,6 +10,10 @@ fn replies_preserve_generation_scoped_authority_until_success_and_release_failed
 use std::{cell::Cell,sync::{Arc,Mutex}};
 use mnu_abi::status::Error;
 const MAX_THREADS:usize=2;
+const MAILBOX_CAP:usize=4;
+fn endpoint_is_valid(source:IpcEndpoint)->bool{
+    TARGET.get() && source==IpcEndpoint{thread_id:19,slot:1,generation:37}
+}
 thread_local!{
     static CONTEXT:Cell<bool>=const{Cell::new(true)};
     static REGISTER:Cell<bool>=const{Cell::new(true)};
@@ -50,9 +54,9 @@ impl Mailbox{
 "#,
     );
     program.push_str(probe::between(
-        source,
-        "    fn add_reply_target(",
-        "    fn reserve_slot(",
+        include_str!("../../../core/src/ipc/mod.rs"),
+        "    pub(crate) fn add_reply_target(",
+        "    pub(crate) fn reserve_slot(",
     ));
     program.push_str(r#"
 }
@@ -73,7 +77,7 @@ fn send_to_endpoint_with_attachments(dest:IpcEndpoint,sender:u64,id:u64,pointer:
     program.push_str(r#"
 fn reset(){
     CONTEXT.set(true);REGISTER.set(true);SLOT.set(Some((0,1)));TARGET.set(true);RESULT.set(0);SENDS.set(0);DECODE_ERROR.set(0);DROPPED.set(0);
-    let mut boxes=lock_mailboxes();boxes[0]=Mailbox::new();boxes[1]=Mailbox::new();boxes[0].add_reply_target(5001,42,(7,1));
+    let mut boxes=lock_mailboxes();boxes[0]=Mailbox::new();boxes[1]=Mailbox::new();boxes[0].add_reply_target(5001,42,(7,1)).unwrap().unwrap();
 }
 fn retained()->bool{lock_mailboxes()[0].reply_target(5001,(7,1)).is_some()}
 fn main(){
@@ -91,7 +95,7 @@ fn main(){
         assert_eq!((SENDS.get(),DROPPED.get()),(0,1));if stage!=6{assert!(retained());}
     }
     // A malformed internal target is a backing failure, not caller errno.
-    reset();lock_mailboxes()[0].reply_targets.push(ReplyTarget{endpoint:0,call_id:43});
+    reset();lock_mailboxes()[0].reply_targets.push(ReplyTarget{source:IpcEndpoint{thread_id:19,slot:1,generation:37},endpoint:0,call_id:43});
     assert_eq!(reply_with_attachments(0,11,3,owned()),Error::BackingFailure.into_raw());
     assert_eq!((SENDS.get(),DROPPED.get()),(0,1));assert!(retained());
     for error in [Error::LimitExceeded,Error::InvalidAddress,Error::ResourceUnavailable,Error::BackingFailure,Error::InvalidArgument,Error::AccessDenied,Error::NotReady,Error::AlreadyExists,Error::NotFound,Error::PeerClosed]{

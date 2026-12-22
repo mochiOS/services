@@ -1,10 +1,9 @@
 //! Real reserved queue and suspension journal, with a modeled VM lock.
 //! This verifies handoff/finalization, not a native PTE backend spanning IPC.
-use crate::task::deferred::{Pending, Ticket};
+use crate::task::deferred::{Queue, Ticket};
 use crate::{ATTEMPTS, DENY, Ordering};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use crate::interrupt::spinlock::SpinLock;
 
 #[path = "../../../../core/src/mem/mapping_revocation.rs"]
 mod mapping_revocation;
@@ -75,7 +74,7 @@ fn verify_journal_handoff() {
             released: AtomicUsize::new(0),
             lease_dropped: AtomicBool::new(false),
         });
-        let queue = SpinLock::new(Pending::new());
+        let queue = Queue::new();
         // Reserve the node while it is still empty, BEFORE any PTE edits.
         let ticket = Ticket::new(None::<Suspension<Vm>>).ok().unwrap();
         let mut owner = ticket.defer_on_drop(&queue);
@@ -105,14 +104,10 @@ fn verify_journal_handoff() {
                 );
             }
         }
-        let mut batch = {
-            let mut shared = queue.lock();
-            std::mem::take(&mut *shared)
-        }
-        .reversed();
+        let mut batch = queue.take();
         // Never retain queue exclusion while acquiring VM exclusion or running
         // a destructor that may enqueue another ticket.
-        assert!(queue.lock().pop().is_none());
+        assert!(queue.take().pop().is_none());
         if mode == 0 {
             let _vm = state.vm.lock().unwrap();
             state.cleanup_allowed.store(true, Ordering::Release);
@@ -155,17 +150,17 @@ fn verify_allocation_failure_retains_payload() {
 struct Reentrant {
     next: Option<Ticket<Reentrant>>,
 }
-static REENTRANT: SpinLock<Pending<Reentrant>> = SpinLock::new(Pending::new());
+static REENTRANT: Queue<Reentrant> = Queue::new();
 static REENTRANT_DROPS: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for Reentrant {
     fn drop(&mut self) {
         assert!(
-            REENTRANT.try_lock().is_some(),
+            REENTRANT.pending.try_lock().is_some(),
             "cleanup ran under queue lock"
         );
         if let Some(next) = self.next.take() {
-            REENTRANT.lock().push(next);
+            REENTRANT.push(next);
         }
         REENTRANT_DROPS.fetch_add(1, Ordering::Relaxed);
     }
@@ -179,25 +174,22 @@ fn verify_cleanup_may_reenter_queue() {
         .defer_on_drop(&REENTRANT);
     DENY.store(true, Ordering::Relaxed);
     drop(owner);
-    let mut batch = {
-        let mut shared = REENTRANT.lock();
-        std::mem::take(&mut *shared)
-    };
+    let mut batch = REENTRANT.take();
     // Cleanup may enqueue another action on the SAME queue. New arrivals must
     // remain for the next pass rather than extending this detached batch.
     drop(batch.pop().unwrap());
     assert!(batch.pop().is_none());
     assert_eq!(REENTRANT_DROPS.load(Ordering::Relaxed), 1);
-    let last = { REENTRANT.lock().pop().unwrap() };
+    let last = { REENTRANT.take().pop().unwrap() };
     drop(last);
-    assert!(REENTRANT.lock().pop().is_none());
+    assert!(REENTRANT.take().pop().is_none());
     assert_eq!(REENTRANT_DROPS.load(Ordering::Relaxed), 2);
     assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 0);
     DENY.store(false, Ordering::Relaxed);
 }
 
 fn verify_concurrent_handoff() {
-    let queue = Arc::new(SpinLock::new(Pending::new()));
+    let queue = Arc::new(Queue::new());
     let mut workers = Vec::new();
     for worker in 0..16 {
         let queue = queue.clone();
@@ -214,11 +206,7 @@ fn verify_concurrent_handoff() {
     for worker in workers {
         worker.join().unwrap();
     }
-    let mut batch = {
-        let mut shared = queue.lock();
-        std::mem::take(&mut *shared)
-    }
-    .reversed();
+    let mut batch = queue.take();
     let mut seen = [false; 128];
     DENY.store(true, Ordering::Relaxed);
     while let Some(ticket) = batch.pop() {

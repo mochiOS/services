@@ -18,7 +18,10 @@ struct ProcessTable;impl ProcessTable{const MAX_PROCESSES:usize=8;
 fn take_exited(&mut self,id:u64)->Option<Process>{assert_eq!(id,7);PRESENT.swap(false,Ordering::SeqCst).then_some(Process)}}
 static PROCESS_TABLE:Lock<ProcessTable>=Lock::new(ProcessTable);
 static DEFERRED_PROCESS_RECLAIMS:Lock<[Option<u64>;8]>=Lock::new([None;8]);
-fn defer_process_reclaim(id:u64){let mut queue=DEFERRED_PROCESS_RECLAIMS.lock();if !queue.contains(&Some(id)){*queue.iter_mut().find(|v|v.is_none()).unwrap()=Some(id)}}
+mod audit {
+    pub enum AuditEventKind { Fault }
+    pub fn log(_: AuditEventKind, _: &str) { panic!("unexpected queue overflow"); }
+}
 fn with_process<T>(id:u64,f:impl FnOnce(&Process)->T)->Option<T>{assert_eq!(id,7);PRESENT.load(Ordering::SeqCst).then(||f(&Process))}
 fn release_process_borrowed_mappings(_:u64)->Result<(),u64>{if FAIL.load(Ordering::SeqCst){Err(1)}else{Ok(())}}
 fn destroy_exited_process(_:Process){assert!(!BUSY.load(Ordering::SeqCst));DESTROYED.fetch_add(1,Ordering::SeqCst);}
@@ -30,15 +33,22 @@ pub fn kernel_stack_table_in_use(root:u64)->bool{assert_eq!(root,4096);crate::BU
 }
 "#,
     );
+    let source = include_str!("../../../core/src/task/process.rs");
+    program.push_str(probe::between(source, "static RECLAIM_PENDING:", "pub fn register_process_exit_waiter("));
     program.push_str(probe::between(
-        include_str!("../../../core/src/task/process.rs"),
+        source,
         "pub fn flush_deferred_process_reclaims(",
         "/// Atomically revoke borrowed PTEs",
     ));
     program.push_str(
         r#"
 fn main(){
+assert!(!RECLAIM_PENDING.load(Ordering::Acquire));
+flush_deferred_process_reclaims();
 defer_process_reclaim(7);
+defer_process_reclaim(7);
+assert!(RECLAIM_PENDING.load(Ordering::Acquire));
+assert_eq!(DEFERRED_PROCESS_RECLAIMS.lock().iter().flatten().count(), 1);
 for _ in 0..3{
  flush_deferred_process_reclaims();
  assert!(PRESENT.load(Ordering::SeqCst));assert_eq!(DESTROYED.load(Ordering::SeqCst),0);
@@ -53,6 +63,7 @@ flush_deferred_process_reclaims();assert!(PRESENT.load(Ordering::SeqCst));
 FAIL.store(false,Ordering::SeqCst);flush_deferred_process_reclaims();
 assert!(!PRESENT.load(Ordering::SeqCst));assert_eq!(DESTROYED.load(Ordering::SeqCst),1);
 assert!(DEFERRED_PROCESS_RECLAIMS.lock().iter().all(Option::is_none));
+assert!(!RECLAIM_PENDING.load(Ordering::Acquire));
 flush_deferred_process_reclaims();assert_eq!(DESTROYED.load(Ordering::SeqCst),1);
 }
 "#,
