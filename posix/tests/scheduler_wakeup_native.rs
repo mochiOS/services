@@ -233,3 +233,43 @@ fn main() {
 "#);
     probe::run(&program);
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn idle_keeps_wake_pending_until_the_halt_or_switch_completes() {
+    let source = include_str!("../../../core/src/arch/interrupts.rs");
+    let mut program = String::from(r#"
+use std::cell::Cell;
+thread_local! {
+    static ENABLED: Cell<bool> = Cell::new(true);
+    static WAITED: Cell<bool> = Cell::new(false);
+}
+mod selected {
+    pub mod interrupts {
+        pub fn enable_and_wait() {
+            assert!(!crate::ENABLED.replace(true));
+            crate::WAITED.set(true);
+        }
+    }
+}
+mod interrupts {
+    fn disable() { assert!(crate::ENABLED.replace(false)); }
+    fn enable() { assert!(!crate::ENABLED.replace(true)); }
+"#);
+    program.push_str(&probe::definition(source, "fn idle_once("));
+    program.push_str(r#"
+}
+fn main() {
+    for switched in [true, false] {
+        WAITED.set(false);
+        interrupts::idle_once(|| {
+            assert!(!ENABLED.get());
+            switched
+        });
+        assert!(ENABLED.get());
+        assert_eq!(WAITED.get(), !switched);
+    }
+}
+"#);
+    probe::run(&program);
+}
