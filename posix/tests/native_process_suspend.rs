@@ -174,7 +174,7 @@ fn suspension_preserves_wait_state_and_resume_does_not_wake_blocked_threads() {
     assert!(thread.contains("scheduling_suspended: bool"));
     assert!(thread.contains("thread.state() == ThreadState::Ready"));
     assert!(thread.contains("&& !thread.is_scheduling_suspended()"));
-    assert!(thread.contains("THREAD_QUEUE.lock().resume_process(process_id)"));
+    assert!(thread.contains("queue.resume_process(process_id)?"));
     assert!(handle.contains("crate::task::resume_process_threads(process_id)"));
     assert!(!handle.contains("for thread in threads {\n        crate::task::wake_thread(thread);"));
     assert!(!thread.contains("ThreadState::Suspended"));
@@ -200,4 +200,86 @@ fn child_exit_notification_waits_on_generic_process_handles() {
     let kernel = include_str!("../../../core/src/syscall/handle.rs");
     assert!(!kernel.contains("SIGNAL_CHLD"));
     assert!(!kernel.contains("SIGCHLD"));
+}
+
+#[test]
+fn resume_only_notifies_an_idle_peer_for_competing_unassigned_work() {
+    let source = include_str!("../../../core/src/task/thread.rs");
+    let mut program = String::from(r#"
+use std::sync::Mutex;
+type ProcessId = u64;
+type ReadyBitmap = u128;
+#[derive(Clone, Copy, PartialEq)]
+enum ThreadState { Ready, Running, Blocked }
+#[derive(Clone, Copy)]
+struct Thread {
+    state: ThreadState, process: u64, cpu: Option<usize>, idle: bool,
+    suspended: bool, held: bool,
+}
+impl Thread {
+    fn cpu_affinity(&self) -> Option<usize> { self.cpu }
+    fn state(&self) -> ThreadState { self.state }
+    fn process_id(&self) -> u64 { self.process }
+    fn resume(&mut self) -> bool { std::mem::take(&mut self.suspended) }
+    fn is_scheduling_suspended(&self) -> bool { self.suspended || self.held }
+}
+struct Queue { threads: [Option<Thread>; 128], ready_bitmap: ReadyBitmap }
+impl Queue {
+    fn get_slot(&self, slot: usize) -> Option<&Thread> { self.threads[slot].as_ref() }
+    fn iter(&self) -> impl Iterator<Item=&Thread> { self.threads.iter().flatten() }
+"#);
+    program.push_str(probe::between(
+        source,
+        "    fn idle_cpu_for_resume(",
+        "    /// 指定されたプロセスに属するスレッドを反復処理",
+    ));
+    program.push_str(r#"
+}
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { threads: [None;128], ready_bitmap: 0 });
+static SENT: Mutex<usize> = Mutex::new(0);
+mod percpu { pub fn current_cpu_id() -> usize { 0 } }
+mod scheduler { pub const WAKE_VECTOR: u8 = 50; }
+mod smp {
+    pub fn send_fixed_ipi(cpu: u32, vector: u8) -> bool {
+        assert_eq!((cpu,vector), (1,50));
+        assert_ne!(crate::QUEUE.try_lock().unwrap().ready_bitmap & (1 << 127), 0);
+        *crate::SENT.lock().unwrap() += 1;
+        false
+    }
+}
+mod thread {
+    use super::*;
+    struct Global;
+    static THREAD_QUEUE: Global = Global;
+    impl Global {
+        fn lock(&self) -> std::sync::MutexGuard<'static, Queue> { QUEUE.lock().unwrap() }
+    }
+"#);
+    program.push_str(&probe::definition(source, "fn resume_process_threads("));
+    program.push_str(r#"
+}
+fn main() {
+    for flags in 0..64 {
+        let ready = Thread { state: ThreadState::Ready, process: 1, cpu: Some(0),
+            idle: false, suspended: false, held: false };
+        let mut q = QUEUE.lock().unwrap();
+        q.threads[0] = Some(Thread { idle: flags & 1 != 0,
+            cpu: Some(if flags & 2 != 0 { 1 } else { 0 }), ..ready });
+        q.threads[1] = Some(Thread { state: ThreadState::Running, idle: flags & 4 == 0,
+            cpu: Some(1), ..ready });
+        q.threads[127] = Some(Thread { process: 7, suspended: true, held: flags & 8 != 0,
+            cpu: (flags & 16 != 0).then_some(0),
+            state: if flags & 32 == 0 { ThreadState::Ready } else { ThreadState::Blocked }, ..ready });
+        q.ready_bitmap = 1;
+        drop(q);
+        *SENT.lock().unwrap() = 0;
+        assert_eq!(thread::resume_process_threads(9), None);
+        assert_eq!(thread::resume_process_threads(7), Some(1));
+        assert_eq!(thread::resume_process_threads(7), Some(0));
+        assert_eq!(*SENT.lock().unwrap(), usize::from(flags == 0));
+        assert_eq!(QUEUE.lock().unwrap().ready_bitmap >> 127, u128::from(flags & 40 == 0));
+    }
+}
+"#);
+    probe::run(&program);
 }
