@@ -169,3 +169,67 @@ fn both_timer_sources_classify_the_interrupted_cpu_mode_before_switching_address
             < tick.find("thread.in_syscall()").unwrap()
     );
 }
+
+#[allow(dead_code)]
+#[path = "support/native_error_probe.rs"]
+mod timer_probe;
+
+#[test]
+fn bootstrap_keeps_one_scheduler_timer_and_shares_the_period_with_secondaries() {
+    let smp = include_str!("../../../core/src/arch/x86_64/smp.rs");
+    let init = include_str!("../../../core/src/interrupt/mod.rs");
+    let kernel = include_str!("../../../core/src/kernel.rs");
+
+    assert!(init.contains("enable_hypervisor_scheduler_timer()"));
+    assert!(init.contains("init_pit();"));
+    assert!(init.contains("enable_timer_interrupt();"));
+    assert!(kernel.contains("crate::smp::enable_local_scheduler_timer()"));
+
+    let mut program = String::from(r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+static APIC_TIMER_INITIAL_COUNT: AtomicU64 = AtomicU64::new(0);
+static FREQUENCY: AtomicU64 = AtomicU64::new(0);
+static ARM_COUNT: AtomicU64 = AtomicU64::new(0);
+mod hypervisor_guest {
+    pub fn is_active() -> bool { super::FREQUENCY.load(super::Ordering::Relaxed) != 0 }
+    pub fn tsc_frequency_khz() -> u32 { super::FREQUENCY.load(super::Ordering::Relaxed) as u32 }
+}
+mod interrupt { pub mod timer { pub fn ticks_per_second() -> u64 { 500 } } }
+mod mem { pub mod tlb_shootdown { pub fn mark_current_cpu_online() {} } }
+fn init_local_apic() {}
+fn prepare_secondary_timer() {
+    assert!(!hypervisor_guest::is_active());
+    APIC_TIMER_INITIAL_COUNT.store(125000, Ordering::Release);
+}
+fn enable_local_scheduler_timer() -> bool {
+    assert_ne!(APIC_TIMER_INITIAL_COUNT.load(Ordering::Acquire), 0);
+    ARM_COUNT.fetch_add(1, Ordering::Relaxed);
+    true
+}
+"#);
+    program.push_str(&timer_probe::definition(smp, "fn enable_hypervisor_scheduler_timer("));
+    let startup = timer_probe::between(smp, "pub fn start_secondary_cpus()", "    if unsafe { install_trampoline");
+    let after_single = startup.split("return;").last().unwrap().split_once('}').unwrap().1;
+    program.push_str("fn start_timers() {");
+    program.push_str(after_single);
+    program.push_str(r#"
+}
+fn main() {
+    assert!(!enable_hypervisor_scheduler_timer());
+    start_timers();
+    assert_eq!(ARM_COUNT.load(Ordering::Relaxed), 0);
+    assert!(enable_local_scheduler_timer());
+    assert_eq!(ARM_COUNT.load(Ordering::Relaxed), 1);
+
+    FREQUENCY.store(3200000, Ordering::Relaxed);
+    ARM_COUNT.store(0, Ordering::Relaxed);
+    assert!(enable_hypervisor_scheduler_timer());
+    start_timers();
+    assert_eq!(ARM_COUNT.load(Ordering::Relaxed), 1);
+    assert_eq!(APIC_TIMER_INITIAL_COUNT.load(Ordering::Acquire), 400000);
+    assert!(enable_local_scheduler_timer());
+    assert_eq!(ARM_COUNT.load(Ordering::Relaxed), 2);
+}
+"#);
+    timer_probe::run(&program);
+}
