@@ -301,9 +301,16 @@ fn authorize_input(
         &capabilities,
         p::service::ExecutionClass::Unprivileged,
         &digest,
-        mnu_abi::exec::EXEC_AUTHORIZATION_KIND_IMAGE_REPLACE,
+        if key == mochi_user_platform::capability::SPAWN_IMAGE_KEY {
+                mnu_abi::exec::EXEC_AUTHORIZATION_KIND_SPAWN_IMAGE
+            } else {
+                mnu_abi::exec::EXEC_AUTHORIZATION_KIND_IMAGE_REPLACE
+            },
     )?;
-    if let Some(revision) = before.image.image_revision.checked_add(1) {
+    // A child launch must never publish diagnostics for the parent's next exec.
+    if key != p::capability::SPAWN_IMAGE_KEY
+        && let Some(revision) = before.image.image_revision.checked_add(1)
+    {
         if let Err(error) = crate::image_diagnostics::publish(
             session_process.0,
             revision,

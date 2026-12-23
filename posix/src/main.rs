@@ -2081,7 +2081,7 @@ fn main() {
             (Some(peer), Some((header, payload)), true)
                 if matches!(
                     header.opcode,
-                    protocol::OP_PROCESS_SPAWNED | protocol::OP_FORK_COMMIT
+                    protocol::OP_PROCESS_SPAWNED | protocol::OP_FORK_COMMIT | protocol::OP_SPAWN_COMMIT
                 ) && header.flags == 0
                     && header.status == 0
                     && attachments.len() == 1 =>
@@ -2090,8 +2090,8 @@ fn main() {
                     &mut service,
                     peer,
                     attachments[0],
-                    (header.opcode == protocol::OP_PROCESS_SPAWNED).then_some(payload),
-                    (header.opcode == protocol::OP_FORK_COMMIT).then_some(payload),
+                    header.opcode,
+                    payload,
                     &mut filesystem,
                 ) {
                     Ok(()) => {
@@ -3221,8 +3221,8 @@ fn adopt_sender_child(
     service: &mut posix_service::PosixService<u32>,
     peer: posix_service::PeerIdentity,
     process: posix_service::AttachedObject<u32>,
-    credentials: Option<&[u8]>,
-    preparation: Option<&[u8]>,
+    opcode: u16,
+    payload: &[u8],
     filesystem: &mut RuntimeFilesystem,
 ) -> Result<(), i32> {
     use mochi_user_platform as platform;
@@ -3234,24 +3234,26 @@ fn adopt_sender_child(
     }
     let status =
         platform::process::handle_status(process.handle).map_err(|error| error.raw() as i32)?;
-    if let Some(preparation) = preparation {
-        let token = mochios_posix_protocol::fork::decode_token(preparation)
-            .map_err(|_| posix_service::STATUS_EINVAL)?;
-        let child = posix_service::validate_fork_child(process, status)?;
-        return service.commit_fork(peer, token, child);
-    }
-    let process = posix_service::AuthenticatedProcess {
-        handle: process.handle,
-        process_id: status.process_id,
-    };
-    if let Some(credentials) = credentials {
-        let mut groups = [0; mochios_posix_protocol::MAX_SUPPLEMENTARY_GROUPS];
-        let (uid, gid, count) =
-            mochios_posix_protocol::decode_spawn_credentials(credentials, &mut groups)
+    let child = posix_service::validate_fork_child(process, status)?;
+    match opcode {
+        mochios_posix_protocol::OP_FORK_COMMIT => {
+            let token = mochios_posix_protocol::fork::decode_token(payload)
                 .map_err(|_| posix_service::STATUS_EINVAL)?;
-        service.adopt_spawned_child(peer, process, uid, gid, &groups[..count], filesystem)
-    } else {
-        service.adopt_child(peer, process, filesystem)
+            service.commit_fork(peer, token, child)
+        }
+        mochios_posix_protocol::OP_SPAWN_COMMIT => {
+            let (token, defaults) = mochios_posix_protocol::fork::decode_spawn(payload)
+                .map_err(|_| posix_service::STATUS_EINVAL)?;
+            service.commit_spawn(peer, token, child, defaults)
+        }
+        mochios_posix_protocol::OP_PROCESS_SPAWNED => {
+            let mut groups = [0; mochios_posix_protocol::MAX_SUPPLEMENTARY_GROUPS];
+            let (uid, gid, count) =
+                mochios_posix_protocol::decode_spawn_credentials(payload, &mut groups)
+                    .map_err(|_| posix_service::STATUS_EINVAL)?;
+            service.adopt_spawned_child(peer, child, uid, gid, &groups[..count], filesystem)
+        }
+        _ => Err(posix_service::STATUS_EINVAL),
     }
 }
 

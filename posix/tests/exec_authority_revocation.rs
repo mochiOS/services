@@ -15,7 +15,7 @@ extern crate self as mnu_abi;
 pub mod status{pub use super::Error;}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]struct Grants(u8);
 impl Grants{fn is_empty(&self)->bool{self.0==0}fn is_subset_of(&self,held:&Self)->bool{(0..8).all(|bit|self.0&(1<<bit)==0 || held.0&(1<<bit)!=0)}}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum PendingExecKind{ImageReplace,ImageInstall{image_revision:u64},Spawn,SpawnInherit}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum PendingExecKind{ImageReplace,ImageInstall{image_revision:u64},Spawn,SpawnImage,SpawnInherit}
 #[derive(Clone,Debug)]struct PendingExecSecurity{identity:u8,executable_digest:[u8;32],path:String,authorized_thread:u64,capabilities:Grants,kernel_authorities:Grants,kind:PendingExecKind,authority_revision:u64}
 #[derive(Clone)]struct Process{application_identity:Option<u8>,image_digest:Option<[u8;32]>,pending_exec_security:Option<PendingExecSecurity>,capabilities:Grants,kernel_authorities:Grants,exec_authority_revision:u64,image_revision:u64}
 struct ProcessObject(u64);impl ProcessObject{fn image_revision(&self)->u64{self.0}}
@@ -135,7 +135,7 @@ fn main(){
 
  // Every mutation API invalidates stored permits, including a no-op access
  // or a revoke/restore cycle. Publication always stamps the native revision.
- for kind in [PendingExecKind::ImageReplace,PendingExecKind::SpawnInherit,PendingExecKind::Spawn] {
+ for kind in [PendingExecKind::ImageReplace,PendingExecKind::SpawnInherit,PendingExecKind::SpawnImage,PendingExecKind::Spawn] {
   for operation in 0..4 {
    let mut p=process(7,7,permit(7,7,kind));
    let mut request=permit(7,7,kind); request.authority_revision=12345;

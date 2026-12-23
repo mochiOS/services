@@ -12,6 +12,7 @@ use mochios_posix_client::{
 };
 use mochios_posix_protocol as posix_protocol;
 use std::cell::{Cell, RefCell};
+fn __mochios_spawn_mark(_: usize) {}
 const MAX_EXEC_VECTOR_ENTRIES: usize = 256;
 const MAX_EXECUTABLE_PATH_LEN: usize = 256;
 const MAX_STARTUP_IMAGE_BYTES: usize = mnu_abi::process_image::MAX_IMAGE_BYTES;
@@ -106,7 +107,8 @@ mod io_resources {
 mod image_startup {
     pub struct Plan;
     impl Plan {
-        pub fn new(_: [u8; 16]) -> Result<Self, i32> {
+        pub fn new(_: [u8; 16], fresh: bool) -> Result<Self, i32> {
+            assert!(!fresh);
             Ok(Self)
         }
         pub fn auxiliary(&self) -> [(u64, u64); 0] {
@@ -211,6 +213,14 @@ impl Client {
     }
 
     fn fstat(&self, file: ObjectHandleAttachment<u32>) -> Result<posix_protocol::FileStatus, i32> {
+        if file.handle == 19 {
+            assert_eq!(file.rights, posix_protocol::CHECK_EXECUTABLE_RIGHTS);
+            return STATE.with_borrow(|s| Ok(posix_protocol::FileStatus {
+                mode: 0o100644,
+                size: s.bytes.len() as _,
+                ..Default::default()
+            }));
+        }
         assert!(file.handle >= 200);
         STATE.with_borrow(|s| {
             if s.failure == 22 {

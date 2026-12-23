@@ -130,7 +130,11 @@ impl Selection {
             &self.requested,
             p::service::ExecutionClass::Unprivileged,
             &self.digest,
-            mnu_abi::exec::EXEC_AUTHORIZATION_KIND_IMAGE_REPLACE,
+            if key == mochi_user_platform::capability::SPAWN_IMAGE_KEY {
+                mnu_abi::exec::EXEC_AUTHORIZATION_KIND_SPAWN_IMAGE
+            } else {
+                mnu_abi::exec::EXEC_AUTHORIZATION_KIND_IMAGE_REPLACE
+            },
         )
     }
 }

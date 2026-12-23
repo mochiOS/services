@@ -1940,17 +1940,11 @@ impl<H: Copy> PosixService<H> {
             effective_uid: parent.effective_uid,
             effective_gid: parent.effective_gid,
         };
-        self.adopt_child(parent_peer, child, filesystem)?;
-        // This is a fresh executable, not a fork continuation: do not retain
-        // the requester's old saved identities across this image boundary.
-        let session = self.sessions.get_mut(&child.process_id).unwrap();
-        session.saved_uid = session.effective_uid;
-        session.saved_gid = session.effective_gid;
-        self.reset_image_signals(child.process_id);
-        self.process_wait_states
-            .get_mut(&child.process_id)
-            .unwrap()
-            .fresh_image = true;
+        let token = self.prepare_fork(parent_peer, filesystem)?;
+        if let Err(error) = self.commit_spawn(parent_peer, token, child, 0) {
+            let _ = self.cancel_fork(parent_peer, token, filesystem);
+            return Err(error);
+        }
         self.launch_creators
             .insert(child.process_id, peer.process_id);
         Ok(())
@@ -4031,6 +4025,7 @@ impl<H: Copy> PosixService<H> {
             | protocol::OP_GROUPS_SET
             | protocol::OP_FORK_PREPARE
             | protocol::OP_FORK_COMMIT
+            | protocol::OP_SPAWN_COMMIT
             | protocol::OP_FORK_CANCEL
             | protocol::OP_RESOURCE_POLICY
             | protocol::OP_PROCESS_CPU_CLOCK

@@ -65,6 +65,12 @@ fn dispatch_captured(
         captured.authorize(policy)?;
         return Ok(None);
     }
+    // Consent may install new grants only on the existing replacement path.
+    if captured.key == platform::capability::SPAWN_IMAGE_KEY {
+        return Err(mochi_user_syscall::SysError::from(
+            mochi_user_syscall::NativeError::Unsupported.into_raw(),
+        ));
+    }
     let requester = crate::consent_peer::capture(captured.sender)?;
     if captured
         .selection

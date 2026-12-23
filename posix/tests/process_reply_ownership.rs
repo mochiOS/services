@@ -41,6 +41,9 @@ impl ObjectTransport for &Replies {
         };
         assert_eq!(handles.iter().collect::<Vec<_>>(), expected);
         match self.opcode {
+            wire::OP_SPAWN_COMMIT => {
+                assert_eq!(wire::fork::decode_spawn(payload), Ok((77, 4096)));
+            }
             wire::OP_FORK_COMMIT | wire::OP_FORK_CANCEL => {
                 assert_eq!(wire::fork::decode_token(payload), Ok(77));
             }
@@ -159,6 +162,7 @@ fn invoke(client: &Client<&Replies>, opcode: u16) -> Result<(), ClientError<u8>>
         wire::OP_SIGNAL_THREAD_REGISTER => client.register_signal_thread(handle),
         wire::OP_SIGNAL_THREAD_SEND => client.send_thread_signal(10, handle),
         wire::OP_FORK_PREPARE => client.prepare_fork().map(|token| assert_eq!(token, 77)),
+        wire::OP_SPAWN_COMMIT => client.commit_spawn(77, handle, 4096),
         wire::OP_FORK_COMMIT => client.commit_fork(77, handle),
         wire::OP_FORK_CANCEL => client.cancel_fork(77),
         wire::OP_PROCESS_INITIALIZE => client.initialize_process(handle, 501, 20, &[20, 30]),
@@ -177,7 +181,7 @@ fn invoke(client: &Client<&Replies>, opcode: u16) -> Result<(), ClientError<u8>>
 
 #[test]
 fn zero_fork_tokens_do_not_send_or_close_the_callers_borrowed_handle() {
-    for opcode in [wire::OP_FORK_COMMIT, wire::OP_FORK_CANCEL] {
+    for opcode in [wire::OP_FORK_COMMIT, wire::OP_SPAWN_COMMIT, wire::OP_FORK_CANCEL] {
         let replies = Replies {
             opcode,
             mode: 0,
@@ -188,6 +192,8 @@ fn zero_fork_tokens_do_not_send_or_close_the_callers_borrowed_handle() {
         let client = Client::new(&replies);
         let result = if opcode == wire::OP_FORK_COMMIT {
             client.commit_fork(0, source(7))
+        } else if opcode == wire::OP_SPAWN_COMMIT {
+            client.commit_spawn(0, source(7), 0)
         } else {
             client.cancel_fork(0)
         };
@@ -204,6 +210,7 @@ fn process_and_thread_replies_preserve_borrowed_objects_and_original_errors_with
         wire::OP_SIGNAL_THREAD_SEND,
         wire::OP_FORK_PREPARE,
         wire::OP_FORK_COMMIT,
+        wire::OP_SPAWN_COMMIT,
         wire::OP_FORK_CANCEL,
         wire::OP_PROCESS_INITIALIZE,
         wire::OP_PROCESS_SPAWNED,

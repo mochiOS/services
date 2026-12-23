@@ -183,6 +183,7 @@ mod execution_grant_io {
 }
 
 pub mod capability {
+    pub use mochios_capability_protocol::SPAWN_IMAGE_KEY;
     pub use crate::platform_real::capability::{administrator, consent, input_authority};
     pub use mochios_capability_protocol::{
         decode_authorize_captured_image_request, decode_authorize_exec_object_request, signed_image,
@@ -398,6 +399,42 @@ fn mismatched_object_digest_rejects_installed_code_before_manifest_lookup() {
     assert_eq!(result.unwrap_err().raw(), EACCES as i64);
     STATE.with_borrow(|state| assert!(state.file_reads.is_empty()));
     no_issue();
+}
+
+#[test]
+fn direct_creation_binds_verified_code_to_a_distinct_attenuating_permit() {
+    let code = fixture::unsigned();
+    let digest = Sha256::digest(&code).into();
+    let (_, mut attached) = setup(code.clone());
+    let mut state = empty_state();
+    install_code(
+        &mut state,
+        "org.mochios.fixture",
+        "/system/bin/fixture",
+        &code,
+        "application",
+        &["fs.read.all"],
+    );
+
+    let mut request = [0; 300];
+    let key = mochios_capability_protocol::SPAWN_IMAGE_KEY;
+    let length = mochios_capability_protocol::encode_authorize_exec_object_request(
+        key,
+        &digest,
+        &mut request,
+    )
+    .unwrap();
+    attached.handles[0].rights = handle::HANDLE_RIGHT_READ;
+    object_image::authorize(&state, 77, &request[..length], &attached).unwrap();
+
+    STATE.with_borrow(|s| {
+        assert_eq!(s.issued.len(), 1);
+        assert_eq!(s.issued[0].1, key);
+        let fields = std::str::from_utf8(&s.issued[0].2).unwrap();
+        assert!(fields.contains("org.mochios.fixture"));
+        assert!(fields.contains("__MNU_EXEC_AUTH_KIND=spawn-image\0"));
+        assert_eq!(s.issued_caps, [b"fs.read.all\0".to_vec()]);
+    });
 }
 
 #[test]

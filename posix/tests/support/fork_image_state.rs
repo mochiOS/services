@@ -111,6 +111,10 @@ fn an_old_image_token_cannot_restore_privileged_credentials_after_exec() {
         service.commit_fork(owner, old, child()),
         Err(protocol::STATUS_ESRCH)
     );
+    assert_eq!(
+        service.commit_spawn(owner, old, child(), 0),
+        Err(protocol::STATUS_ESRCH)
+    );
     assert!(service.session(2602).is_none());
     assert!(!service.is_child(owner.process_id, 2602));
     assert!(
@@ -281,6 +285,84 @@ fn exec_invalidated_preparations_release_references_and_capacity_while_owner_is_
             filesystem.released.len(),
             128,
             "fresh ownership moved to child"
+        );
+    }
+}
+
+#[test]
+fn direct_spawn_resets_caught_signals_and_saved_ids_without_changing_parent() {
+    let (mut service, owner, mut filesystem, _) = setup();
+    let mut id = [0; protocol::CREDENTIAL_ID_PAYLOAD_LEN];
+    protocol::encode_credential_id(501, &mut id).unwrap();
+    let header = protocol::Header {
+        opcode: protocol::OP_SET_EFFECTIVE_UID,
+        ..Default::default()
+    };
+    assert_eq!(service.handle(owner, header, &id).header.status, 0);
+
+    let mut bytes = [0; protocol::SIGNAL_DISPOSITION_LEN];
+    let set = protocol::Header {
+        opcode: protocol::OP_SIGNAL_DISPOSITION,
+        flags: protocol::SIGNAL_DISPOSITION_SET,
+        ..Default::default()
+    };
+    for (signal, kind) in [
+        (10, protocol::SIGNAL_DISPOSITION_IGNORE),
+        (13, protocol::SIGNAL_DISPOSITION_IGNORE),
+        (30, protocol::SIGNAL_DISPOSITION_CAUGHT),
+    ] {
+        protocol::encode_signal_disposition(
+            protocol::SignalDisposition {
+                signal,
+                kind,
+                child_options: 0,
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(service.handle(owner, set, &bytes).header.status, 0);
+    }
+
+    let parent_signals = service.signal_state(owner.process_id).unwrap();
+    let token = service.prepare_fork(owner, &mut filesystem).unwrap();
+    service.commit_spawn(owner, token, child(), 1 << 12).unwrap();
+    assert!(service.is_child(owner.process_id, child().process_id));
+    assert_eq!(service.session(owner.process_id).unwrap().saved_uid, 0);
+    let session = service.session(child().process_id).unwrap();
+    assert_eq!(
+        (session.real_uid, session.effective_uid, session.saved_uid),
+        (0, 501, 501)
+    );
+    assert_eq!(
+        service.signal_state(owner.process_id).unwrap(),
+        parent_signals
+    );
+
+    let peer = PeerIdentity {
+        process_id: child().process_id,
+        effective_uid: 501,
+        ..owner
+    };
+    for (signal, expected) in [
+        (10, protocol::SIGNAL_DISPOSITION_IGNORE),
+        (13, protocol::SIGNAL_DISPOSITION_DEFAULT),
+        (30, protocol::SIGNAL_DISPOSITION_DEFAULT),
+    ] {
+        protocol::encode_signal_disposition(
+            protocol::SignalDisposition {
+                signal,
+                kind: 0,
+                child_options: 0,
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        let reply = service.handle(peer, protocol::Header { flags: 0, ..set }, &bytes);
+        assert_eq!(
+            protocol::decode_signal_disposition(&reply.payload)
+                .unwrap()
+                .kind,
+            expected
         );
     }
 }

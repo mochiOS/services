@@ -225,6 +225,28 @@ impl<H: Copy> PosixService<H> {
         token: u64,
         process: AuthenticatedProcess<H>,
     ) -> Result<(), i32> {
+        self.commit_child(peer, token, process, None)
+    }
+
+    /// Commit a stopped, authenticated new image using the parent's prepared
+    /// policy. No child continuation will run to perform a later exec reset.
+    pub fn commit_spawn(
+        &mut self,
+        peer: PeerIdentity,
+        token: u64,
+        process: AuthenticatedProcess<H>,
+        defaults: u64,
+    ) -> Result<(), i32> {
+        self.commit_child(peer, token, process, Some(defaults))
+    }
+
+    fn commit_child(
+        &mut self,
+        peer: PeerIdentity,
+        token: u64,
+        process: AuthenticatedProcess<H>,
+        defaults: Option<u64>,
+    ) -> Result<(), i32> {
         let index = self.fork_index(peer, token)?;
         if !self.fork_matches_image(&self.prepared_forks[index].1) {
             // Preserve ownership for cancellation or asynchronous reclamation;
@@ -250,7 +272,15 @@ impl<H: Copy> PosixService<H> {
             return Err(protocol::STATUS_ESRCH);
         }
         let domains = process_domain::inherit(self.process_domains.get(&peer.process_id))?;
-        let state = self.prepared_forks.swap_remove(index).1;
+        let mut state = self.prepared_forks.swap_remove(index).1;
+        if let Some(mask) = defaults {
+            state.signals.ignored &= !mask;
+            state.session.saved_uid = state.session.effective_uid;
+            state.session.saved_gid = state.session.effective_gid;
+            state.signals.caught = 0;
+            state.child_options = 0;
+        }
+
         let child = process.process_id;
         self.processes.insert(child, process.handle);
         if !domains.is_empty() {
@@ -274,8 +304,13 @@ impl<H: Copy> PosixService<H> {
         self.children.entry(state.owner).or_default().insert(child);
         self.signals.insert(child, state.signals);
         self.signal_child_options.insert(child, state.child_options);
-        self.process_wait_states
-            .insert(child, ProcessWaitState::default());
+        self.process_wait_states.insert(
+            child,
+            ProcessWaitState {
+                fresh_image: defaults.is_some(),
+                ..ProcessWaitState::default()
+            },
+        );
         for (resource, limit) in state.limits {
             self.resource_limits.insert((child, resource), limit);
         }

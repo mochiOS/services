@@ -332,3 +332,25 @@ fn code_spawn_transfers_the_checked_child_reference_and_rolls_back_copy_failure(
     assert_eq!(implementation::publish_reference(37,HANDLE,std::ptr::null_mut()),EFAULT);
     assert_retired(false);
 }
+
+#[test]
+fn created_image_needs_no_replacement_but_must_match_the_native_process() {
+    let _serial = SERIAL.lock().unwrap();
+    for state in [mnu_abi::PROCESS_STATE_RUNNING, mnu_abi::PROCESS_STATE_EXITED] {
+        reset();
+        QUERY_REVISION.store(0, Ordering::Relaxed);
+        QUERY_STATE.store(state, Ordering::Relaxed);
+        let mut pid = -1;
+        assert_eq!(implementation::publish_created(37, HANDLE, &mut pid), 0);
+        assert_eq!(pid, 37);
+        assert_retired(true);
+    }
+
+    reset();
+    QUERY_REVISION.store(0, Ordering::Relaxed);
+    QUERY_PID.store(38, Ordering::Relaxed);
+    let mut pid = -1;
+    assert_eq!(implementation::publish_created(37, HANDLE, &mut pid), EIO);
+    assert_eq!(pid, -1);
+    assert_retired(false);
+}

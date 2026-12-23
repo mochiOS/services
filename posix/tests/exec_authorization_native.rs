@@ -113,7 +113,7 @@ mod task {
         pub enum ApplicationProvenance{BuiltIn,VerifiedPackage,Development}
         pub struct ApplicationIdentity;
         impl ApplicationIdentity{pub fn try_clone(&self)->Result<Self,crate::Error>{if crate::CLONE_FAIL.get()==1{Err(crate::Error::ResourceUnavailable)}else{Ok(Self)}}pub fn new(package:String,developer:String,_:[u8;32],_:ApplicationProvenance)->Self{assert_eq!((package.as_str(),developer.as_str()),("app.example","developer.example"));Self}}
-        #[derive(Clone,Copy,PartialEq)]pub enum PendingExecKind{ImageReplace,ImageInstall{image_revision:u64},Spawn,SpawnInherit}
+        #[derive(Clone,Copy,PartialEq)]pub enum PendingExecKind{ImageReplace,ImageInstall{image_revision:u64},Spawn,SpawnImage,SpawnInherit}
         pub struct PendingExecSecurity{pub path:String,pub authorized_thread:super::ThreadId,pub executable_digest:[u8;32],pub capabilities:crate::CapabilitySet,pub kernel_authorities:crate::KernelAuthoritySet,pub identity:ApplicationIdentity,pub kind:PendingExecKind,pub execution_class:crate::ExecutionClass,pub authority_revision:u64}
         pub fn with_process_pair_mut<T>(source:u64,destination:u64,body:impl FnOnce(&mut super::Process,&mut super::Process)->T)->Option<T>{
             assert_eq!((source,destination),(19,31));
@@ -231,6 +231,11 @@ fn main(){
     for missing in 0..4{let n=reset("spawn",b"");match missing{0=>THREAD.set(false),1=>OWNER.set(false),2=>PRESENT.set(false),_=>WRITABLE.set(false)};check(0,n,Error::NotReady.into_raw());assert_eq!(WRITES.get(),0);}
     let n=reset("spawn",b"");check(99,n,Error::InvalidArgument.into_raw());assert_eq!(WRITES.get(),0);
     for caps in [b"custom.unknown".as_slice(),b"memory.phys.map"]{let n=reset("spawn",caps);check(0,n,Error::InvalidArgument.into_raw());assert_eq!(WRITES.get(),0);}
+    let n=reset("spawn-image",b"process.spawn");check(0,n,0);assert_eq!(WRITES.get(),1);
+    let n=reset("spawn-image",b"");GRANTED.set(0);check(0,n,Error::AccessDenied.into_raw());assert_eq!(WRITES.get(),0);
+    for caps in [b"custom.existing".as_slice(),b"memory.phys.map@0x1000:4096"]{
+        let n=reset("spawn-image",caps);check(0,n,Error::AccessDenied.into_raw());assert_eq!(WRITES.get(),0);
+    }
     let n=reset("spawn",b"");GRANTED.set(0);check(0,n,Error::AccessDenied.into_raw());assert_eq!(WRITES.get(),0);
     for caps in [b"fs.read.all".as_slice(),b"memory.phys.map@0x1000:4096"]{let n=reset("image-replace",caps);GRANTED.set(0);AUTHORITY.set(0);check(0,n,Error::AccessDenied.into_raw());assert_eq!(WRITES.get(),0);}
     let n=reset("image-replace",b"custom.existing");GRANTED.set(4);check(0,n,0);assert_eq!(WRITES.get(),1);

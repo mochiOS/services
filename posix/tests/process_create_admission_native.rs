@@ -55,7 +55,7 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
 #[global_allocator]static ALLOCATOR:Allocator=Allocator;
 mod task {
     pub mod process { pub type ApplicationIdentity=();
-        #[derive(PartialEq)]pub enum PendingExecKind {Spawn,SpawnInherit,ImageReplace,ImageInstall{image_revision:u64}}
+        #[derive(PartialEq)]pub enum PendingExecKind {Spawn,SpawnImage,SpawnInherit,ImageReplace,ImageInstall{image_revision:u64}}
         pub struct PendingExecSecurity {
             pub kind:PendingExecKind,pub executable_digest:[u8;32],pub execution_class:crate::ExecutionClass,
             pub capabilities:(),pub kernel_authorities:(),pub identity:(),
@@ -94,7 +94,9 @@ mod syscall {
     pub fn copy_from_user(pointer:u64,bytes:&mut [u8])->Result<(),u64> {
         copy_from_user_native(pointer,bytes).map_err(crate::Error::into_raw)
     }
-    pub mod handle {pub fn read_all(_:u64,_:usize)->Result<Vec<u8>,u64> {panic!("not a VM request")}}
+    pub mod handle {pub fn read_all(image:u64,_:usize)->Result<Vec<u8>,u64> {
+        assert_eq!(image,9);assert!(crate::ELF.get());Ok(vec![17;8])
+    }}
 }
 "#,
     );
@@ -124,10 +126,14 @@ fn create_from_address_space(image:u64,request:&mnu_abi::process_create::Request
     assert_eq!(values.len(),1);assert_eq!(values[0].value,u64::MAX);
     CREATES.set(CREATES.get()+1);991
 }
-fn snapshot_digest(_:&[u8])->[u8;32] {panic!("VM request has no ELF digest step")}
+thread_local! {static ELF:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+fn snapshot_digest(bytes:&[u8])->[u8;32] {assert!(ELF.get());assert_eq!(bytes,&[17;8]);[17;32]}
 enum ImageLaunch<'a>{Created(mnu_abi::process_image::StartupImage<'a>,[u8;32])}
 struct ExecMeasurement;impl ExecMeasurement {fn start()->Self {Self}fn finish(self,result:u64)->u64 {result}}
-fn exec_with_data(_:PreparedLaunch<'_>,_:&mut ExecMeasurement)->u64 {panic!("not an ELF request")}
+fn exec_with_data(launch:PreparedLaunch<'_>,_:&mut ExecMeasurement)->u64 {
+    assert!(ELF.get());assert_eq!(launch.data,&[17;8]);assert_eq!(launch.exec_path,"authorized");
+    CREATES.set(CREATES.get()+1);992
+}
 "#,
     );
     program.push_str(probe::between(
@@ -183,6 +189,26 @@ fn main() {
     let mut bytes=[0u8;512];let length=mnu_abi::process_create::encode("authorized","label",&startup[..n],&[],&[],&mut bytes).unwrap();
     BYTES.with_borrow_mut(|s|*s=bytes[..length].to_vec());
     check(length,Error::AccessDenied.into_raw());assert!(!authorized());assert_eq!(EXPORTS.get(),0);assert_eq!(CREATES.get(),0);
+    // Only the measured bytes may enter the fresh-image loader. The permit
+    // is spent even if the object supplied by the requester has changed.
+    ELF.set(true);
+    for digest in [0,17] {
+        reset();
+        PROCESS.with_borrow_mut(|p|{
+            let a=p.authorization.as_mut().unwrap();
+            a.kind=task::process::PendingExecKind::SpawnImage;
+            a.executable_digest=[digest;32];
+        });
+        let grants=[mnu_abi::process_create::HandleGrant{key:5,source:7,target:0,rights:1}];
+        let length=mnu_abi::process_create::encode("authorized","label",&startup[..n],&grants,&[],&mut bytes).unwrap();
+        BYTES.with_borrow_mut(|s|*s=bytes[..length].to_vec());
+        check(length,if digest==17 {992}else{Error::AccessDenied.into_raw()});
+        assert!(!authorized());assert_eq!(CREATES.get(),if digest==17 {1}else{0});
+        check(length,Error::AccessDenied.into_raw());
+    }
+    ELF.set(false);
+    let length=reset();PROCESS.with_borrow_mut(|p|p.authorization.as_mut().unwrap().kind=task::process::PendingExecKind::SpawnImage);
+    check(length,Error::AccessDenied.into_raw());assert!(!authorized());assert_eq!(EXPORTS.get(),0);
     let length=reset();PROCESS.with_borrow_mut(|p|p.authorization.as_mut().unwrap().kind=task::process::PendingExecKind::ImageReplace);
     check(length,Error::AccessDenied.into_raw());assert!(!authorized());assert_eq!(EXPORTS.get(),0);
     let length=reset();PROCESS.with_borrow_mut(|p|p.authorization.as_mut().unwrap().kind=task::process::PendingExecKind::ImageInstall{image_revision:1});
