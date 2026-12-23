@@ -273,3 +273,52 @@ fn main() {
 "#);
     probe::run(&program);
 }
+
+#[test]
+fn cpu_time_slices_advance_independently_after_global_enable() {
+    let source = include_str!("../../../core/src/task/scheduler.rs");
+    let mut program = String::from(r#"
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex as SpinLock;
+struct Once<T>(std::sync::OnceLock<T>);
+impl<T> Once<T> {
+    const fn new() -> Self { Self(std::sync::OnceLock::new()) }
+    fn call_once(&self, init: impl FnOnce() -> T) -> &T { self.0.get_or_init(init) }
+}
+mod config {
+    pub struct Kernel { pub scheduler: Config }
+    pub struct Config;
+    impl Config { pub fn default_time_slice_ticks(&self) -> u64 { 3 } }
+    pub fn kernel() -> Kernel { Kernel { scheduler: Config } }
+}
+mod percpu {
+    pub const MAX_CPUS: usize = 2;
+    thread_local! { pub static CPU: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    pub fn current_cpu_id() -> usize { CPU.get() }
+}
+"#);
+    program.push_str(probe::between(source, "struct Scheduler {", "fn classify_thread("));
+    program.push_str(probe::between(source, "#[repr(align(64))]", "/// タイマー割り込み時"));
+    program.push_str(r#"
+fn main() {
+    let mut first = scheduler().lock().unwrap();
+    assert!(!first.tick());
+    init_scheduler();
+    assert!(!first.tick());
+    std::thread::spawn(|| {
+        percpu::CPU.set(1);
+        let mut second = scheduler().try_lock().unwrap();
+        assert!(!second.tick());
+        second.reset_slice();
+        second.set_time_slice(2);
+        assert!(!second.tick());
+        assert!(second.tick());
+        second.set_time_slice(0);
+        assert!(second.tick());
+    }).join().unwrap();
+    assert!(!first.tick());
+    assert!(first.tick());
+}
+"#);
+    probe::run(&program);
+}
