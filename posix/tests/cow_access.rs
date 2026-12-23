@@ -143,3 +143,22 @@ fn main(){for mode in 0..7{
             .contains("process::resolve_user_copy_on_write")
     );
 }
+
+#[test]
+fn repeated_clone_reuses_only_unchanged_private_permissions() {
+    let writable = PRESENT | USER | NX | WRITABLE;
+    let shared = clone_private(writable, true);
+    assert_ne!(shared, writable);
+    assert_eq!(clone_private(shared, true), shared);
+    assert!(may_resolve(shared));
+
+    let restricted = clone_private(shared, false);
+    assert_ne!(restricted, shared);
+    assert_eq!(clone_private(restricted, false), restricted);
+    assert!(!may_resolve(restricted));
+    assert_eq!(clone_private(restricted, true), shared);
+
+    let executable = clone_private(PRESENT | USER, false);
+    assert_eq!(clone_private(executable, true), executable);
+    assert!(!may_resolve(executable));
+}

@@ -1,6 +1,5 @@
 // Compile the actual transport and kernel SpinLock. Only privileged CPU/APIC
 // operations are replaced; native instruction behavior is tested under KVM.
-extern crate self as x86_64;
 use std::cell::Cell;
 use mem::paging;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,7 +11,7 @@ static FLUSHES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static FAIL_IPI: AtomicBool = AtomicBool::new(false);
 static DEFER_IPI: AtomicBool = AtomicBool::new(false);
 static IPIS: AtomicUsize = AtomicUsize::new(0);
-pub mod instructions {
+pub mod arch {
     pub mod interrupts {
         pub fn are_enabled() -> bool {
             crate::IF.with(|flag| flag.get())
@@ -50,7 +49,7 @@ mod mem {
     pub(crate) use crate::tlb_shootdown;
     pub mod paging {
         pub fn flush_all_translations_local() {
-            assert!(!crate::instructions::interrupts::are_enabled());
+            assert!(!crate::arch::interrupts::are_enabled());
             crate::FLUSHES[crate::percpu::current_cpu_id()].fetch_add(1, crate::Ordering::Relaxed);
         }
     }
@@ -77,17 +76,17 @@ mod smp {
 fn actual_transport_propagates_dispatch_failure_and_cooperates_with_if_disabled_lock_waiters() {
     for cpu in 0..2 {
         CPU.with(|slot| slot.set(cpu));
-        instructions::interrupts::without_interrupts(tlb_shootdown::mark_current_cpu_online);
+        arch::interrupts::without_interrupts(tlb_shootdown::mark_current_cpu_online);
     }
     CPU.with(|slot| slot.set(0));
     assert_eq!(tlb_shootdown::invalidate_all(), Ok(()));
     assert_eq!(FLUSHES[0].load(Ordering::Acquire), 1);
     assert_eq!(FLUSHES[1].load(Ordering::Acquire), 1);
-    assert!(instructions::interrupts::are_enabled());
+    assert!(arch::interrupts::are_enabled());
     FAIL_IPI.store(true, Ordering::Release);
     assert_eq!(tlb_shootdown::invalidate_all(), Err(()));
     assert_eq!(FLUSHES[1].load(Ordering::Acquire), 1);
-    assert!(instructions::interrupts::are_enabled());
+    assert!(arch::interrupts::are_enabled());
     FAIL_IPI.store(false, Ordering::Release);
     assert_eq!(tlb_shootdown::invalidate_all(), Ok(()));
 
@@ -109,11 +108,11 @@ fn actual_transport_propagates_dispatch_failure_and_cooperates_with_if_disabled_
         let previous = FLUSHES[1].load(Ordering::Acquire);
         assert_eq!(tlb_shootdown::invalidate_all(), Ok(()));
         assert!(FLUSHES[1].load(Ordering::Acquire) > previous);
-        assert!(!instructions::interrupts::are_enabled());
+        assert!(!arch::interrupts::are_enabled());
         drop(guard);
         waiter.join().unwrap();
     });
-    assert!(instructions::interrupts::are_enabled());
+    assert!(arch::interrupts::are_enabled());
     assert_eq!(*lock.lock(), 1);
     assert_eq!(IPIS.load(Ordering::Acquire), 4);
 }
