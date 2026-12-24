@@ -31,13 +31,7 @@ fn retired_kernel_file_backend_has_no_vnode_or_posix_open_description() {
 
 #[test]
 fn native_mapping_and_file_io_keep_the_provider_path_and_boot_loader_authority() {
-    let process = include_str!("../../../core/src/syscall/process.rs");
-    let start = process.find("let file_backing = if anonymous").unwrap();
-    let end = start
-        + process[start..]
-            .find("let result = crate::task::with_process_mut(pid")
-            .unwrap();
-    let mapping = &process[start..end];
+    let mapping = include_str!("../../../core/src/syscall/process/mapping.rs");
     assert!(!mapping.contains("KernelObject::File("));
     assert!(mapping.contains("KernelObject::Provider(provider)"));
     assert!(mapping.contains("KernelObject::VmObject(object)"));

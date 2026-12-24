@@ -20,7 +20,7 @@ fn source_write_access_is_invalidated_before_destination_can_fail() {
         .split("pub fn clone_address_space() -> u64 {")
         .nth(1)
         .unwrap()
-        .split("/// Suspends every thread")
+        .split("/// ハンドルの所有者が再開")
         .next()
         .unwrap();
     let quiesce = clone.find("quiesce_image_siblings(pid, owner)").unwrap();

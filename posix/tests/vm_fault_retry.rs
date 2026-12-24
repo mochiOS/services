@@ -50,9 +50,9 @@ fn native_retry_probe_uses_the_authoritative_native_abi() {
 
 #[test]
 fn transient_vm_faults_yield_without_exception_or_register_changes() {
-    let process = include_str!("../../../core/src/syscall/process.rs");
+    let process = include_str!("../../../core/src/syscall/process/fault.rs");
     let start = process.find("pub(crate) enum MemoryFault {").unwrap();
-    let end = process.find("/// Resolves one page,").unwrap();
+    let end = process.find("/// ページ例外を一件解決する。").unwrap();
     let faults = &process[start..end];
     let idt = include_str!("../../../core/src/interrupt/idt.rs");
     let start = idt

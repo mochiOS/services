@@ -63,14 +63,8 @@ fn newlib_heap_growth_commits_its_reserved_arena() {
     assert!(arena.contains("SyscallNumber::MemoryProtect"));
     assert!(arena.contains("MEMORY_MAP_EXACT"));
     assert!(arena.contains("if mapped != next.reserved_end"));
-    let kernel = include_str!("../../../core/src/syscall/process.rs");
-    let mapping = kernel
-        .split("pub fn memory_map(")
-        .nth(1)
-        .unwrap()
-        .split("pub fn memory_unmap(")
-        .next()
-        .unwrap();
+    let kernel = include_str!("../../../core/src/syscall/process/fault.rs");
+    let mapping = include_str!("../../../core/src/syscall/process/mapping.rs");
     // Shared reservations keep a RAM-object identity before first access.
     assert!(mapping.contains("SharedMemory::new("));
     assert!(mapping.contains("size, size / 4096"));
@@ -114,12 +108,7 @@ fn kernel_memory_protection_uses_only_native_access_flags() {
 
 #[test]
 fn kernel_memory_mapping_uses_handles_and_native_options() {
-    let native = include_str!("../../../core/src/syscall/process.rs");
-    let mapping = native
-        .split("pub fn memory_map(")
-        .nth(1)
-        .and_then(|body| body.split("pub fn memory_unmap(").next())
-        .expect("native MemoryMap implementation");
+    let mapping = include_str!("../../../core/src/syscall/process/mapping.rs");
     assert!(mapping.contains("MEMORY_MAP_OPTIONS_ALL"));
     assert!(mapping.contains("handle::object_with_rights_native(backing_handle"));
     assert!(mapping.contains("KernelObject::Provider"));

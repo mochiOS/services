@@ -107,6 +107,7 @@ mod task{{
   assert_eq!(id,2);if !PROCESS.get(){{return None;}}assert!(!LOCKED.replace(true));
   let r=STATE.with_borrow_mut(f);assert!(LOCKED.replace(false));Some(r)
  }}
+ pub type ProcessId=u64;
  pub struct Process{{pub regions:Vec<MemoryRegion>,pub cursor:u64}}
  impl Process{{
   pub fn stack_bottom(&self)->u64{{0}}pub fn stack_top(&self)->u64{{0}}
@@ -167,10 +168,10 @@ thread_local!{{static EXPECT_WRITE:Cell<bool>=const{{Cell::new(false)}};static A
         "#[inline]\nfn page_align_up(",
         "/// Exit",
     ));
-    program.push_str(probe::between(
-        source,
-        "pub fn memory_map(",
-        "/// Removes native virtual-memory",
+    program.push_str(probe::between(source, "fn flush_removed(", "/// memory_sync"));
+    program.push_str(&format!(
+        "#[path={:?}] mod mapping; use mapping::{{memory_map, memory_map_bounded}};\n",
+        root.join("core/src/syscall/process/mapping.rs")
     ));
     program.push_str(r#"
 fn reset(){

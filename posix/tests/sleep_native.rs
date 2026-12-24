@@ -73,7 +73,7 @@ mod syscall {pub mod time {
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/process.rs"),
         "pub fn sleep(milliseconds:",
-        "/// Resolve a write-authorized",
+        "/// 保持中のルートで書き込み",
     ));
     program.push_str(
         r#"

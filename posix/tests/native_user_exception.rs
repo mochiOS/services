@@ -190,7 +190,7 @@ fn native_exception_entry_is_opt_in_and_runs_after_vm_recovery_without_posix_pol
 
 #[test]
 fn production_fault_causes_preserve_origin_instead_of_guessing_from_errno() {
-    let process = include_str!("../../../core/src/syscall/process.rs");
+    let process = include_str!("../../../core/src/syscall/process/fault.rs");
     let abi = include_str!("../../../core/crates/abi/src/lib.rs");
     let mut program = String::from(
         r#"
@@ -212,7 +212,7 @@ mod mnu_abi {
     program.push_str(&probe::operation_error());
     program.push_str("#[derive(Clone,Copy,Debug,PartialEq,Eq)]\n");
     let start = process.find("pub(crate) enum MemoryFault {").unwrap();
-    let end = process[start..].find("/// Resolves one page,").unwrap() + start;
+    let end = process[start..].find("/// ページ例外を一件解決する。").unwrap() + start;
     program.push_str(&process[start..end]);
     program.push_str(
         r#"

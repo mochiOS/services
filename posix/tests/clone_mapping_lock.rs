@@ -8,7 +8,7 @@ fn actual_clone_dispatcher_keeps_vm_lock_through_cow_sync_and_publication() {
     let start = source
         .find("pub fn clone_address_space() -> u64 {")
         .unwrap();
-    let end = source[start..].find("/// Suspends every thread").unwrap() + start;
+    let end = source[start..].find("/// ハンドルの所有者が再開").unwrap() + start;
     let mut program = String::from(
         r#"
 #![feature(allocator_api)]

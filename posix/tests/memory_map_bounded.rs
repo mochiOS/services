@@ -57,20 +57,21 @@ fn client_passes_fixed_stack_request_and_propagates_native_failure() {
 }
 #[test]
 fn authoritative_usage_and_insertion_share_the_native_process_lock() {
-    let source = include_str!("../../../core/src/syscall/process.rs");
-    let body = source
-        .split("fn memory_map_impl(")
-        .nth(1)
-        .unwrap()
-        .split("pub fn memory_unmap(")
-        .next()
-        .unwrap();
-    let lock = body.find("with_process_mut(pid").unwrap();
-    let accounting = body.find("mapping_usage::bytes(").unwrap();
-    let check = body.find("mapping_usage::permits(").unwrap();
-    let insertion = body.find("process.add_memory_region(").unwrap();
-    assert!(lock < accounting && accounting < check && check < insertion);
-    assert!(!body[accounting..insertion].contains("set_mapping_cursor("));
+    let source = include_str!("../../../core/src/syscall/process/mapping.rs");
+    let locked = source.split_once("with_process_mut(pid").unwrap().1;
+    let locked = locked.split_once("let (address, removed)").unwrap().0;
+    let check = locked.find("check_usage(").unwrap();
+    let insertion = locked.find("publish_region(").unwrap();
+    assert!(check < insertion && insertion < locked.find("advance_cursor(").unwrap());
+    assert!(!locked[..insertion].contains("set_mapping_cursor("));
+
+    let usage = source.split_once("fn check_usage(").unwrap().1;
+    let usage = usage.split_once("fn conflict_end(").unwrap().0;
+    assert!(usage.find("mapping_usage::bytes_bounded(").unwrap()
+        < usage.find("mapping_usage::permits(").unwrap());
+    let publish = source.split_once("fn publish_region(").unwrap().1;
+    assert!(publish.contains("process.add_memory_region("));
+
     let wrapper = source
         .split("pub fn memory_map_bounded(")
         .nth(1)

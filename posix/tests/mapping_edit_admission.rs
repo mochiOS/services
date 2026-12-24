@@ -14,18 +14,15 @@ fn reserved_later_mapping_rejects_the_entire_edit_before_any_side_effect() {
     let end = start + process[start..].find("/// memory_sync").unwrap();
     let unmap = &process[start..end];
     let protection = include_str!("../../../core/src/syscall/memory.rs");
-    // The read-only observer has its own native boundary test. This fixture
-    // supplies the editing backend, so do not pull in the observer's context.
-    let observer = protection.find("/// Observe only").unwrap();
-    let edits = protection
-        .find("#[inline(never)]\nfn protect_memory_pages(")
-        .unwrap();
-    let protection = format!("{}{}", &protection[..observer], &protection[edits..]);
-    let protection = protection
-        .lines()
-        .filter(|line| !line.starts_with("//!"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    // 観測用システムコールは専用テストで検査し、ここでは保護変更の本体を実行する。
+    let helpers = protection.find("#[inline]\nfn current_pid(").unwrap();
+    let observer = protection.find("pub fn check_range(").unwrap();
+    let edits = protection.find("#[inline(never)]\nfn prepare_memory_pages").unwrap();
+    let protection = format!(
+        "use super::types::SUCCESS; use mnu_abi::status::Error;\n{}{}",
+        &protection[helpers..observer],
+        &protection[edits..]
+    );
     let mut program = String::from(
         r#"
 use std::{cell::{Cell,RefCell},sync::Arc};
@@ -39,11 +36,30 @@ mod result {
     #[derive(Debug)] pub enum Memory {Busy,NotMapped,OutOfMemory,PermissionDenied,InvalidAddress,AlignmentError}
     pub type Result<T> = core::result::Result<T,crate::Kernel>;
 }
+extern crate alloc;
 extern crate self as mnu_abi;
+impl From<Kernel> for status::Error {
+    fn from(error: Kernel) -> Self {
+        match error {
+            Kernel::Memory(result::Memory::OutOfMemory) => Self::ResourceUnavailable,
+            _ => panic!("unexpected page error"),
+        }
+    }
+}
+mod audit {
+    pub enum AuditEventKind { Quarantine }
+    pub fn log(_: AuditEventKind, _: &str) {
+        crate::locked();
+        crate::QUARANTINES.set(crate::QUARANTINES.get() + 1);
+    }
+}
 pub const MEMORY_ACCESS_WRITE:u64=2;pub const MEMORY_ACCESS_EXECUTE:u64=4;pub const MEMORY_ACCESS_ALL:u64=7;
 #[path="@STATUS@"] pub mod status;
 thread_local! {
     static LOCKED:Cell<bool>=const {Cell::new(false)};
+    static SYNC_FAILURES:Cell<usize>=const {Cell::new(0)};
+    static RESTORES:Cell<usize>=const {Cell::new(0)};
+    static QUARANTINES:Cell<usize>=const {Cell::new(0)};
     static EDITS:Cell<usize>=const {Cell::new(0)};
     static SYNCS:Cell<usize>=const {Cell::new(0)};
     static PLANS:Cell<usize>=const {Cell::new(0)};
@@ -68,6 +84,17 @@ fn current_thread_id()->Option<u64> {CONTEXT.get().then_some(1)}
 mod task {
     use super::*;
     pub mod process {
+        pub struct PreparedAccess(pub u64);
+        pub fn with_process_vm<R>(
+            id: u64,
+            body: impl for<'vm> FnOnce(&'vm mut super::Process, &mut crate::mem::paging::TableEdit<'vm>) -> R,
+        ) -> Option<R> {
+            super::with_process_mut(id, |process| {
+                let table = process.page_table()?;
+                let mut edit = crate::mem::paging::TableEdit(table, std::marker::PhantomData);
+                Some(body(process, &mut edit))
+            }).flatten()
+        }
         #[derive(Clone,Copy)] pub enum MemoryRangeError {InvalidRange,Allocation}
     }
     pub mod ids {pub type ProcessId=u64;}
@@ -87,7 +114,15 @@ mod task {
         pub fn backing(&self)->&Self{self} pub fn file_object(&self)->Option<&Arc<Object>>{self.object.as_ref()}
         pub fn file_offset(&self)->u64{0} pub fn is_shared(&self)->bool{true} pub fn dirty_pages(&self)->&[u64]{&[]}
         pub fn permits_access(&self,_:u64)->bool{!DENIED.get()}
-        pub fn set_access(&mut self,_:u64,_:u64,access:u64)->bool{locked();METADATA.with(|value|value.set(value.get()+1));self.access=access;true}
+        pub fn prepare_access(&self, _:u64, _:u64, access:u64) -> Result<process::PreparedAccess, status::Error> {
+            locked();
+            Ok(process::PreparedAccess(access))
+        }
+        pub fn publish_access(&mut self, edit:process::PreparedAccess) {
+            locked();
+            METADATA.set(METADATA.get()+1);
+            self.access = edit.0;
+        }
     }
     pub struct Mapping;
     impl Mapping {pub fn virt_start(&self)->u64{0x1000} pub fn len(&self)->u64{4096}}
@@ -125,11 +160,39 @@ mod mem {
         pub unsafe fn next_user_page_entry(_:u64,start:u64,end:u64)->Result<Option<u64>,crate::Kernel>{crate::locked();
             if crate::PAGE_ERROR.get() {return Err(crate::Kernel::Memory(crate::result::Memory::OutOfMemory));}
             Ok((start<end).then_some(start))}
-        pub fn protect_user_page_if_mapped(_:u64,_:u64,_:bool,_:bool,_:bool)->Result<bool,crate::Kernel>{
-            crate::locked();crate::EDITS.with(|value|value.set(value.get()+1));Ok(true)
+        pub struct TableEdit<'a>(pub u64, pub std::marker::PhantomData<&'a mut ()>);
+        pub struct PreparedProtection<'a>(std::marker::PhantomData<&'a mut ()>);
+        impl<'a> TableEdit<'a> {
+            pub fn table(&self) -> u64 { self.0 }
+            pub fn prepare_protection(&mut self, _:u64, _:bool, _:bool, _:bool)
+                -> Result<Option<PreparedProtection<'a>>, crate::Kernel> {
+                crate::locked();
+                Ok(Some(PreparedProtection(std::marker::PhantomData)))
+            }
+        }
+        impl PreparedProtection<'_> {
+            pub fn apply(&mut self) {
+                crate::locked();
+                crate::EDITS.set(crate::EDITS.get()+1);
+            }
+            pub fn restore(&mut self) {
+                crate::locked();
+                crate::RESTORES.set(crate::RESTORES.get()+1);
+            }
+            pub fn commit(self) {
+                crate::locked();
+                assert_eq!(crate::RESTORES.get(), 0);
+                assert_eq!(crate::SYNCS.get(), 1);
+            }
         }
     }
-    pub mod tlb_shootdown {pub fn invalidate_all()->Result<(),()>{crate::locked();crate::SYNCS.with(|value|value.set(value.get()+1));Ok(())}}
+    pub mod tlb_shootdown {
+        pub fn invalidate_all()->Result<(),()> {
+            crate::locked();
+            crate::SYNCS.set(crate::SYNCS.get()+1);
+            if crate::SYNCS.get() <= crate::SYNC_FAILURES.get() { Err(()) } else { Ok(()) }
+        }
+    }
     pub mod mapping_revocation_native {
         pub struct Native;impl Native {pub unsafe fn for_process(_: &crate::task::Process,owns:bool)->Self{crate::locked();assert!(owns);Self}}
     }
@@ -161,6 +224,7 @@ fn reset(busy:bool,unavailable:bool) {
     EDITS.with(|value|value.set(0));SYNCS.with(|value|value.set(0));
     PLANS.with(|value|value.set(0));METADATA.with(|value|value.set(0));
     PLAN_FAILURE.set(None);
+    SYNC_FAILURES.set(0); RESTORES.set(0); QUARANTINES.set(0);
     CONTEXT.set(true); DENIED.set(false); PAGE_ERROR.set(false);
     THREAD_PRESENT.set(true);PROCESS_PRESENT.set(true);TABLE_PRESENT.set(true);
     DMA.set(false);MMIO.set(false);REVOKE_ERROR.set(None);REVOKE_FAILURE.set(0);
@@ -219,7 +283,19 @@ fn main() {
     assert_eq!(EDITS.get(),0); assert_eq!(METADATA.get(),0);
     reset(false,false); PAGE_ERROR.set(true);
     assert_eq!(syscall::memory::protect(0x1000,8192,1),Error::ResourceUnavailable.into_raw());
-    assert_eq!(EDITS.get(),0); assert_eq!(SYNCS.get(),1); assert_eq!(METADATA.get(),0);
+    // 準備段階で失敗した場合はページ編集も TLB の無効化も行わない。
+    assert_eq!((EDITS.get(), SYNCS.get(), METADATA.get()), (0, 0, 0));
+
+    for failures in [1, 2] {
+        reset(false,false);
+        SYNC_FAILURES.set(failures);
+        assert_eq!(syscall::memory::protect(0x1000,8192,1),Error::BackingFailure.into_raw());
+        assert_eq!((EDITS.get(), RESTORES.get(), SYNCS.get()), (2, 2, 2));
+        assert_eq!(METADATA.get(), 0);
+        assert_eq!(QUARANTINES.get(), failures - 1);
+        assert!(!LOCKED.get());
+        PROCESS.with_borrow(|p|assert!(p.regions.iter().all(|region|region.access==3)));
+    }
     for protection in [false,true] {
         reset(true,false);
         let result=if protection {syscall::memory::protect(0x1000,8192,1)} else {memory_unmap(0x1000,8192)};
@@ -316,17 +392,14 @@ fn main() {
 
 #[test]
 fn native_new_mapping_checks_backing_before_region_publication() {
-    let source = include_str!("../../../core/src/syscall/process.rs");
-    let body = source
-        .split("let (object, file_offset, max_access) = match file_backing {")
-        .nth(1)
-        .unwrap();
-    assert!(
-        body.find(".with_memory_generation_native(").unwrap()
-            < body.find("MemoryRegion::file_backed(").unwrap()
-    );
-    assert!(
-        body.find(".with_memory_generation_native(").unwrap()
-            < body.find("process.add_memory_region(").unwrap()
-    );
+    let source = include_str!("../../../core/src/syscall/process/mapping.rs");
+    let prepare = source.split_once("fn prepare_region(").unwrap().1;
+    let check = prepare.find(".with_memory_generation_native(").unwrap();
+    assert!(check < prepare.find("MemoryRegion::file_backed(").unwrap());
+
+    let locked = source.split_once("with_process_mut(pid").unwrap().1;
+    let locked = locked.split_once("let (address, removed)").unwrap().0;
+    assert!(locked.find("prepare_region(").unwrap() < locked.find("publish_region(").unwrap());
+    let publish = source.split_once("fn publish_region(").unwrap().1;
+    assert!(publish.contains("process.add_memory_region("));
 }

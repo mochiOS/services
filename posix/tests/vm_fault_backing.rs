@@ -128,7 +128,7 @@ fn shared_faults_check_backing_before_pinning_or_allocating_frames() {
     let published = body.find(".frame_phys = Some(frame_phys)").unwrap();
     assert!(checked < allocated && allocated < copied && copied < published);
     assert!(published < body.find("retain_shared_user_frame(").unwrap());
-    let process = include_str!("../../../core/src/syscall/process.rs");
+    let process = include_str!("../../../core/src/syscall/process/fault.rs");
     assert!(process.contains("object.page(*page_index)"));
     assert!(process.contains("object.prepare_shared_page(*page_index)"));
 }

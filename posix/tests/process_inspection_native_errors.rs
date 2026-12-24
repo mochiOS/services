@@ -80,7 +80,7 @@ mod kernel{
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/process.rs"),
         "pub fn list_processes(",
-        "/// Creates a VM image",
+        "/// アドレス空間のイメージだけを",
     ));
     program.push_str(r#"
 }}

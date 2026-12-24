@@ -4,11 +4,11 @@ mod probe;
 
 #[test]
 fn anonymous_faults_prepare_no_heap_page_and_file_faults_keep_their_backing_bytes() {
-    let source = include_str!("../../../core/src/syscall/process.rs");
+    let source = include_str!("../../../core/src/syscall/process/fault.rs");
     let prepare = probe::between(
         source,
         "let page = match pager.as_ref()",
-        "// Loading a shared cache page",
+        "let shared_page = match pager.as_ref()",
     );
     let select = probe::between(
         source,

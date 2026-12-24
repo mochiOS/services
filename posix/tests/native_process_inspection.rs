@@ -1,3 +1,9 @@
+// 表示名の依存先だけを読み込み、アプリ本体と同じレコード復号処理を検査する。
+extern crate self as appcore;
+
+#[path = "../../../tools/devkit/crates/appcore/src/localization.rs"]
+pub mod localization;
+
 #[path = "../../../applications/system-monitor/src/processes.rs"]
 mod monitor;
 
@@ -27,11 +33,11 @@ fn kernel_has_no_parent_state_and_inspection_consumers_use_compact_layout() {
     assert!(!process.contains("parent_id"));
     let exec = include_str!("../../../core/src/syscall/exec.rs");
     assert!(!exec.contains("parent_override"));
-    // Native authority comes from the authenticated caller and image Handle,
-    // not a pathname-loader access-process override.
+    // 認証済みの呼び出し元とイメージのハンドルで実行を認可する。
     assert!(!exec.contains("access_process_override"));
     assert!(exec.contains("process.take_exec_authorization(request.identity, thread)"));
-    assert!(exec.contains("crate::syscall::handle::read_all(image_handle,"));
+    let compact: String = exec.split_whitespace().collect();
+    assert!(compact.contains("crate::syscall::handle::read_all(image_handle,"));
     let platform = include_str!("../../../user/crates/platform/src/lib.rs");
     assert!(!platform.contains("parent_pid"));
     assert!(platform.contains("RECORD_SIZE: usize = syscall::PROCESS_INFO_RECORD_SIZE"));

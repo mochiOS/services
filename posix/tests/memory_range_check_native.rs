@@ -68,11 +68,7 @@ mod mem {{pub mod paging {{
         "fn current_pid()",
         "#[inline(never)]",
     ));
-    program.push_str(probe::between(
-        memory,
-        "fn memory_range_is_mapped(",
-        "/// Observe only",
-    ));
+    program.push_str(&probe::definition(memory, "fn memory_range_is_mapped("));
     program.push_str(&probe::definition(
         include_str!("../../../core/src/syscall/memory.rs"),
         "fn check_range(",

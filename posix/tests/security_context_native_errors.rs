@@ -51,6 +51,7 @@ mod task {
         crate::STATE.with_borrow(|s|s.process.then(||operation(&Process(s))))
     }
     pub mod process {
+        pub type ApplicationIdentity = crate::Identity;
         #[derive(Clone,Copy)] pub enum ApplicationProvenance{BuiltIn,VerifiedPackage,Development}
     }
 }

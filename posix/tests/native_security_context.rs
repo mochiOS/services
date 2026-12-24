@@ -28,8 +28,18 @@ fn native_transfer_keeps_authentication_without_interpreting_filesystem_paths() 
     assert!(kernel.contains("if can_manage_capabilities"));
     assert!(kernel.contains("proc.exe_path() == claimed_exe_path"));
     let service = include_str!("../../capability/src/dynamic_grant.rs");
-    assert!(service.contains("validate_grant_resource(capability, resource)?"));
+    assert!(service.contains("fn validate_grant_resource("));
     assert!(!service.contains("fs.scope."));
+
+    let persistent = include_str!("../../capability/src/persistent_grant.rs");
+    let (_, checked) = persistent
+        .split_once("validate_grant_resource(capability, resource)?;")
+        .unwrap();
+    assert!(
+        checked
+            .trim_start()
+            .starts_with("transfer_user_grant(requester_thread, capability, executable)")
+    );
 }
 
 #[test]
