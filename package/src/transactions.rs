@@ -242,6 +242,7 @@ struct Entry {
     developer: String,
     snapshot: Option<Snapshot>,
     previous: [u8; 32],
+    continuous_update: bool,
 }
 impl Entry {
     fn write(&self, request: u64, bytes: &mut [u8]) -> Result<usize, Error> {
@@ -405,6 +406,7 @@ impl Registry {
             }
             Some(capture(attached.handles[0].handle, transaction)?)
         };
+        let mut continuous_update = false;
         let (manifest, developer, previous) = if let Some(snapshot) = &snapshot {
             let index = posix_io::index_mpkg(&snapshot.path)?;
             let verified = verify_when_database_ready(&snapshot.path)?;
@@ -427,12 +429,18 @@ impl Registry {
                 (wire::Mutation::Update | AutomaticUpdate, false) => return Err(Error::from_raw(-2)),
                 _ => {}
             }
-            if mutation == AutomaticUpdate {
-                let (digest, old, developer) = installed.as_ref().ok_or_else(denied)?;
-                if !updates::state(&manifest.package_id, credentials.effective_uid, *digest)?
-                    || *developer != verified.developer_id || !updates::compatible(old, &manifest)
-                    || !matches!(validate_update_owner(&alloc::format!("/var/lib/packages/{}/verification.bin", manifest.package_id), &verified)?, SignerContinuity::SameSigningKey)
-                { return Err(denied()); }
+            if let Some((digest, old, developer)) = installed.as_ref() {
+                continuous_update = *developer == verified.developer_id
+                    && updates::compatible(old, &manifest)
+                    && matches!(validate_update_owner(
+                        &alloc::format!("/var/lib/packages/{}/verification.bin", manifest.package_id),
+                        &verified,
+                    ), Ok(SignerContinuity::SameSigningKey));
+                if mutation == AutomaticUpdate && (!continuous_update
+                    || !updates::state(&manifest.package_id, credentials.effective_uid, *digest)?)
+                {
+                    return Err(denied());
+                }
             }
             (
                 manifest,
@@ -460,6 +468,7 @@ impl Registry {
             developer,
             snapshot,
             previous,
+            continuous_update,
             deadline: platform::time::monotonic_nanoseconds()?
                 .checked_add(wire::TIMEOUT_NS)
                 .ok_or_else(invalid_request)?,
@@ -608,6 +617,10 @@ impl Registry {
                                     if !updates::state(id, uid, previous)? { return Err(denied()); }
                                     updates::idle(&base(id)?.ok_or_else(denied)?.1)?;
                                 }
+                                // Recheck consent at commit, including for interactive upgrades.
+                                let retain = automatic || (entry.continuous_update
+                                    && updates::store(&entry.owner)
+                                    && updates::state(id, uid, previous).unwrap_or(false));
                                 install_package(
                                     &snapshot.path,
                                     if entry.mutation == wire::Mutation::Install {
@@ -618,7 +631,7 @@ impl Registry {
                                 )?;
                                 // A failed receipt write leaves the new base manual-only.
                                 if updates::store(&entry.owner) {
-                                    let _ = updates::save(id, uid, automatic);
+                                    let _ = updates::save(id, uid, retain);
                                 } else { updates::clear(id)?; }
                             }
                             None if matches!(entry.mutation, EnableUpdates | DisableUpdates) => {
