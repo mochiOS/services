@@ -149,21 +149,7 @@ pub(super) fn idle(old: &platform::package::PackageManifest) -> Result<(), Error
             continue;
         }
         for file in &old.files {
-            if file.digest.len() != 64 || !file.digest.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err(denied());
-            }
-            if file
-                .digest
-                .as_bytes()
-                .chunks_exact(2)
-                .zip(image.digest)
-                .all(|(hex, b)| {
-                    core::str::from_utf8(hex)
-                        .ok()
-                        .and_then(|s| u8::from_str_radix(s, 16).ok())
-                        == Some(b)
-                })
-            {
+            if crate::decode_sha256_digest(&file.digest).ok_or_else(denied)? == image.digest {
                 return Err(Error::from_raw(-11));
             }
         }
