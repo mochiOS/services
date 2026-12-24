@@ -38,7 +38,7 @@ impl VmObject {
     program.push_str(probe::between(
         include_str!("../../../core/src/mem/vm_object.rs"),
         "    pub(crate) fn with_memory_generation_native<T>(",
-        "    /// Removing an existing mapping",
+        "    /// マッピングの解除には共有元",
     ));
     program.push_str(probe::between(
         include_str!("../../../core/src/mem/vm_object.rs"),

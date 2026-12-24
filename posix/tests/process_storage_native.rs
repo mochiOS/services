@@ -57,13 +57,42 @@ pub mod status {
     // Types stored in empty/None fields are not exercised by construction.
     program.push_str(
         r#"
-mod mem {pub mod detached_roots {pub struct Root;}}
+mod mem {
+    pub mod detached_roots {pub struct Root;}
+    pub mod residency {
+        #[derive(Default, Clone, Copy)]
+        pub struct Snapshot;
+    }
+    pub mod residency_native {
+        use super::residency::Snapshot;
+        use std::sync::Arc;
+        type SpinLock<T> = std::sync::Mutex<T>;
+"#,
+    );
+    let stats = include_str!("../../../core/src/mem/residency_native.rs");
+    program.push_str(probe::between(stats, "struct Watch {", "impl Watch {"));
+    program.push_str(probe::between(
+        stats,
+        "pub(crate) struct ProcessStats(",
+        "    pub(crate) fn snapshot(",
+    ));
+    program.push_str("}}}\nmod authority_transition {use std::sync::atomic::AtomicU64;\n");
+    program.push_str(probe::between(
+        include_str!("../../../core/src/task/authority_transition.rs"),
+        "#[derive(Debug)]\npub(crate) struct Activity",
+        "    fn begin_mutation(",
+    ));
+    program.push_str(
+        r#"
+}}
+
 type ApplicationIdentity=(); type PendingExecSecurity=(); type MemoryRegion=();
 type MmioMapping=(); type DmaBuffer=();
 mod config {
     pub struct Ipc {pub mailbox_cap:usize,pub max_msg_size:usize}
-    pub struct Kernel {pub ipc:Ipc}
-    pub fn kernel()->Kernel {Kernel{ipc:Ipc{mailbox_cap:64,max_msg_size:4096}}}
+    pub struct Memory {pub max_object_pages:usize}
+    pub struct Kernel {pub ipc:Ipc,pub memory:Memory}
+    pub fn kernel()->Kernel {Kernel{memory:Memory{max_object_pages:256},ipc:Ipc{mailbox_cap:64,max_msg_size:4096}}}
 }
 "#,
     );
@@ -107,11 +136,12 @@ mod config {
         "#[derive(Clone, Copy, Debug)]\npub struct ResourceLimits",
         "#[derive(Clone, Debug)]\npub enum MemoryBacking",
     ));
-    program.push_str(probe::between(
+    let object = probe::between(
         process,
         "#[derive(Debug)]\npub struct ProcessObject",
-        "    pub const fn id(&self)",
-    ));
+        "    pub(crate) fn memory_usage(",
+    );
+    program.push_str(&object.replace("super::authority_transition::", "authority_transition::"));
     program.push_str("}\n");
     program.push_str(probe::between(
         process,
@@ -123,7 +153,14 @@ mod config {
 }
 fn main() {
     let baseline=LIVE.load(Ordering::Relaxed);
-    for failure in 0..3 {
+    // 統計の確保だけは失敗してもプロセスを生成できる。
+    FAIL_AFTER.store(0,Ordering::Relaxed);
+    let unobserved=Process::try_new("unobserved",PrivilegeLevel::User,8).unwrap();
+    assert_eq!(LIVE.load(Ordering::Relaxed),baseline+3);
+    drop(unobserved);
+    assert_eq!(LIVE.load(Ordering::Relaxed),baseline);
+
+    for failure in 1..4 {
         FAIL_AFTER.store(failure,Ordering::Relaxed);
         let result=Process::try_new("unpublished",PrivilegeLevel::User,8);
         assert!(matches!(result,Err(Error::ResourceUnavailable)));
@@ -131,10 +168,10 @@ fn main() {
         assert_eq!(LIVE.load(Ordering::Relaxed),baseline,"failure {failure} leaked an owner");
     }
     for name in ["","process","abcdefghijklmnopqrstuvwxyz0123456789"] {
-        FAIL_AFTER.store(3,Ordering::Relaxed);
+        FAIL_AFTER.store(4,Ordering::Relaxed);
         let process=Process::try_new(name,PrivilegeLevel::User,8).unwrap();
         assert_eq!(FAIL_AFTER.swap(usize::MAX,Ordering::Relaxed),0,"unexpected allocation");
-        assert_eq!(LIVE.load(Ordering::Relaxed),baseline+3);
+        assert_eq!(LIVE.load(Ordering::Relaxed),baseline+4);
         let length=name.len().min(32);
         assert_eq!(process.name_len,length);
         assert_eq!(&process.name[..length],&name.as_bytes()[..length]);

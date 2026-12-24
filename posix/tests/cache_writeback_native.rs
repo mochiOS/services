@@ -55,6 +55,7 @@ impl Cache{fn lock(&'static self)->CacheGuard{assert!(!CACHE_LOCKED.replace(true
 impl Deref for CacheGuard{type Target=Vec<CachedPage>;fn deref(&self)->&Self::Target{&self.0}}
 impl DerefMut for CacheGuard{fn deref_mut(&mut self)->&mut Self::Target{&mut self.0}}
 impl Drop for CacheGuard{fn drop(&mut self){assert!(CACHE_LOCKED.replace(false));}}
+type ProviderObject=usize;
 struct CachedPage{key:PageKey,bytes:Arc<[u8;PAGE_BYTES]>,frame_phys:Option<u64>,dirty_range:Option<(usize,usize)>,writer:Option<Arc<usize>>,version:u64,last_used:u64}
 static PAGE_CACHE:Cache=Cache(std::sync::Mutex::new(Vec::new()));
 static FRAME:[u8;PAGE_BYTES]=[0x5a;PAGE_BYTES];
@@ -89,7 +90,7 @@ impl VmObject{fn object_key(&self)->ObjectKey{ObjectKey::Memory(1)}
     program.push_str(probe::between(
         source,
         "    pub fn flush_range(",
-        "    /// Cleanup after PTEs",
+        "    /// マッピング解除後",
     ));
     program.push_str("}\n");
     program.push_str(probe::between(

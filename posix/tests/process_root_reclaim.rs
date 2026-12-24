@@ -38,7 +38,7 @@ pub fn kernel_stack_table_in_use(root:u64)->bool{assert_eq!(root,4096);crate::BU
     program.push_str(probe::between(
         source,
         "pub fn flush_deferred_process_reclaims(",
-        "/// Atomically revoke borrowed PTEs",
+        "/// 所有記録を変更する前に借用ページ",
     ));
     program.push_str(
         r#"

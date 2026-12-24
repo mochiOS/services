@@ -106,7 +106,7 @@ mod mem {
     program.push_str(&source[start..end]);
     let start = source.find("impl MemoryRegion {").unwrap();
     let end = source
-        .find("/// Stable native process lifecycle object retained by `ProcessHandle`s")
+        .find("#[derive(Debug)]\npub struct ProcessObject")
         .unwrap();
     program.push_str(&source[start..end]);
     program.push_str(r#"

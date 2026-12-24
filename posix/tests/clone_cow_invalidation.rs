@@ -1,20 +1,18 @@
 #[test]
 fn source_write_access_is_invalidated_before_destination_can_fail() {
-    let source = include_str!("../../../core/src/mem/paging.rs");
-    let clone = &source[source.find("pub fn clone_user_page_table(").unwrap()..];
+    let source = include_str!("../../../core/src/mem/paging/fork.rs");
+    let clone = &source[source.find("fn share_leaf(").unwrap()..];
     let private = &clone[clone.find("let shared_flags =").unwrap()..];
     let update = private
         .find("pte.set_addr(pte.addr(), shared_flags)")
         .unwrap();
     let revoke = private
-        .find("flush_page_if_active(src_table_phys, vaddr)")
+        .find("flush_page_if_active(self.source, vaddr)")
         .unwrap();
     let share = private.find("share_page(").unwrap();
     assert!(update < revoke && revoke < share);
-    // Native address-space capture now quiesces siblings and synchronizes
-    // remote TLBs rather than embedding a single-threaded POSIX restriction.
-    // The behavioral lock/cleanup paths are exercised by clone_mapping_lock;
-    // these checks do not claim to execute physical multi-CPU invalidation.
+    // 複製中は兄弟スレッドを停止し、他の CPU の変換を無効化してから公開する。
+    // ここでは呼び出し順を確認する。実機の TLB は操作しない。
     let process = include_str!("../../../core/src/syscall/process.rs");
     let clone = process
         .split("pub fn clone_address_space() -> u64 {")
