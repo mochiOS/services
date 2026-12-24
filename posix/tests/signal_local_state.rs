@@ -22,7 +22,7 @@ fn signal_masks_are_thread_local_policy_and_never_block_kill_or_stop() {
 #[test]
 fn child_signal_options_are_synced_and_reset_on_process_image_entry() {
     let runtime = include_str!("../../../user/crates/newlib-runtime/src/lib.rs");
-    assert!(runtime.contains("client.signal_image_started()"));
+    assert!(runtime.contains("client.image_start_state()"));
     assert!(runtime.contains("SIGNAL_CHILD_OPTION_NOCLDSTOP"));
     assert!(runtime.contains(".set_signal_disposition(posix_protocol::SignalDisposition"));
     let replace = runtime

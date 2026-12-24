@@ -27,7 +27,7 @@ static STATUS:Cell<i32>=const{Cell::new(0)};
 }
 pub const STATUS_EAGAIN:i32=-11;pub const STATUS_ESRCH:i32=-3;
 pub const STATUS_EPERM:i32=-1;pub const STATUS_EIO:i32=-5;
-pub const HEADER_LEN:usize=24;pub const MAX_MESSAGE_LEN:usize=256;
+pub const HEADER_LEN:usize=24;pub const MAX_MESSAGE_LEN:usize=256;pub const WAIT_INFO_LEN:usize=24;
 pub mod signal_wait {pub const MAX_LEN:usize=56;pub type Accepted=u32;}
 pub enum SignalWaitCompletion {Pending,Replied,Undelivered}
 pub mod mnu_abi {
@@ -68,7 +68,7 @@ pub fn reply(_:u64,bytes:&[u8])->Result<u64,crate::NativeError>{
 }}
 mod time {pub fn monotonic_nanoseconds()->Result<u64,crate::NativeError>{Ok(100)}}
 pub struct Header{status:i32}pub struct Response{header:Header,payload:Vec<u8>}
-pub fn encode(header:Header,_:&[u8],out:&mut[u8])->Result<usize,()> {if ENCODE_FAILURE.get(){return Err(())}out[..4].copy_from_slice(&header.status.to_le_bytes());Ok(4)}
+pub fn encode(header:Header,_:&[u8],out:&mut[u8])->Result<usize,()> {assert!(out.len()<MAX_MESSAGE_LEN);if ENCODE_FAILURE.get(){return Err(())}out[..4].copy_from_slice(&header.status.to_le_bytes());Ok(4)}
 fn wait_info_response(_:u64,result:Result<i32,i32>,_:bool)->Response{if PAYLOAD_FAILURE.get(){response(Err(-22))}else{response(result.map(|_|()))}}
 fn signal_wait_response(_:u64,result:Result<u32,i32>)->Response{if PAYLOAD_FAILURE.get(){response(Err(-22))}else{response(result.map(|_|()))}}
 fn response(result:Result<(),i32>)->Response{Response{header:Header{status:result.err().unwrap_or(0)},payload:vec![]}}

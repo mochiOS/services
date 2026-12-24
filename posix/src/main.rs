@@ -3067,7 +3067,7 @@ fn reply_wait_info(
     // An encoding fallback may produce an error response, not a successful
     // publication of the selected event. Never consume on that fallback.
     let publishes_event = !was_success || response.header.status == 0;
-    let mut bytes = vec![0u8; protocol::MAX_MESSAGE_LEN];
+    let mut bytes = [0; protocol::HEADER_LEN + protocol::WAIT_INFO_LEN];
     match protocol::encode(response.header, &response.payload, &mut bytes) {
         Ok(length) => platform::ipc::reply(sender, &bytes[..length]).is_ok() && publishes_event,
         Err(_) => false,
@@ -3129,7 +3129,7 @@ fn wait_for_request_or_child(
 ) -> Result<bool, i64> {
     use mochi_user_platform::{process, syscall};
 
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(1 + lifecycle_handles.len());
     items.push(syscall::HandleWaitItem {
         handle: endpoint,
         interests: syscall::HANDLE_SIGNAL_READABLE,

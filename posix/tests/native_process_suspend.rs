@@ -203,7 +203,7 @@ fn child_exit_notification_waits_on_generic_process_handles() {
 }
 
 #[test]
-fn resume_only_notifies_an_idle_peer_for_competing_unassigned_work() {
+fn resume_notifies_an_idle_peer_for_new_unassigned_work() {
     let source = include_str!("../../../core/src/task/thread.rs");
     let mut program = String::from(r#"
 use std::sync::Mutex;
@@ -276,7 +276,7 @@ fn main() {
         assert_eq!(thread::resume_process_threads(9), None);
         assert_eq!(thread::resume_process_threads(7), Some(1));
         assert_eq!(thread::resume_process_threads(7), Some(0));
-        assert_eq!(*SENT.lock().unwrap(), usize::from(flags == 0));
+        assert_eq!(*SENT.lock().unwrap(), usize::from(flags & !3 == 0));
         assert_eq!(QUEUE.lock().unwrap().ready_bitmap >> 127, u128::from(flags & 40 == 0));
     }
 }

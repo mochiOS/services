@@ -641,3 +641,78 @@ fn signal_selection_uses_posix_credentials_without_granting_uid_zero_authority()
     assert_eq!(same_user_client.dequeue_with_mask(0).unwrap(), 12);
     assert_eq!(other_user_client.pending_signals().unwrap(), 0);
 }
+
+#[test]
+fn image_start_observes_signal_and_session_state_in_one_call() {
+    use std::cell::Cell;
+
+    struct Counted {
+        inner: LocalTransport,
+        calls: Rc<Cell<usize>>,
+        legacy: bool,
+    }
+
+    impl Transport for Counted {
+        type Error = ();
+
+        fn call(&self, request: &[u8], response: &mut [u8]) -> Result<usize, ()> {
+            self.calls.set(self.calls.get() + 1);
+            let (header, _) = protocol::decode(request).map_err(|_| ())?;
+            if self.legacy && header.opcode == protocol::OP_SIGNAL_IMAGE_STARTED && header.flags != 0 {
+                let reply = protocol::Header {
+                    opcode: protocol::OP_STATUS,
+                    request_id: header.request_id,
+                    status: posix_service::STATUS_EINVAL,
+                    ..Default::default()
+                };
+                return protocol::encode(reply, &[], response).map_err(|_| ());
+            }
+            self.inner.call(request, response)
+        }
+    }
+
+    let identity = peer(101, 501);
+    let service = Rc::new(RefCell::new(PosixService::new()));
+    register(&mut service.borrow_mut(), identity);
+    let caller = client(&service, identity);
+    caller.set_signal_disposition(disposition(10, 1)).unwrap();
+    let expected = (caller.signal_image_started().unwrap(), caller.session_info().unwrap());
+
+    for legacy in [false, true] {
+        let calls = Rc::new(Cell::new(0));
+        let startup = Client::new(Counted {
+            inner: LocalTransport { service: Rc::clone(&service), peer: identity },
+            calls: Rc::clone(&calls),
+            legacy,
+        });
+        assert_eq!(startup.image_start_state().unwrap(), expected);
+        assert_eq!(calls.get(), if legacy { 3 } else { 1 });
+    }
+}
+
+#[test]
+fn combined_image_state_rejects_another_sender_and_malformed_requests() {
+    let identity = peer(101, 501);
+    let mut service = PosixService::new();
+    register(&mut service, identity);
+
+    let flag = protocol::IMAGE_STARTED_WITH_SESSION;
+    for (sender, flags, payload, expected) in [
+        (102, flag, &[][..], protocol::STATUS_EPERM),
+        (101, flag | 1, &[][..], posix_service::STATUS_EINVAL),
+        (101, flag, &[0][..], posix_service::STATUS_EINVAL),
+    ] {
+        let response = service.handle_thread_signal_request(
+            identity,
+            mnu_abi::ExecutionIdentity { process_id: sender, thread_id: sender },
+            protocol::Header {
+                opcode: protocol::OP_SIGNAL_IMAGE_STARTED,
+                flags,
+                ..Default::default()
+            },
+            payload,
+        );
+        assert_eq!(response.header.status, expected);
+        assert!(response.payload.is_empty());
+    }
+}

@@ -181,6 +181,16 @@ fn main(){
         reset();TARGET.with_borrow(|target|task::process::exit(target));COPY_ERROR.set(Some(error));check(1,0,output,error.into_raw());
     }
     reset();TARGET.with_borrow(|target|task::process::exit(target));check(1,0,0,Error::InvalidAddress.into_raw());
+    reset();
+    let ids = [task::ProcessId(1),task::ProcessId(2),task::ProcessId(1)];
+    FAIL_NEXT.store(true,Ordering::Relaxed);
+    assert!(!task::process::register_process_exit_waiters(1,3,ids.into_iter()));
+    assert_eq!(task::process::count(),0);
+    assert!(task::process::register_process_exit_waiters(1,3,ids.into_iter()));
+    assert!(!task::process::register_process_exit_waiters(1,3,ids.into_iter()));
+    assert_eq!(task::process::count(),2);
+    task::process::exit(&task::process::new(2));
+    assert_eq!(task::process::count(),0);
     // Real registration storage rejects growth without changing an existing
     // subscription; duplicating the same subscription must not allocate.
     reset();assert!(task::register_process_exit_waiter(1,task::ProcessId(1)));

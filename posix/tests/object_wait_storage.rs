@@ -109,7 +109,14 @@ mod task {pub(crate) use crate::modeled_task::operation;
     pub type ProcessId=u64;
     pub struct FileHandle;
     pub fn current_thread_id()->Option<u64>{crate::CURRENT.get().then_some(99)}
-    pub fn register_process_exit_waiter(_:u64,_:u64)->bool{if !crate::stage(){return false;}crate::add(1);true}
+    pub mod process {
+        pub fn register_process_exit_waiters(_:u64,count:usize,ids:impl Iterator<Item=u64>)->bool {
+            assert_eq!(count,ids.count());
+            if !crate::stage(){return false;}
+            crate::add(1);
+            true
+        }
+    }
     pub fn remove_process_exit_waiters(_:u64){crate::remove(1)}
     pub fn sleep_thread_unless_woken(_:u64)->bool{crate::SLEEPS.set(crate::SLEEPS.get()+1);true}
     pub fn yield_now(){crate::READY.set(true);if crate::REUSE_MODE.get()==1{crate::REUSED.set(true);}}

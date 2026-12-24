@@ -1,5 +1,8 @@
 //! Execute the kernel's publication/termination bodies on the host. Only the
 //! surrounding process table, scheduler and revocation backend are substituted.
+#[path = "support/process_activity.rs"]
+mod process_activity;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -11,7 +14,7 @@ impl Drop for TemporaryDirectory {
 }
 
 fn body<'a>(source: &'a str, signature: &str, indent: &str) -> &'a str {
-    let start = source.find(signature).unwrap();
+    let start = source.find(signature).unwrap_or_else(|| panic!("missing {signature}"));
     let end = start + source[start..].find(&format!("\n{indent}}}")).unwrap();
     &source[start..end + indent.len() + 2]
 }
@@ -19,7 +22,7 @@ fn body<'a>(source: &'a str, signature: &str, indent: &str) -> &'a str {
 #[test]
 fn terminal_publication_is_immutable_and_termination_reports_the_winner() {
     let process = include_str!("../../../core/src/task/process.rs");
-    let handles = include_str!("../../../core/src/syscall/handle.rs");
+    let handles = include_str!("../../../core/src/syscall/handle/process_control.rs");
     let threads = include_str!("../../../core/src/task/thread.rs");
     let scheduler = include_str!("../../../core/src/task/scheduler.rs");
     let process_syscall = include_str!("../../../core/src/syscall/process.rs");
@@ -35,12 +38,15 @@ mod mnu_abi { pub const PROCESS_STATE_RUNNING: u64 = 1; pub const PROCESS_STATE_
 #[macro_export] macro_rules! sprintln { ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }}; }
 "#,
     );
-    program.push_str(body(process, "pub struct ProcessObject {", ""));
+    program.push_str(&process_activity::module());
+    program.push_str(&body(process, "pub struct ProcessObject {", "")
+        .replace("super::authority_transition", "crate::authority_transition"));
     program.push('\n');
     // pub(super) on note_cpu_tick requires a module parent.
     program.push_str(
         body(process, "impl ProcessObject {", "")
             .replace("pub(super)", "pub")
+            .replace("super::authority_transition", "crate::authority_transition")
             .as_str(),
     );
     program.push_str(
@@ -48,6 +54,7 @@ mod mnu_abi { pub const PROCESS_STATE_RUNNING: u64 = 1; pub const PROCESS_STATE_
 #[derive(Debug, PartialEq)] enum ProcessState { Running, Zombie }
 struct Process { state: ProcessState, exit_code: Option<u64>, object: Arc<ProcessObject> }
 impl Process {
+    fn image_digest(&self) -> Option<[u8; 32]> { None }
     fn process_object(&self) -> Arc<ProcessObject> { self.object.clone() }
     fn resource_limits(&self) -> Limits { Limits { max_threads: 64 } }
 "#,
@@ -82,6 +89,7 @@ impl Thread {
     fn id(&self) -> u64 { self.id }
     fn state(&self) -> ThreadState { self.state }
     fn process_id(&self) -> u64 { self.process_object.as_ref().unwrap().id() }
+    fn take_exception(&mut self) -> Option<mnu_abi::diagnostic::ExitRecord> { None }
     fn kernel_stack_base(&self) -> u64 { self.id * 4096 }
     fn is_scheduling_suspended(&self) -> bool { false }
 }
@@ -132,7 +140,12 @@ fn object_native(raw: u64, _: HandleRights) -> Result<KernelObject, mnu_abi::sta
         }
     }
 }
-mod syscall { pub mod security {
+mod util { pub mod process_diagnostics {
+    pub fn publish(_: crate::mnu_abi::diagnostic::ExitRecord) {}
+} }
+mod syscall {
+pub mod time { pub fn monotonic_nanoseconds() -> u64 { 0 } }
+pub mod security {
     pub fn current_process_id() -> Option<u64> {
         match crate::CURRENT_PROCESS.load(crate::Ordering::Relaxed) { 0 => None, id => Some(id) }
     }
@@ -144,6 +157,10 @@ mod syscall_address_wait { pub fn remove_waiter(_: u64) {} }
 mod task {
     use super::*;
     pub use super::mark_process_exited;
+    pub fn current_thread_id() -> Option<u64> { Some(1) }
+    pub fn with_thread_mut<R>(id: u64, f: impl FnOnce(&mut Thread) -> R) -> Option<R> {
+        THREAD_QUEUE.lock().threads.iter_mut().flatten().find(|t| t.id == id).map(f)
+    }
     pub fn with_process<R>(id: u64, f: impl FnOnce(&Process) -> R) -> Option<R> {
         let result = PROCESS_TABLE.lock().0.as_ref().filter(|p| p.object.id() == id).map(f);
         if NATURAL_RACE.swap(false, Ordering::Relaxed) {
@@ -215,7 +232,8 @@ mod task {
     program = program.replace(
         "mod mnu_abi {",
         &format!(
-            "mod mnu_abi {{pub mod status {{\n{}\n}}\n",
+            "mod mnu_abi {{pub const PROCESS_IMAGE_DIGEST_SHA256: u32 = 1; pub mod diagnostic {{\n{}\n}} pub mod status {{\n{}\n}}\n",
+            include_str!("../../../core/crates/abi/src/diagnostic.rs"),
             include_str!("../../../core/crates/abi/src/status.rs")
         ),
     );

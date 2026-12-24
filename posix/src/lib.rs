@@ -1378,8 +1378,8 @@ impl<H: Copy> PosixService<H> {
         let mut failure = self.refresh_child_notifications(processes).err();
         let candidates: Vec<(u64, H)> = self
             .processes
-            .keys()
-            .filter_map(|child_id| {
+            .iter()
+            .filter_map(|(child_id, handle)| {
                 let wait_state = self.process_wait_states.get(child_id)?;
                 let has_children = self.has_reparentable_children(*child_id);
                 if (wait_state.exit_notified || !self.parents.contains_key(child_id))
@@ -1397,10 +1397,7 @@ impl<H: Copy> PosixService<H> {
                 {
                     return None;
                 }
-                self.processes
-                    .get(child_id)
-                    .copied()
-                    .map(|handle| (*child_id, handle))
+                Some((*child_id, *handle))
             })
             .collect();
         let mut notified = 0;
@@ -1741,8 +1738,8 @@ impl<H: Copy> PosixService<H> {
     /// generic HandleWaitMany operation.
     pub fn child_lifecycle_handles(&self) -> Vec<H> {
         self.processes
-            .keys()
-            .filter_map(|child_id| match self.process_wait_states.get(child_id) {
+            .iter()
+            .filter_map(|(child_id, handle)| match self.process_wait_states.get(child_id) {
                 Some(state)
                     if (!state.exit_notified && self.parents.contains_key(child_id))
                         || self.prepared_forks.iter().any(|(_, state)| state.owned_by(*child_id))
@@ -1758,7 +1755,7 @@ impl<H: Copy> PosixService<H> {
                             || self.record_lock_waits.has_owner(*child_id)
                             || self.process_timers.observes_process(*child_id))) =>
                 {
-                    self.processes.get(child_id).copied()
+                    Some(*handle)
                 }
                 _ => None,
             })
@@ -3205,16 +3202,22 @@ impl<H: Copy> PosixService<H> {
     }
 
     fn signal_image_started_payload(
-        &mut self,
+        &self,
         sender: mnu_abi::ExecutionIdentity,
+        with_session: bool,
     ) -> Result<Vec<u8>, i32> {
         let process_id = sender.process_id;
         let state = self
             .signals
             .get(&process_id)
             .ok_or(protocol::STATUS_ESRCH)?;
-        let mut output = vec![0; protocol::SIGNAL_MASK_LEN];
-        protocol::encode_signal_mask(state.ignored, &mut output).map_err(|_| STATUS_EINVAL)?;
+        let extra = if with_session { protocol::SESSION_INFO_LEN } else { 0 };
+        let mut output = vec![0; protocol::SIGNAL_MASK_LEN + extra];
+        let (mask, session) = output.split_at_mut(protocol::SIGNAL_MASK_LEN);
+        protocol::encode_signal_mask(state.ignored, mask).map_err(|_| STATUS_EINVAL)?;
+        if with_session {
+            self.encode_session_info(process_id, session)?;
+        }
         // Only an authenticated native image observation resets policy. A
         // repeat or fabricated startup request cannot erase installed actions
         // or abandon a still-live handler's completion token.
@@ -3242,7 +3245,10 @@ impl<H: Copy> PosixService<H> {
                 | protocol::OP_SIGNAL_IMAGE_STARTED
         ) {
             Err(protocol::STATUS_ENOSYS)
-        } else if header.flags != 0 {
+        } else if header.flags != 0
+            && !(header.opcode == protocol::OP_SIGNAL_IMAGE_STARTED
+                && header.flags == protocol::IMAGE_STARTED_WITH_SESSION)
+        {
             Err(STATUS_EINVAL)
         } else if sender.process_id != peer.process_id
             || sender.process_id == 0
@@ -3269,7 +3275,7 @@ impl<H: Copy> PosixService<H> {
                 }
                 protocol::OP_SIGNAL_THREAD_EPOCH => Err(STATUS_EINVAL),
                 protocol::OP_SIGNAL_IMAGE_STARTED if payload.is_empty() => {
-                    self.signal_image_started_payload(sender)
+                    self.signal_image_started_payload(sender, header.flags != 0)
                 }
                 protocol::OP_SIGNAL_IMAGE_STARTED => Err(STATUS_EINVAL),
                 _ => self.thread_signal_delivery_payload(sender, header.opcode, payload),
@@ -4857,11 +4863,16 @@ impl<H: Copy> PosixService<H> {
     }
 
     fn session_info(&self, process_id: u64) -> Result<Vec<u8>, i32> {
+        let mut payload = vec![0; protocol::SESSION_INFO_LEN];
+        self.encode_session_info(process_id, &mut payload)?;
+        Ok(payload)
+    }
+
+    fn encode_session_info(&self, process_id: u64, payload: &mut [u8]) -> Result<(), i32> {
         let session = self
             .sessions
             .get(&process_id)
             .ok_or(protocol::STATUS_ESRCH)?;
-        let mut payload = vec![0u8; protocol::SESSION_INFO_LEN];
         protocol::encode_session_info(
             protocol::SessionInfo {
                 real_uid: session.real_uid,
@@ -4870,10 +4881,9 @@ impl<H: Copy> PosixService<H> {
                 effective_gid: session.effective_gid,
                 umask: session.umask,
             },
-            &mut payload,
+            payload,
         )
-        .map_err(|_| STATUS_EINVAL)?;
-        Ok(payload)
+        .map_err(|_| STATUS_EINVAL)
     }
 
     /// The runtime must authenticate `process` using the received native
