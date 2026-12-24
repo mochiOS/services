@@ -22,7 +22,7 @@ fn credential_spawn_has_no_kernel_abi_dispatch_or_implementation() {
             .is_some_and(|value| value.trim().trim_end_matches(',') == "608")
     }));
     assert!(dispatch.contains("_ => mnu_abi::status::Error::Unsupported.into_raw()"));
-    // Native creation remains explicit, not a retired pathname ABI shim.
+    // 廃止済みのパス指定 ABI を経由せず、ネイティブの作成処理に直接渡す。
     assert!(dispatch.contains("exec::process_create_syscall(arg0, arg1, arg2)"));
 }
 
@@ -42,12 +42,28 @@ fn credentials_are_registered_in_userspace_before_native_session_resume() {
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect();
-    assert!(compact.contains("client.register_spawned_child"));
+    assert!(compact.contains("client.register_spawned_child_in_domain(domain,"));
     assert!(native.contains("identity.uid"));
     assert!(native.contains("identity.gid"));
-    assert!(native.contains("NativeProcess::create_with_rollback"));
-    let owner = include_str!("../../../user/crates/posix-client/src/process_creation.rs");
+    assert!(native.contains("NativeProcess::create_from("));
+    assert!(native.contains("retain_failed_launch(process, endpoint)"));
+
+    let create = include_str!("../../service-manager/src/native_process.rs")
+        .split_once("fn create_from(")
+        .unwrap()
+        .1
+        .split_once("\n    }")
+        .unwrap()
+        .0;
+    assert!(create.contains("mochios_posix_client::process_creation::create_with_rollback("));
+    assert!(create.contains("rollback(Self {"));
     assert!(
-        owner.find("setup(handle)?").unwrap() < owner.find("resume(handle)?").unwrap()
+        create.find("setup(handle)").unwrap()
+            < create
+                .find("platform::process::resume_handle(handle)")
+                .unwrap()
     );
+
+    let owner = include_str!("../../../user/crates/posix-client/src/process_creation.rs");
+    assert!(owner.find("setup(handle)?").unwrap() < owner.find("resume(handle)?").unwrap());
 }

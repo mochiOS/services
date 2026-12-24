@@ -90,6 +90,7 @@ pub(crate) fn run() -> ! {
 
     let mut request = [0u8; IPC_BUFFER_LEN];
     let mut response = [0u8; IPC_BUFFER_LEN];
+    let mut last_receive_error = None;
     loop {
         let now = platform::time::ticks().unwrap_or(0);
         http.reap(now);
@@ -107,47 +108,48 @@ pub(crate) fn run() -> ! {
         dns_replies.pump(&mut stack, crate::reply::send);
         dns_objects.pump(&mut stack, now);
         let mut handles = platform::ipc::IpcObjectHandles::default();
-        match platform::ipc::try_wait_object_handles(&mut request, &mut handles) {
-            Ok(message) => {
-                let length = (message & 0xffff_ffff) as usize;
-                let sender = message >> 32;
-                if let Some(bytes) = request.get(..length)
-                    && !crate::interfaces::dispatch(sender, bytes, &handles, &mut response, |out| {
-                        crate::interfaces::encode(Some((stack.info(), stack.configuration())), out)
-                    })
-                    && !streams.dispatch(sender, bytes, &handles, now, &mut stack.tcp)
-                    && !authority.dispatch_datagram(sender, bytes, &handles, &mut stack, now)
-                    && !dns_objects.dispatch(sender, bytes, &handles, &mut stack, now)
-                    && !authority.dispatch(sender, bytes, &handles)
-                    && handles.count == 0
-                    && matches!(
-                        handles.delivery_flags,
-                        0 | mnu_abi::IPC_DELIVERY_ENDPOINT_HANDLE
-                    )
-                {
-                    if !dns_replies.dispatch(
-                        &mut stack,
-                        sender,
-                        bytes,
-                        now,
-                        |sender| authorized(sender, Opcode::ResolveIpv4),
-                        crate::reply::send,
-                    ) && let Some(length) = handle(
-                        &mut stack,
-                        &mut tls,
-                        &mut http,
-                        sender,
-                        bytes,
-                        &mut response,
-                        now,
-                    ) {
-                        crate::reply::send(sender, &response[..length]);
-                    }
-                }
-                close_received(&handles);
+        let Some(message) = receive_request(&mut request, &mut handles, &mut last_receive_error)
+        else {
+            idle();
+            continue;
+        };
+
+        let length = (message & 0xffff_ffff) as usize;
+        let sender = message >> 32;
+        if let Some(bytes) = request.get(..length)
+            && !crate::interfaces::dispatch(sender, bytes, &handles, &mut response, |out| {
+                crate::interfaces::encode(Some((stack.info(), stack.configuration())), out)
+            })
+            && !streams.dispatch(sender, bytes, &handles, now, &mut stack.tcp)
+            && !authority.dispatch_datagram(sender, bytes, &handles, &mut stack, now)
+            && !dns_objects.dispatch(sender, bytes, &handles, &mut stack, now)
+            && !authority.dispatch(sender, bytes, &handles)
+            && handles.count == 0
+            && matches!(
+                handles.delivery_flags,
+                0 | mnu_abi::IPC_DELIVERY_ENDPOINT_HANDLE
+            )
+        {
+            if !dns_replies.dispatch(
+                &mut stack,
+                sender,
+                bytes,
+                now,
+                |sender| authorized(sender, Opcode::ResolveIpv4),
+                crate::reply::send,
+            ) && let Some(length) = handle(
+                &mut stack,
+                &mut tls,
+                &mut http,
+                sender,
+                bytes,
+                &mut response,
+                now,
+            ) {
+                crate::reply::send(sender, &response[..length]);
             }
-            Err(_) => idle(),
         }
+        close_received(&handles);
     }
 }
 
@@ -512,50 +514,76 @@ fn unavailable(
     let mut stream_backend = crate::stream::Transport::new();
     let mut request = [0u8; IPC_BUFFER_LEN];
     let mut response = [0u8; IPC_BUFFER_LEN];
+    let mut last_receive_error = None;
     loop {
         let now = platform::time::ticks().unwrap_or(0);
         streams.pump(now, &mut stream_backend);
         authority.pump_datagrams(&mut backend, 0);
         dns_objects.pump(&mut dns_backend, now);
         let mut handles = platform::ipc::IpcObjectHandles::default();
-        match platform::ipc::try_wait_object_handles(&mut request, &mut handles) {
-            Ok(message) => {
-                let length = (message & 0xffff_ffff) as usize;
-                let sender = message >> 32;
-                if let Some(bytes) = request.get(..length)
-                    && !crate::interfaces::dispatch(sender, bytes, &handles, &mut response, |out| {
-                        crate::interfaces::encode(None, out)
-                    })
-                    && !streams.dispatch(sender, bytes, &handles, now, &mut stream_backend)
-                    && !authority.dispatch_datagram(sender, bytes, &handles, &mut backend, 0)
-                    && !dns_objects.dispatch(sender, bytes, &handles, &mut dns_backend, now)
-                    && !authority.dispatch(sender, bytes, &handles)
-                    && handles.count == 0
-                    && matches!(
-                        handles.delivery_flags,
-                        0 | mnu_abi::IPC_DELIVERY_ENDPOINT_HANDLE
-                    )
-                    && let Ok(header) = Header::decode(bytes)
-                {
-                    let length = if authorized(sender, header.opcode) {
-                        crate::status::unavailable(header, status, &mut response)
-                    } else {
-                        crate::status::permission_denied(header, &mut response)
-                    };
-                    if let Some(length) = length {
-                        crate::reply::send(sender, &response[..length]);
-                    }
-                }
-                close_received(&handles);
+        let Some(message) = receive_request(&mut request, &mut handles, &mut last_receive_error)
+        else {
+            idle();
+            continue;
+        };
+
+        let length = (message & 0xffff_ffff) as usize;
+        let sender = message >> 32;
+        if let Some(bytes) = request.get(..length)
+            && !crate::interfaces::dispatch(sender, bytes, &handles, &mut response, |out| {
+                crate::interfaces::encode(None, out)
+            })
+            && !streams.dispatch(sender, bytes, &handles, now, &mut stream_backend)
+            && !authority.dispatch_datagram(sender, bytes, &handles, &mut backend, 0)
+            && !dns_objects.dispatch(sender, bytes, &handles, &mut dns_backend, now)
+            && !authority.dispatch(sender, bytes, &handles)
+            && handles.count == 0
+            && matches!(
+                handles.delivery_flags,
+                0 | mnu_abi::IPC_DELIVERY_ENDPOINT_HANDLE
+            )
+            && let Ok(header) = Header::decode(bytes)
+        {
+            let length = if authorized(sender, header.opcode) {
+                crate::status::unavailable(header, status, &mut response)
+            } else {
+                crate::status::permission_denied(header, &mut response)
+            };
+            if let Some(length) = length {
+                crate::reply::send(sender, &response[..length]);
             }
-            Err(_) => idle(),
         }
+        close_received(&handles);
     }
 }
 
+fn receive_request(
+    request: &mut [u8],
+    handles: &mut platform::ipc::IpcObjectHandles,
+    last_error: &mut Option<i64>,
+) -> Option<u64> {
+    let result = match platform::ipc::try_wait_object_handles(request, handles) {
+        Ok(message) => Some(message),
+        Err(error) if error.native_error() == Some(mochi_user_syscall::NativeError::NotReady) => {
+            None
+        }
+        Err(error) => {
+            // 同じ障害が続いてもポーリングのたびにログを出さない。
+            if last_error.replace(error.raw()) != Some(error.raw()) {
+                let _ = platform::logger::write_status_fmt(format_args!(
+                    "network.service: IPC receive failed status={}\n",
+                    error.raw()
+                ));
+            }
+            return None;
+        }
+    };
+    *last_error = None;
+    result
+}
+
 fn idle() {
-    // No packet or request is pending. Stay off the run queue for one timer
-    // period instead of immediately polling again after every scheduler yield.
+    // 空キューと受信失敗のどちらでも、再試行まで短時間待機する。
     if platform::thread::sleep_milliseconds(2).is_err() {
         platform::thread::yield_now();
     }

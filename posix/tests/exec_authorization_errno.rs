@@ -27,14 +27,17 @@ fn captured_image_authorization_replies_cross_the_real_wire_to_newlib_boundary()
     program.push_str(include_str!(
         "../../../user/crates/posix-client/src/newlib_errno.rs"
     ));
-    program.push_str("use crate::mochios_posix_protocol;\n}\nmod mochios_capability_protocol {\n");
-    program.push_str(
-        &include_str!("../../../user/crates/capability-protocol/src/lib.rs")
-            .strip_prefix("#![cfg_attr(not(feature = \"std\"), no_std)]\n")
-            .unwrap()
-            .replace("#[cfg(feature = \"alloc\")]\n", ""),
-    );
-    program.push_str("}\n");
+    program.push_str("use crate::mochios_posix_protocol;\n}\n");
+
+    // 子モジュールも実際のソースから読み込み、内部の crate 参照を解決する。
+    let protocol = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../user/crates/capability-protocol/src/lib.rs")
+        .canonicalize()
+        .unwrap();
+    program.push_str(&format!(
+        "#[path={protocol:?}] mod mochios_capability_protocol;\n\
+         pub use mochios_capability_protocol::*;\n"
+    ));
     program.push_str(r#"
 use core::ffi::c_int;
 use newlib_errno::{EIO,EINVAL,ENOENT};
@@ -108,5 +111,5 @@ STATE.with_borrow(|state|assert_eq!(state.calls,0));
 }
 "#,
     );
-    probe::run(&program);
+    probe::run_with_cfg(&program, "feature=\"alloc\"");
 }

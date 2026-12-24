@@ -68,6 +68,11 @@ mod consent_peer {
         pub instance: super::consent::Instance,
         pub process: ProcessReference,
     }
+    impl Peer {
+        pub fn transfer_reference(&self) -> Result<Option<ProcessReference>, super::SysError> {
+            panic!("署名済みイメージの起動許可で管理者操作用の参照を取得してはいけない")
+        }
+    }
 }
 
 pub mod syscall {
@@ -111,6 +116,14 @@ fn empty_state() -> state::CapabilityServiceState {
     }
 }
 mod persistent_grant {
+    use mochios_posix_client::{Client, ClientError, EndpointTransport};
+
+    pub fn with_client<T>(
+        _: impl FnOnce(&Client<EndpointTransport>) -> Result<T, ClientError<super::SysError>>,
+    ) -> Result<T, super::SysError> {
+        panic!("署名済みイメージの起動許可で管理者操作用の IPC を送ってはいけない")
+    }
+
     pub fn read_file(path: &str) -> Result<Vec<u8>, super::SysError> {
         super::STATE.with_borrow_mut(|s| {
             s.file_reads.push(path.into());
@@ -237,6 +250,7 @@ pub mod memory {
     }
 }
 pub mod handle {
+    pub use mnu_abi::HANDLE_RIGHT_WAIT;
     pub fn same_object(first: u32, second: u32) -> Result<bool, crate::SysError> {
         assert_eq!((first, second), (202, 101));
         crate::STATE.with_borrow_mut(|s| {
