@@ -1101,6 +1101,7 @@ fn reply_package_list(sender: u64, request_id: u64) -> Result<(), mochi_user_sys
             flags |= package_protocol::PACKAGE_FLAG_BUILT_IN;
         } else if manifest.linux.is_none() {
             flags |= package_protocol::PACKAGE_FLAG_REMOVABLE;
+            flags |= transactions::store_flags(sender, &manifest.package_id);
         }
         encoder
             .push(package_protocol::PackageRecord {

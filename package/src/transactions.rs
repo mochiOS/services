@@ -2,6 +2,8 @@
 //! Only the common broker can authorize one; COMMIT consumes that authorization
 //! before touching installation paths. No UID-zero or capability-only bypass.
 use super::*;
+mod updates;
+pub(super) use updates::flags as store_flags;
 use mochios_posix_client::{ObjectHandleAttachment, StatAtBase};
 use mochios_posix_protocol as posix;
 use package_protocol::transaction as wire;
@@ -371,7 +373,11 @@ impl Registry {
         self.next = self.next.checked_add(1).ok_or_else(invalid_request)?;
         let transaction = self.next;
         self.recover_snapshots()?;
-        let snapshot = if mutation == wire::Mutation::Remove {
+        use wire::Mutation::{EnableUpdates, DisableUpdates, AutomaticUpdate, Remove};
+        if matches!(mutation, EnableUpdates | DisableUpdates | AutomaticUpdate) && !updates::store(&owner) {
+            return Err(denied());
+        }
+        let snapshot = if matches!(mutation, Remove | EnableUpdates | DisableUpdates) {
             if attached.count != 0 {
                 return Err(invalid_request());
             }
@@ -418,8 +424,15 @@ impl Registry {
             let installed = base(&manifest.package_id)?;
             match (mutation, installed.is_some()) {
                 (wire::Mutation::Install, true) => return Err(Error::from_raw(-17)),
-                (wire::Mutation::Update, false) => return Err(Error::from_raw(-2)),
+                (wire::Mutation::Update | AutomaticUpdate, false) => return Err(Error::from_raw(-2)),
                 _ => {}
+            }
+            if mutation == AutomaticUpdate {
+                let (digest, old, developer) = installed.as_ref().ok_or_else(denied)?;
+                if !updates::state(&manifest.package_id, credentials.effective_uid, *digest)?
+                    || *developer != verified.developer_id || !updates::compatible(old, &manifest)
+                    || !matches!(validate_update_owner(&alloc::format!("/var/lib/packages/{}/verification.bin", manifest.package_id), &verified)?, SignerContinuity::SameSigningKey)
+                { return Err(denied()); }
             }
             (
                 manifest,
@@ -430,6 +443,10 @@ impl Registry {
             let (digest, manifest, developer) = base(id)?.ok_or_else(|| Error::from_raw(-2))?;
             if manifest.linux.is_some() {
                 return Err(Error::from_raw(-95));
+            }
+            if mutation != Remove {
+                updates::state(id, credentials.effective_uid, digest)?;
+                if mutation == EnableUpdates && !updates::comparable(&manifest) { return Err(denied()); }
             }
             (manifest, developer, digest)
         };
@@ -578,10 +595,18 @@ impl Registry {
                         if previous != entry.previous {
                             return Err(Error::from_raw(-11));
                         }
+                        let id = &entry.manifest.package_id;
+                        let uid = entry.credentials.effective_uid;
+                        use wire::Mutation::{EnableUpdates, DisableUpdates, AutomaticUpdate};
+                        let automatic = entry.mutation == AutomaticUpdate;
                         match entry.snapshot.as_ref() {
                             Some(snapshot) => {
                                 if hash_file(&snapshot.path)? != snapshot.digest {
                                     return Err(denied());
+                                }
+                                if automatic {
+                                    if !updates::state(id, uid, previous)? { return Err(denied()); }
+                                    updates::idle(&base(id)?.ok_or_else(denied)?.1)?;
                                 }
                                 install_package(
                                     &snapshot.path,
@@ -591,8 +616,19 @@ impl Registry {
                                         PackageMutation::Update
                                     },
                                 )?;
+                                // A failed receipt write leaves the new base manual-only.
+                                if updates::store(&entry.owner) {
+                                    let _ = updates::save(id, uid, automatic);
+                                } else { updates::clear(id)?; }
                             }
-                            None => remove_package(&entry.manifest.package_id)?,
+                            None if matches!(entry.mutation, EnableUpdates | DisableUpdates) => {
+                                updates::state(id, uid, previous)?;
+                                updates::save(id, uid, entry.mutation == EnableUpdates)?;
+                            }
+                            None => {
+                                updates::clear(id)?;
+                                remove_package(id)?;
+                            }
                         }
                         Ok(false)
                     }

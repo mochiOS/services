@@ -952,10 +952,39 @@ pub(crate) fn serve_capability_requests(mut state: CapabilityServiceState, recei
                         &mut attached,
                     )?
                 } else if opcode == platform::capability::administrator::PACKAGE_OPCODE {
+                    use mochios_package_protocol::transaction;
+                    use sha2::{Digest, Sha256};
+                    let prepared = crate::package_approval::Prepared::capture(&requester, slice, &mut attached)?;
+                    // Only package.service can describe this handle. It checks the
+                    // opt-in receipt at PREPARE and again at COMMIT.
+                    let plan = transaction::decode_plan(&prepared.bytes, 0)
+                        .map_err(|_| mochi_user_syscall::SysError::from_raw(-22))?;
+                    if plan.mutation == transaction::Mutation::AutomaticUpdate {
+                        if !crate::standard_apps::trusted(&requester) {
+                            return Err(mochi_user_syscall::SysError::from_raw(-13));
+                        }
+                        let authority = crate::execution_frontend::native::Native {
+                            trusted: &state.trusted_images, sessions: &desktop_sessions,
+                            display: display_authority.as_ref(), input: None,
+                        };
+                        let session = crate::execution_frontend::Authority::session(&authority, &requester)?;
+                        let account = crate::execution_grant::requester_account(&requester)?;
+                        let digest = Sha256::digest(&prepared.bytes).into();
+                        let binding = crate::consent::Binding {
+                            requester: requester.instance, session,
+                            policy_generation: state.authorization_generation,
+                            source_digest: plan.source_digest, prepared_digest: digest,
+                            requirements_digest: digest, action: crate::consent::Action::Operation,
+                        };
+                        let deadline = platform::time::monotonic_nanoseconds()?.checked_add(transaction::TIMEOUT_NS)
+                            .ok_or_else(|| mochi_user_syscall::SysError::from_raw(-22))?;
+                        prepared.approve(&package_approvals, &requester, binding, deadline, account)?;
+                        capability_reply(sender, REPLY_OK);
+                        return Ok(());
+                    }
                     crate::administrator::Request::package(
                         &requester,
-                        slice,
-                        &mut attached,
+                        prepared,
                         alloc::rc::Rc::clone(&package_approvals),
                     )?
                 } else {

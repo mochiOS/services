@@ -87,11 +87,9 @@ impl Request {
     }
     pub(crate) fn package(
         peer: &Peer,
-        bytes: &[u8],
-        objects: &mut p::ipc::IpcObjectHandles,
+        prepared: crate::package_approval::Prepared,
         approvals: crate::package_approval::Shared,
     ) -> Result<(Self, Vec<u8>), SysError> {
-        let prepared = crate::package_approval::Prepared::capture(peer, bytes, objects)?;
         let source = prepared.bytes.clone();
         let request = Self {
             identity: caller_identity(peer)?,
