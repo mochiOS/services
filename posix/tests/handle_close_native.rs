@@ -56,7 +56,7 @@ mod task {
     program.push_str(probe::between(
         include_str!("../../../core/src/task/handle_table.rs"),
         "    pub fn close(",
-        "    /// Installs an explicitly transferred object",
+        "    /// 明示的に転送されたオブジェクトを既存項目を置き換えずに登録する。",
     ));
     program.push_str(
         r#"

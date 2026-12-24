@@ -25,7 +25,6 @@ fn actual_batch_cleanup_keeps_records_until_ack_and_preserves_failed_batches() {
     let end = source[start..].find("/// 現在のプロセス数").unwrap() + start;
     let mut program = String::from(
         r#"
-extern crate self as x86_64;
 extern crate self as mnu_abi;
 pub use native_status as status;
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
@@ -33,10 +32,19 @@ type ProcessId=u64;
 static LOCKED:AtomicBool=AtomicBool::new(false);static MODE:AtomicUsize=AtomicUsize::new(0);
 static ACKED:AtomicBool=AtomicBool::new(false);static RELEASED:AtomicUsize=AtomicUsize::new(0);
 fn locked() {assert!(LOCKED.load(Ordering::Acquire));}
-pub struct PhysAddr(u64);impl PhysAddr {pub fn new(v:u64)->Self {Self(v)}}
-pub mod structures {pub mod paging {
-    pub struct PhysFrame(pub u64);impl PhysFrame {pub fn containing_address(v:crate::PhysAddr)->Self {Self(v.0)}}
-}}
+mod arch {
+    pub mod memory {
+        pub struct PhysAddr(u64);
+        impl PhysAddr { pub fn new(value:u64)->Self {Self(value)} }
+
+        pub mod paging {
+            pub struct PhysFrame(pub u64);
+            impl PhysFrame {
+                pub fn containing_address(address:super::PhysAddr)->Self {Self(address.0)}
+            }
+        }
+    }
+}
 struct Mapping(u64,u64);
 impl Mapping {fn virt_start(&self)->u64 {self.0} fn end(&self)->Option<u64> {if MODE.load(Ordering::Acquire)==2 && self.0==0x20000 {None} else {Some(self.1)}}fn page_count(&self)->usize {2}fn phys_start(&self)->u64 {0x30000}}
 struct Process {mmio:Vec<Mapping>,dma:Vec<Mapping>,arena:u64}
@@ -53,7 +61,7 @@ fn with_process_mut<T>(_:u64,f:impl FnOnce(&mut Process)->T)->Option<T> {
     assert!(!LOCKED.swap(true,Ordering::AcqRel));let result=PROCESS.with(|p|f(&mut p.borrow_mut()));LOCKED.store(false,Ordering::Release);Some(result)
 }
 mod mem {
-    pub mod frame {pub fn deallocate_frame(frame:crate::structures::paging::PhysFrame)->bool {
+    pub mod frame {pub fn deallocate_frame(frame:crate::arch::memory::paging::PhysFrame)->bool {
         assert!(!crate::LOCKED.load(crate::Ordering::Acquire));assert!(crate::ACKED.load(crate::Ordering::Acquire));assert!([0x30000,0x31000].contains(&frame.0));crate::RELEASED.fetch_add(1,crate::Ordering::AcqRel);true
     }}
     pub mod mapping_revocation_native {

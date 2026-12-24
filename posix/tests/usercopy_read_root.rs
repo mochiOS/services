@@ -62,7 +62,7 @@ fn production_resident_read_holds_root_lock_and_rejects_stale_or_missing_identit
         .split("fn copy_out_of_current_root(")
         .nth(1)
         .unwrap()
-        .split("/// Resident usercopy")
+        .split("/// 常駐ページのコピー中は呼び出し元のルートと末端ページの権限を固定する。")
         .next()
         .unwrap();
     let nonce = std::time::SystemTime::now()

@@ -1,5 +1,5 @@
-//! Production syscall admission with controlled copy, stack and scheduler
-//! boundaries. This does not execute a new thread or emulate context switching.
+//! 実際のシステムコールと x86_64 の初期レジスタ変換を検証する。
+//! コピー、仮想メモリ、スタックとスケジューラを模擬し、スレッドの実行や切り替えは行わない。
 #![allow(dead_code)]
 use mnu_abi::status::Error;
 use std::cell::{Cell, RefCell};
@@ -34,6 +34,15 @@ mod config {
         }
     }
 }
+#[path = "../../../core/src/arch/x86_64/thread.rs"]
+pub(crate) mod initial_registers;
+mod exception {
+    pub use crate::task::thread::SyscallUserContext;
+}
+mod arch {
+    pub(crate) use crate::initial_registers as thread;
+}
+
 mod task {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct ThreadId(pub u64);
@@ -44,11 +53,24 @@ mod task {
     }
     pub type ProcessId = u64;
     pub struct Process;
-    impl Process {
-        pub fn page_table(&self) -> Option<u64> {
-            Some(0x9000)
+    pub mod process {
+        pub struct VmEdit;
+        impl VmEdit {
+            pub fn table(&self) -> u64 {
+                0x9000
+            }
+        }
+
+        pub fn with_process_vm<T>(
+            pid: super::ProcessId,
+            operation: impl FnOnce(&mut super::Process, &mut VmEdit) -> T,
+        ) -> Option<T> {
+            assert_eq!(pid, 3);
+            assert!(crate::TRANSITION.get());
+            Some(operation(&mut super::Process, &mut VmEdit))
         }
     }
+
     pub mod thread {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct SyscallUserContext {
@@ -99,10 +121,6 @@ mod task {
         assert_eq!(tid.0, 7);
         super::PRESENT.get().then(|| operation(&Thread))
     }
-    pub fn with_process<T>(pid: ProcessId, operation: impl FnOnce(&Process) -> T) -> Option<T> {
-        assert_eq!(pid, 3);
-        Some(operation(&Process))
-    }
     pub mod image_transition {
         pub struct Creation;
         impl Drop for Creation {
@@ -121,7 +139,7 @@ mod task {
             }
         }
     }
-    pub fn allocate_kernel_stack_in_table(size: usize, table: u64) -> Option<u64> {
+    pub unsafe fn allocate_kernel_stack_in_table(size: usize, table: u64) -> Option<u64> {
         assert_eq!((size, table), (8192, 0x9000));
         super::event("allocate");
         (!super::STACK_FAILURE.get()).then_some(0xa000)
@@ -144,7 +162,7 @@ mod syscall {
         if let Some(error) = crate::COPY_ERROR.get() {
             return Err(error);
         }
-        // Tests pass a live ThreadCreateContext; bad pointers use injected errors.
+        // 有効な ThreadCreateContext だけを読み取る。不正なポインタは上でコピー失敗として扱う。
         unsafe {
             std::ptr::copy_nonoverlapping(pointer as *const u8, bytes.as_mut_ptr(), bytes.len());
         }

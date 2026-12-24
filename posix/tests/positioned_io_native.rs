@@ -152,13 +152,13 @@ mod syscall{{
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/handle/memory.rs"),
         "pub(super) fn try_write_pages(",
-        "/// Creates backing",
+        "/// 呼び出し元自身が所有する裏付けを作成する。",
     ));
     program.push_str("}\n");
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/handle.rs"),
         "pub fn read_at(",
-        "/// Controls a native update owner",
+        "/// ネイティブの更新所有者を制御するか、ユーザー側のオブジェクトへ長さを制限した制御要求を送る。",
     ));
     program.push_str(r#"
 fn reset(write:bool){

@@ -1,12 +1,12 @@
-//! Execute object-wait admission and cleanup with controlled scheduler,
-//! readiness, usercopy and subscription backends. No CPU switch is simulated.
+//! スケジューラ、準備状態、ユーザーコピー、購読先を制御し、待機登録と解除を検証する。
+//! CPU の切り替えは模擬しない。
 #[allow(dead_code)]
 #[path = "support/native_error_probe.rs"]
 mod probe;
 
 #[test]
 fn storage_faults_and_partial_registration_leave_no_subscriptions_or_deadlines() {
-    let handle = include_str!("../../../core/src/syscall/handle.rs");
+    let wait = include_str!("../../../core/src/syscall/handle/wait.rs");
     let abi = include_str!("../../../core/crates/abi/src/lib.rs");
     let mut program = String::from(
         "#![allow(dead_code)]\nextern crate alloc;\nextern crate self as mnu_abi;\npub mod status {\n",
@@ -203,18 +203,9 @@ impl ThreadNumber for u64{fn as_u64(self)->u64{self}}
 "#);
     program.push_str(
         &[
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "enum WaitTarget",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "enum WaitSource",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "impl WaitSource {",
-            ),
+            probe::definition(wait, "enum WaitTarget"),
+            probe::definition(wait, "enum WaitSource"),
+            probe::definition(wait, "impl WaitSource {"),
         ]
         .join("\n"),
     );
@@ -234,38 +225,14 @@ fn wait_item_signal(item:&mut HandleWaitItem,source:&WaitSource)->Result<(WaitTa
 "#);
     program.push_str(
         &[
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "fn remove_endpoint_waiters(",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "fn remove_stream_waiters(",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "fn remove_provider_waiters(",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "struct ObjectWaitState",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "struct ObjectWaitRegistrations",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "impl Drop for ObjectWaitRegistrations {",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "fn copy_wait_items_to_user(",
-            ),
-            probe::definition(
-                include_str!("../../../core/src/syscall/handle/wait.rs"),
-                "fn wait_many(",
-            ),
+            probe::definition(wait, "fn remove_endpoint_waiters("),
+            probe::definition(wait, "fn remove_stream_waiters("),
+            probe::definition(wait, "fn remove_provider_waiters("),
+            probe::definition(wait, "struct ObjectWaitState"),
+            probe::definition(wait, "struct ObjectWaitRegistrations"),
+            probe::definition(wait, "impl Drop for ObjectWaitRegistrations {"),
+            probe::definition(wait, "fn copy_wait_items_to_user("),
+            wait[wait.find("pub fn wait_many(").unwrap()..].to_owned(),
         ]
         .join("\n"),
     );

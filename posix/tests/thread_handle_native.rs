@@ -13,7 +13,6 @@ fn thread_handles_preserve_authority_queue_limits_and_native_copy_failures() {
         .unwrap();
     let table = include_str!("../../../core/src/task/handle_table.rs");
     let thread = include_str!("../../../core/src/task/thread.rs");
-    let context = include_str!("../../../core/src/task/context.rs");
     let upcall = include_str!("../../../core/src/syscall/upcall.rs");
     let mut program = String::from(
         r#"
@@ -53,17 +52,12 @@ thread_local! {
         "#[path={:?}]mod abi;pub use abi::*;\n",
         root.join("core/crates/abi/src/lib.rs")
     ));
-    program.push_str("mod task {pub mod context {\n");
-    program.push_str(probe::between(
-        context,
-        "const FXSAVE_AREA_SIZE:",
-        "/// CPU コンテキスト",
-    ));
-    program.push_str("}\nmod queue {\n");
+    program.push_str(&probe::kernel_fp_modules(&root, "", false));
+    program.push_str("mod task {pub mod context {pub(crate) use crate::arch::fp::State as FloatingPointState;} mod queue {use crate::arch::exception::UserUpcallContext;\n");
     program.push_str(probe::between(
         thread,
         "const THREAD_UPCALL_QUEUE_CAPACITY:",
-        "// L4 風",
+        "/// スレッド終了時",
     ));
     program.push_str(r#"
 pub struct Queue(ThreadUpcallState);
@@ -94,7 +88,7 @@ pub mod handle_table {
     program.push_str(probe::between(
         table,
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]",
-        "/// Kernel object identity",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str(probe::between(
         table,
@@ -159,7 +153,7 @@ mod syscall {
     program.push_str(probe::between(
         upcall,
         "pub fn create_thread_handle()",
-        "/// Sample a caller-owned thread object",
+        "/// 呼び出し元が所有するスレッドオブジェクトを観測する。TID やサービス時計は使わない。",
     ));
     program.push_str("}\npub use upcall::*;}\n");
     program.push_str(r#"

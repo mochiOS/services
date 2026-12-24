@@ -16,7 +16,7 @@ fn framebuffer_mapping_reports_native_failures_and_borrows_only_selected_storage
 use status::Error;
 use std::cell::Cell;
 thread_local!{static MODE:Cell<u8>=const{Cell::new(0)};static CALLS:Cell<u8>=const{Cell::new(0)};}
-mod capability{pub enum Capability{DisplayRead}}
+mod capability{pub enum Capability{DisplayPresent}}
 mod syscall{pub mod security{
     pub fn caller_has_any_capability(_: &[crate::capability::Capability])->bool{crate::MODE.get()!=1}
     pub fn current_process_id()->Option<u64>{(crate::MODE.get()!=3).then_some(7)}
@@ -34,7 +34,7 @@ mod platform{
         }
     }
 }
-mod util{pub mod vga{
+mod util{pub mod framebuffer{
     pub struct Info{pub addr:u64,pub size:usize}
     pub fn get_info()->Option<Info>{matches!(crate::MODE.get(),4|7).then_some(Info{addr:0xfec00080,size:1})}
 }}
@@ -48,7 +48,7 @@ fn map_borrowed_range_for_process(pid:u64,address:u64,physical:u64,length:u64,ca
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/mod.rs"),
         "pub fn map_framebuffer(",
-        "/// Retry only a temporary backing reservation",
+        "/// 常駐コピーのガード解放後、一時的な裏付け予約に限り再試行する。",
     ));
     program.push_str(
         r#"

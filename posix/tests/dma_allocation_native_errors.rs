@@ -39,7 +39,8 @@ fn caller_has_dma_capability()->bool{{ALLOWED.get()}}
 fn current_process()->Option<(u64,u64)>{{CONTEXT.get().then_some((1,4096))}}
 fn page_align_up(value:u64)->Option<u64>{{value.checked_add(4095).map(|v|v&!4095)}}
 enum InstallError{{Unpublished(u64),Retained(u64)}}
-fn install_dma_buffer(_: &mut task::Process,pid:u64,table:u64,handle:u64,physical:u64,size:u64,count:usize)->Result<u64,InstallError>{{
+fn install_dma_buffer(_: &mut task::Process,pid:u64,table:u64,handle:u64,physical:u64,size:u64,count:usize,edit:&mut mem::paging::TableEdit<'_>)->Result<u64,InstallError>{{
+ assert_eq!(edit.table,table);
  assert!(LOCKED.get());assert_eq!((pid,table,physical,size,count),(1,4096,PHYSICAL,8192,2));assert!(handle>0);
  assert!(MEMORY.with_borrow(|p|p.as_ref().unwrap().iter().all(|&b|b==0)));
  match INSTALL_MODE.get(){{
@@ -56,9 +57,14 @@ fn free(handle:u64)->u64{{assert!(!LOCKED.get());assert!(handle>0);assert!(OWNED
  OWNED.set(false);release_dma_frames(PHYSICAL,2);0
 }}
 mod task{{pub struct Process;
- pub fn with_process_mut<T>(id:u64,f:impl FnOnce(&mut Process)->T)->Option<T>{{
+ pub mod process {{
+ use super::Process;
+ use crate::mem::paging::TableEdit;
+ pub fn with_process_vm<T>(id:u64,f:impl FnOnce(&mut Process,&mut TableEdit<'_>)->T)->Option<T>{{
   assert_eq!(id,1);if !crate::PROCESS.get(){{return None;}}assert!(!crate::LOCKED.replace(true));
-  let result=f(&mut Process);assert!(crate::LOCKED.replace(false));Some(result)
+  let mut edit=TableEdit{{table:4096,owner:core::marker::PhantomData}};
+  let result=f(&mut Process,&mut edit);assert!(crate::LOCKED.replace(false));Some(result)
+ }}
  }}
 }}
 mod mem{{
@@ -68,7 +74,9 @@ mod mem{{
    crate::MEMORY.with_borrow_mut(|p|{{assert!(p.is_none());*p=Some(Box::new([0x7b;8192]));}});Ok(Frame)
   }}
  }}
- pub mod paging{{pub fn physical_memory_offset()->Option<u64>{{match crate::OFFSET_MODE.get(){{
+ pub mod paging{{
+ pub struct TableEdit<'a>{{pub table:u64,pub owner:core::marker::PhantomData<&'a mut ()>}}
+ pub fn physical_memory_offset()->Option<u64>{{match crate::OFFSET_MODE.get(){{
   1=>None,2=>Some(u64::MAX),3=>Some(u64::MAX-crate::PHYSICAL-4096),
   _=>Some(crate::MEMORY.with_borrow(|p|p.as_ref().unwrap().as_ptr()as u64)-crate::PHYSICAL)
  }}}}}}

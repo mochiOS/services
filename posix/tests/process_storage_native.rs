@@ -116,7 +116,7 @@ mod config {
     program.push_str("type ObjectHandle=u32;type ObjectHandleEntry=();\n");
     program.push_str(probe::between(
         table,
-        "/// Kernel-owned publication ticket",
+        "/// カーネルが所有する公開予約票。未公開のセレクタではアクセスできない。",
         "#[derive(Clone, Debug)]\npub struct ObjectHandleTable",
     ));
     program.push_str(probe::between(

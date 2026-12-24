@@ -83,18 +83,18 @@ mod mochios_posix_protocol{pub mod status{
     program.push_str(probe::between(
         include_str!("../../../user/crates/syscall/src/lib.rs"),
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-        "#[inline(always)]",
+        "pub use arch::{",
     ));
     let kernel = include_str!("../../../core/src/syscall/mod.rs");
     program.push_str(probe::between(
         kernel,
         "fn processor_describe(",
-        "/// Read-only boot identity.",
+        "/// 読み取り専用の起動識別子。従来のイメージは 0、A/B イメージは 1 または 2 を返す。",
     ));
     program.push_str(probe::between(
         kernel,
         "fn boot_esp_guid(",
-        "#[cfg(feature = \"performance-instrumentation\")]",
+        "mod entry_dispatch;",
     ));
     let runtime = include_str!("../../../user/crates/newlib-runtime/src/lib.rs");
     program.push_str("type c_int=i32;type CLong=i64;const PAGE_SIZE:usize=4096;const EINVAL:i32=22;\nfn set_errno(n:i32){ERRNO.set(n)}\nfn process_fd_limit()->Result<i32,i32>{unreachable!()}\n");

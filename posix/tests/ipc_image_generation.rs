@@ -108,7 +108,7 @@ fn image_commit_reserves_generation_before_destructive_work_and_retires_before_u
     let body = probe::between(
         source,
         "fn replace_current_process_image(",
-        "/// Replaces the current process image",
+        "/// 認可済みのオブジェクトハンドルから現プロセスのイメージを置換する。",
     );
     assert!(
         body.find("ipc_generation::reserve()").unwrap()

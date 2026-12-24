@@ -8,12 +8,12 @@ fn process_acquisition_preserves_capability_gates_and_native_failures() {
     program.push_str(probe::between(
         include_str!("../../../core/src/task/handle_table.rs"),
         "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\npub struct HandleRights",
-        "/// Kernel object identity stored behind a process-local handle.",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str(probe::between(
-        include_str!("../../../core/src/syscall/handle.rs"),
+        include_str!("../../../core/src/syscall/handle/process.rs"),
         "const PROCESS_HANDLE_RIGHTS:",
-        "/// Retain an object created by this caller",
+        "/// 最初のスレッドを公開する前に呼び出し元が作成したオブジェクトを保持する。",
     ));
     program.push_str(
         r#"
@@ -80,6 +80,7 @@ mod syscall {
         }
     }
 }
+use syscall::ipc;
 mod task {
     pub struct ProcessId;
     impl ProcessId { pub fn from_u64(id: u64) -> u64 { id } }
@@ -112,10 +113,6 @@ mod task {
         probe::definition(
             include_str!("../../../core/src/syscall/handle/process.rs"),
             "fn process_open_by_id(",
-        ),
-        probe::definition(
-            include_str!("../../../core/src/syscall/handle/process.rs"),
-            "fn process_memory_read(",
         ),
     ]
     .join("\n");

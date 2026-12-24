@@ -54,7 +54,7 @@ mod task {
     program.push_str(probe::between(
         table,
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]",
-        "/// Kernel object identity",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str(probe::between(
         table,
@@ -70,7 +70,7 @@ mod task {
     let context = include_str!("../../../core/src/task/launch_context.rs");
     program.push_str(
         &context[..context
-            .find("    /// Prepare a replacement off to the side.")
+            .find("    /// 置換用の表を別に用意する。選択したラベルが変化しないよう、同じプロセスの他スレッドを停止し、")
             .unwrap()],
     );
     program.push_str("}}\n");

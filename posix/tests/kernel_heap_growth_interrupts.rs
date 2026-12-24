@@ -90,11 +90,16 @@ struct HardenedKernelHeap{growth:Lock<()>,committed_bytes:AtomicUsize,inner:Lock
 impl HardenedKernelHeap{
 "#,
     );
-    program.push_str(probe::between(
+    let growth = probe::between(
         source,
         "    fn grow(&self,",
         "\n}\n\nunsafe impl GlobalAlloc",
-    ));
+    );
+    let growth = growth
+        .replace("crate::arch::memory::paging::OffsetPageTable<'_>", "Mapper")
+        .replace("crate::arch::memory::paging::PhysFrame<Size4KiB>", "usize")
+        .replace("crate::mem::frame::MnuFrameAllocator", "Frames");
+    program.push_str(&growth);
     program.push_str(
         r#"
 }

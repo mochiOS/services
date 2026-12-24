@@ -87,7 +87,7 @@ use crate::{mnu_abi, task::{HandleRights,KernelObject,ObjectHandle}};
     program.push_str(probe::between(
         source,
         "pub fn provider_object_identify(",
-        "/// Updates native readiness signals",
+        "/// 呼び出し元のプロバイダエンドポイントが所有するオブジェクトの準備状態を更新する。",
     ));
     program.push_str(
         r#"

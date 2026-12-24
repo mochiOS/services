@@ -1,4 +1,4 @@
-//! Real ELF parsers and image preparation; only page mapping is replaced.
+//! 実際の ELF 解析とイメージ準備を使い、ページのマッピングだけを模擬する。
 #[allow(dead_code)]
 #[path = "support/native_error_probe.rs"]
 mod probe;
@@ -79,10 +79,10 @@ mod task {
 mod mem {pub mod paging {
     pub struct TableEdit<'a>{pub table:u64,pub owner:core::marker::PhantomData<&'a mut ()>}
     impl TableEdit<'_>{
-    pub fn map_verified_code(&mut self,address:u64,memsz:u64,data:&[u8],signer:&[u8;32],builtin:bool)->Result<(),crate::Kernel>{
+    pub fn map_verified_readonly(&mut self,address:u64,memsz:u64,data:&[u8],executable:bool,signer:&[u8;32],builtin:bool)->Result<(),crate::Kernel>{
         assert_eq!(*signer,if builtin {[0;32]} else {[1;32]});
         crate::CODE.set(if builtin {1} else {2});
-        self.map_segment(address,data.len() as u64,memsz,data,false,true)
+        self.map_segment(address,data.len() as u64,memsz,data,false,executable)
     }
     pub fn map_segment(&mut self,address:u64,filesz:u64,memsz:u64,data:&[u8],write:bool,exec:bool)->Result<(),crate::Kernel>{
         map_and_copy_segment_to(self.table,address,filesz,memsz,data,write,exec)
@@ -227,6 +227,15 @@ fn main() {
     assert_eq!(map(&rx,Some(&ApplicationIdentity([0;32],Development))),0);
     assert_eq!(map(&rx,Some(&ApplicationIdentity([1;32],Development))),0);
     assert_eq!(map(&valid(),Some(&builtin)),0);
+
+    // 検証済みの読み取り専用データには実行権限を付けない。
+    let mut readonly = valid();
+    put32(&mut readonly, 120 + 4, 4);
+    assert_eq!(map(&readonly, Some(&builtin)), 1);
+    RECORDS.with_borrow(|records| {
+        let mapped = records.last().unwrap();
+        assert_eq!((mapped.0, mapped.3, mapped.4), (0x500000, false, false));
+    });
     let mut partial=rx;put64(&mut partial,64+32,4095);
     assert_eq!(map(&partial,Some(&builtin)),0);
     let mut overlap=rx;put64(&mut overlap,120+16,0x400000);put32(&mut overlap,120+4,4);

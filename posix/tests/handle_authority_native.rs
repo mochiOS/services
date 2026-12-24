@@ -70,7 +70,7 @@ mod mnu_abi {pub mod status {
     program.push_str(probe::between(
         table,
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]",
-        "/// Kernel object identity",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str("#[derive(Clone,Debug)]struct KernelObject(Arc<()>);\n");
     program.push_str(probe::between(
@@ -89,15 +89,15 @@ impl ObjectHandleTable {
     for (start, end) in [
         (
             "    pub fn get(",
-            "    /// Captures transferable references",
+            "    /// 呼び出し側の表をロックしたまま転送可能な参照と全メタデータを取得する。",
         ),
         (
             "    pub fn insert(",
-            "    /// Installs an explicitly transferred object",
+            "    /// 明示的に転送されたオブジェクトを既存項目を置き換えずに登録する。",
         ),
         (
             "    pub fn duplicate_restricted(",
-            "    /// Creates the entry installed in another process",
+            "    /// IPC または起動時の転送で別プロセスに渡す項目を作る。登録は受信側が行う。",
         ),
     ] {
         program.push_str(probe::between(table, start, end));
@@ -139,12 +139,12 @@ mod production {use crate::{mnu_abi,ObjectHandle,HandleRights};
     program.push_str(probe::between(
         syscall,
         "pub fn duplicate(",
-        "/// Compares two process-local handles",
+        "/// 大域的に再利用できる識別子を公開せず、プロセス内の二つのハンドルを比較する。",
     ));
     program.push_str(probe::between(
         syscall,
         "pub fn rights_get(",
-        "/// Creates a native unidirectional byte stream",
+        "/// 単方向のバイトストリームを二つのオブジェクトハンドルとして作成する。",
     ));
     program.push_str(
         r#"

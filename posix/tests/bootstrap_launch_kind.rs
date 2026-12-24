@@ -70,5 +70,6 @@ fn runtime_creation_cannot_select_bootstrap_by_label_identity_or_privilege() {
             "name/thread-based bootstrap policy returned: {policy}"
         );
     }
-    assert!(loader.contains("if let Some(handle) = created_handle.0.take() {\n            handle\n        } else {\n            pid.as_u64()"));
+    let compact = loader.split_whitespace().collect::<String>();
+    assert!(compact.contains("ifletSome(handle)=created_handle.0.take(){handle}else{pid.as_u64()}"));
 }

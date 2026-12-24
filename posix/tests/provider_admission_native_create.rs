@@ -153,7 +153,7 @@ mod syscall {
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/handle.rs"),
         "pub fn provider_object_create(",
-        "/// Returns the opaque identifier",
+        "/// オブジェクトを作成したエンドポイントのスレッドに限り、不透明なプロバイダオブジェクト ID を返す。",
     ));
     program.push_str(
         r#"

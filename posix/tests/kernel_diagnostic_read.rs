@@ -4,9 +4,35 @@ use std::cell::{Cell, RefCell};
 
 #[path = "../../../core/src/util/diagnostic_buffer.rs"]
 mod buffer;
+use buffer as diagnostic_buffer;
+
+#[path = "../../../core/src/util/process_diagnostics.rs"]
+#[allow(dead_code)]
+mod process_diagnostics;
+
 mod util {
-    pub(crate) use crate::buffer as diagnostic_buffer;
+    pub(crate) use crate::{diagnostic_buffer, process_diagnostics};
 }
+
+// ホストでは割り込み制御を行わず、終了履歴の排他だけを代替する。
+mod interrupt {
+    pub mod spinlock {
+        use std::sync::{Mutex, MutexGuard};
+
+        pub struct SpinLock<T>(Mutex<T>);
+
+        impl<T> SpinLock<T> {
+            pub const fn new(value: T) -> Self {
+                Self(Mutex::new(value))
+            }
+
+            pub fn lock(&self) -> MutexGuard<'_, T> {
+                self.0.lock().unwrap()
+            }
+        }
+    }
+}
+
 mod capability {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Capability {
@@ -58,8 +84,7 @@ mod syscall {
         if !validate_user_ptr(pointer, bytes.len() as u64) {
             return Err(mnu_abi::status::Error::InvalidAddress);
         }
-        // Only live test-owned mutable ranges registered by the caller reach
-        // this stub. It exercises the real syscall's usercopy ordering.
+        // 登録済みのテスト用領域だけを使い、実際のシステムコールのコピー順を検証する。
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer as *mut u8, bytes.len());
         }
@@ -205,4 +230,41 @@ fn diagnostic_permission_is_system_only_and_wire_metadata_is_exact() {
     assert_eq!(ReadResult::from_bytes(&result.to_bytes()), Some(result));
     assert_eq!(ReadResult::from_bytes(&[0; RESULT_LEN - 1]), None);
     assert_eq!(ReadResult::from_bytes(&[0; RESULT_LEN + 1]), None);
+}
+
+#[test]
+fn process_exit_stream_requires_whole_records_and_has_its_own_cursor() {
+    use mnu_abi::diagnostic::{EXIT_KIND_STATUS, EXIT_RECORD_LEN, ExitRecord, STREAM_PROCESS_EXIT};
+
+    initialize();
+    let record = ExitRecord {
+        process_id: 19,
+        exit_code: 42,
+        kind: EXIT_KIND_STATUS,
+        ..Default::default()
+    };
+    process_diagnostics::publish(record);
+
+    let mut bytes = [0; EXIT_RECORD_LEN];
+    let mut metadata = [0; RESULT_LEN];
+    let output = register(&mut bytes);
+    let result = register(&mut metadata);
+    let length = EXIT_RECORD_LEN as u64;
+    let read =
+        |cursor, size| diagnostic::read_stream(cursor, output, size, result, STREAM_PROCESS_EXIT);
+
+    assert_eq!(read(1, length), Error::InvalidArgument.into_raw());
+    assert_eq!(read(0, length - 1), Error::InvalidArgument.into_raw());
+    assert_eq!(COPY_COUNT.get(), 0);
+
+    assert_eq!(read(0, length), length);
+    assert_eq!(ExitRecord::from_bytes(&bytes), Some(record));
+    assert_eq!(
+        ReadResult::from_bytes(&metadata),
+        Some(ReadResult {
+            next_cursor: length,
+            dropped: 0
+        })
+    );
+    assert_eq!(read(length, length), 0);
 }

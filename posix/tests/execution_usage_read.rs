@@ -4,6 +4,8 @@ use std::process::{Command, Stdio};
 #[allow(dead_code)]
 #[path = "support/native_error_probe.rs"]
 mod native_probe;
+#[path = "support/process_activity.rs"]
+mod process_activity;
 
 #[test]
 fn low_level_accounting_wrapper_uses_native_errors_without_issuing_invalid_handles() {
@@ -66,16 +68,15 @@ fn native_accounting_layout_has_only_execution_domains_and_sampling_rate() {
 
 #[test]
 fn production_reader_requires_an_observable_process_object_and_validates_output() {
-    let source = include_str!("../../../core/src/syscall/handle.rs");
-    let start = source.find("fn process_status_for(").unwrap();
+    let source = include_str!("../../../core/src/syscall/handle/process.rs");
+    let start = source.find("pub(super) fn process_status_for(").unwrap();
     let end = source[start..]
-        .find("/// Waits until the process exits.")
+        .find("/// プロセス終了まで待つ。`deadline_nanoseconds` は単調時計の絶対期限で、")
         .unwrap()
         + start;
     let mut program = String::from(
         r#"
 use std::sync::Arc;
-const SUCCESS: u64 = 0;
 use mnu_abi::status::Error;
 const EBADF: u64 = Error::InvalidArgument.into_raw();
 const EACCES: u64 = Error::AccessDenied.into_raw();
@@ -87,12 +88,6 @@ thread_local!{
     static RATE:std::cell::Cell<u64>=const{std::cell::Cell::new(500)};
     static COPY_ERROR:std::cell::Cell<Option<Error>>=const{std::cell::Cell::new(None)};
     static COPIES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
-}
-mod mnu_abi {
-    #[repr(C)] #[derive(Default, Debug, PartialEq)]
-    pub struct ProcessExecutionUsage {
-        pub user_ticks: u64, pub kernel_ticks: u64, pub ticks_per_second: u64, pub reserved: u64,
-    }
 }
 use lifecycle::ProcessObject as Counter;
 #[derive(Debug,Clone,Copy)]struct ProcessId(u64);impl ProcessId{fn as_u64(self)->u64{self.0}}
@@ -143,10 +138,9 @@ mod syscall {
 }
 "#,
     );
-    let status = include_str!("../../../core/crates/abi/src/status.rs");
-    program = program.replace("mod mnu_abi {", &format!("mod mnu_abi {{pub mod status {{\n{status}\n}}\n\
-        pub const PROCESS_STATE_RUNNING:u32=1;pub const PROCESS_STATE_EXITED:u32=2;\n\
-        #[repr(C)]#[derive(Default,Debug,PartialEq,Clone,Copy)]pub struct ProcessStatus {{pub process_id:u64,pub state:u32,pub reserved:u32,pub exit_code:u64,pub image_revision:u64}}\n"));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    program.push_str(&native_probe::kernel_abi(&root));
+    program.push_str(&process_activity::module());
     let process = include_str!("../../../core/src/task/process.rs");
     let object = &process[process
         .find("#[derive(Debug)]\npub struct ProcessObject")
@@ -164,7 +158,7 @@ pub fn create(id:u64,user:u64,kernel:u64)->Arc<ProcessObject>{
 pub fn exit(object:&ProcessObject){object.mark_exited(u64::MAX);}
 }
 "#);
-    program.push_str(&source[start..end]);
+    program.push_str(&source[start..end].replace("pub(super)", "pub(crate)"));
     program.push_str(r#"
 fn main() {
     let mut usage = mnu_abi::ProcessExecutionUsage::default();

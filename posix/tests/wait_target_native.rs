@@ -20,7 +20,7 @@ fn target_queries_preserve_native_authority_identity_and_backend_failures() {
     program.push_str(probe::between(
         include_str!("../../../core/src/task/handle_table.rs"),
         "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\npub struct HandleRights",
-        "/// Kernel object identity stored behind a process-local handle.",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str(r#"
 use std::{cell::{Cell,RefCell},sync::{Arc,Weak}};
@@ -122,6 +122,10 @@ mod syscall{
             probe::definition(
                 include_str!("../../../core/src/syscall/handle/wait.rs"),
                 "impl WaitSource {",
+            ),
+            probe::definition(
+                include_str!("../../../core/src/syscall/handle/wait.rs"),
+                "fn check_interests(",
             ),
             probe::definition(
                 include_str!("../../../core/src/syscall/handle/wait.rs"),

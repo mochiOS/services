@@ -35,9 +35,13 @@ mod task {
 mod mem {
     pub mod paging {
         pub fn is_user_range_occupied_in_table(_:u64,_:u64,_:u64)->bool {crate::locked();crate::MODE.load(crate::Ordering::Acquire)==2}
-        pub fn map_page_in_table(table:u64,virt:u64,phys:u64,user:bool,write:bool)->Result<(),()> {
+        pub struct TableEdit<'a>{pub table:u64,pub owner:core::marker::PhantomData<&'a mut ()>}
+        impl TableEdit<'_> {
+        pub fn map_frame(&mut self,virt:u64,phys:u64,user:bool,write:bool)->Result<(),()> {
+            let table=self.table;
             crate::locked();let index=crate::MAPS.fetch_add(1,crate::Ordering::AcqRel);assert_eq!(table,4096);assert_eq!(virt,0x10000+index as u64*4096);assert_eq!(phys,0x20000+index as u64*4096);assert!(user&&write);
             let mode=crate::MODE.load(crate::Ordering::Acquire);if mode==4 || ((mode==5||mode==6||mode>=9)&&index==1) {Err(())} else {Ok(())}
+        }
         }
     }
     pub mod mapping_revocation_native {
@@ -65,7 +69,8 @@ fn main() {
         MODE.store(mode,Ordering::Release);MAPS.store(0,Ordering::Release);ACKED.store(false,Ordering::Release);LOCKED.store(true,Ordering::Release);
         let initial=if mode==8 {u64::MAX-4095} else {0x10000};
         let mut process=task::Process {end:initial,record:false};
-        let result=install_dma_buffer(&mut process,1,4096,7,0x20000,8192,2);
+        let mut edit=mem::paging::TableEdit{table:4096,owner:core::marker::PhantomData};
+        let result=install_dma_buffer(&mut process,1,4096,7,0x20000,8192,2,&mut edit);
         let actual=match result {Ok(start)=>(0,start),Err(InstallError::Unpublished(e))=>(1,e),Err(InstallError::Retained(e))=>(2,e)};
         assert_eq!(actual,match mode {0=>(0,0x10000),4|5=>(1,Error::ResourceUnavailable.into_raw()),6=>(2,crate::native_status::Error::BackingFailure.into_raw()),7=>(1,Error::NotReady.into_raw()),8=>(1,Error::LimitExceeded.into_raw()),9=>(2,Error::InvalidArgument.into_raw()),10=>(2,Error::ResourceUnavailable.into_raw()),_=>(1,Error::InvalidArgument.into_raw())});
         assert_eq!(process.record,matches!(mode,0|6|9|10));

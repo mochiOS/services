@@ -61,7 +61,7 @@ mod task {
     program.push_str(probe::between(
         include_str!("../../../core/src/task/handle_table.rs"),
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]\npub struct ObjectHandle",
-        "/// Kernel object identity",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str(
         &[

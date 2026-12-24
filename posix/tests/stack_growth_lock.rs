@@ -71,7 +71,7 @@ pub mod user_stack { @STACK_ADMISSION@ }
         .split_once('\n')
         .unwrap()
         .1
-        .split("/// Find the largest")
+        .split("/// 現在確保可能な最大")
         .next()
         .unwrap();
     program = program.replace("@STACK_ADMISSION@", admission);

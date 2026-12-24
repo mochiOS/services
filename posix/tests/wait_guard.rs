@@ -15,21 +15,20 @@ fn wait_guard_layout_and_native_entry_are_explicit() {
 #[test]
 fn kernel_checks_only_readable_aligned_values_after_waiter_cleanup() {
     let source = include_str!("../../../core/src/syscall/handle/wait.rs");
-    let wait = source
-        .split("pub fn wait_many(")
-        .nth(1)
-        .unwrap()
-        .split("pub fn process_resume(")
-        .next()
-        .unwrap();
+    let wait = source.split_once("pub fn wait_many(").unwrap().1;
     assert!(wait.contains("copy_from_user_native(guard_ptr, &mut bytes)"));
     assert!(!wait.contains("read_user_u64"));
     let check = wait.find("read_guard_value(guard.address)").unwrap();
     assert!(wait[..check].contains("remove_provider_waiters(current"));
     assert!(
-        wait[check..].find("value != guard.expected").unwrap()
-            < wait[check..].find("sleep_thread_unless_woken").unwrap()
+        wait.find("reset_wait(&mut state)").unwrap()
+            < wait.find("check_guard(&mut state, guard)").unwrap()
     );
+    assert!(
+        wait.find("check_guard(&mut state, guard)").unwrap()
+            < wait.find("sleep_thread_unless_woken").unwrap()
+    );
+    assert!(wait[check..].contains("value != guard.expected"));
     assert!(!wait.contains("SIGNAL_TTIN"));
     assert!(!wait.contains("posix"));
     let address = include_str!("../../../core/src/syscall/address_wait.rs");

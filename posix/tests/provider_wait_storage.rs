@@ -30,7 +30,7 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
 thread_local! {
     static STALE:Cell<u64>=const{Cell::new(0)};
     static LOCKED:Cell<bool>=const{Cell::new(false)};
-    static WOKEN:RefCell<[u64;64]>=const{RefCell::new([0;64])};
+    static WOKEN:RefCell<[u64;task::ThreadQueue::MAX_THREADS]>=const{RefCell::new([0;task::ThreadQueue::MAX_THREADS])};
     static WAKE_COUNT:Cell<usize>=const{Cell::new(0)};
 }
 struct SpinLock<T>(std::sync::Mutex<T>);
@@ -57,9 +57,10 @@ mod task {
         impl ThreadId{pub fn as_u64(self)->u64{self.0}}
     }
     pub struct ThreadQueue;
-    impl ThreadQueue {
 "#,
     );
+    program.push_str(&probe::definition(include_str!("../../../core/src/task/thread.rs"), "type ReadyBitmap"));
+    program.push_str("impl ThreadQueue {\n");
     probe::constants(
         &mut program,
         include_str!("../../../core/src/task/thread.rs"),
@@ -107,21 +108,22 @@ pub fn run(){
     assert!(!provider.signal_state.lock().waiters.contains(&ThreadId(1)));
     STALE.set(0);provider.remove_waiter(ThreadId(1001));
     provider.remove_waiter(ThreadId(1001));
-    for id in 1..=super::ThreadQueue::MAX_THREADS as u64 {assert!(provider.register_waiter(ThreadId(id)));}
+    let limit = super::ThreadQueue::MAX_THREADS;
+    for id in 1..=limit as u64 {assert!(provider.register_waiter(ThreadId(id)));}
     FAIL_NEXT.store(true,Ordering::Relaxed);
-    assert!(provider.register_waiter(ThreadId(64)));
-    assert!(!provider.register_waiter(ThreadId(65)));
+    assert!(provider.register_waiter(ThreadId(limit as u64)));
+    assert!(!provider.register_waiter(ThreadId(limit as u64 + 1)));
     assert!(FAIL_NEXT.swap(false,Ordering::Relaxed),"capacity check must precede allocation");
     // An unchanged readiness word does not consume subscriptions or wake them.
     let before=ALLOCS.load(Ordering::Relaxed);
     provider.update_signals(0,0);assert_eq!(WAKE_COUNT.get(),0);
-    assert_eq!(provider.signal_state.lock().waiters.len(),64);
+    assert_eq!(provider.signal_state.lock().waiters.len(),limit);
     provider.update_signals(2,0);
-    assert_eq!(WAKE_COUNT.get(),64);assert_eq!(provider.signal_state.lock().signals,2);
+    assert_eq!(WAKE_COUNT.get(),limit);assert_eq!(provider.signal_state.lock().signals,2);
     assert!(provider.signal_state.lock().waiters.is_empty());
-    for id in 1..=64 {assert!(WOKEN.with_borrow(|woken|woken.contains(&id)));}
+    for id in 1..=limit as u64 {assert!(WOKEN.with_borrow(|woken|woken.contains(&id)));}
     assert_eq!(ALLOCS.load(Ordering::Relaxed),before,"signal publication must not allocate");
-    provider.update_signals(2,0);assert_eq!(WAKE_COUNT.get(),64);
+    provider.update_signals(2,0);assert_eq!(WAKE_COUNT.get(),limit);
     FAIL_NEXT.store(true,Ordering::Relaxed);
     assert!(!provider.register_waiter(ThreadId(1)),"notification transferred and released waiter storage");
     assert!(!FAIL_NEXT.load(Ordering::Relaxed));

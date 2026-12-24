@@ -108,7 +108,7 @@ fn copy_into_current_root(_:u64,_:u64,_:&[u8])->result::Result<()>{STATE.with_bo
     program.push_str(probe::between(
         source,
         "pub fn copy_from_user_native(",
-        "/// Resident usercopy",
+        "/// 常駐ページのコピー中",
     ));
     program.push_str(probe::between(
         source,

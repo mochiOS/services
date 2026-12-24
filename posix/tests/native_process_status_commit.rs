@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 #[path = "support/native_error_probe.rs"]
 mod probe;
+#[path = "support/process_activity.rs"]
+mod process_activity;
 
 #[test]
 fn released_handles_cannot_expose_an_uncommitted_image_revision() {
@@ -10,7 +12,6 @@ fn released_handles_cannot_expose_an_uncommitted_image_revision() {
         .canonicalize()
         .unwrap();
     let process = include_str!("../../../core/src/task/process.rs");
-    let handles = include_str!("../../../core/src/syscall/handle.rs");
     let exec = include_str!("../../../core/src/syscall/exec.rs");
     let mut program = format!(
         r#"
@@ -27,12 +28,14 @@ static CLOSED:OnceLock<mpsc::Sender<()>>=OnceLock::new();
 static ATTEMPT:OnceLock<mpsc::Sender<()>>=OnceLock::new();
 static REQUEST:OnceLock<Mutex<mpsc::Receiver<()>>>=OnceLock::new();
 mod task {{
+ {activity}
  pub use crate::ProcessId;
  pub mod process {{
   use crate::{{mnu_abi,ProcessId}};
   use std::sync::{{Arc,atomic::{{AtomicU8,AtomicU64,Ordering}}}};
 "#,
-        root.join("core/crates/abi/src/lib.rs")
+        root.join("core/crates/abi/src/lib.rs"),
+        activity = process_activity::module(),
     );
     program.push_str(probe::between(
         process,

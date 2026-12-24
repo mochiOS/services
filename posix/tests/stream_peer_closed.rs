@@ -74,7 +74,7 @@ mod task {pub(crate) use crate::modeled_task::operation;pub(crate) mod stream {p
     pub type ThreadId=u64;
     pub fn current_thread_id()->Option<u64>{crate::CURRENT.get()}
     pub fn wake_registered_waiter(tid:u64){crate::WOKEN.lock().unwrap().push(tid);}
-    pub fn sleep_thread_unless_woken(_:u64){panic!("closed peer must not wait")}
+    pub fn sleep_thread_unless_woken(_:u64)->bool{panic!("closed peer must not wait")}
     pub fn yield_now(){panic!("closed peer must not yield")}
 }
 mod performance {pub fn record_vfs_temporary_buffer(_:usize){}}

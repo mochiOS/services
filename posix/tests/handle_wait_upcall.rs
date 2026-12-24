@@ -1,16 +1,19 @@
 #[test]
 fn pending_generic_upcalls_return_after_wait_registration_cleanup() {
     let source = include_str!("../../../core/src/syscall/handle/wait.rs");
-    let wait = source
-        .split("pub fn wait_many(")
-        .nth(1)
-        .unwrap()
-        .split("pub fn process_resume(")
-        .next()
-        .unwrap();
+    let wait = source.split_once("pub fn wait_many(").unwrap().1;
     let check = wait
         .find("upcall::current_has_deliverable_upcall()")
         .unwrap();
+    let reset = wait
+        .split_once("fn reset_wait(")
+        .unwrap()
+        .1
+        .split_once("fn scan_wait(")
+        .unwrap()
+        .0;
+    assert!(wait.find("reset_wait(&mut state)").unwrap() < check);
+    assert!(wait.contains("copy_wait_items_to_user(items_ptr, items)"));
     for cleanup in [
         "remove_process_exit_waiters(current)",
         "remove_endpoint_waiters(current",
@@ -18,11 +21,11 @@ fn pending_generic_upcalls_return_after_wait_registration_cleanup() {
         "remove_provider_waiters(current",
         "disarm_thread_deadline(current)",
     ] {
-        assert!(wait.find(cleanup).unwrap() < check);
+        assert!(reset.contains(cleanup));
     }
     assert!(
         wait[check..]
-            .find("copy_wait_items_to_user(items_ptr, &items)")
+            .find("finish_wait(items_ptr, items, Error::NotReady.into_raw())")
             .unwrap()
             < wait[check..]
                 .find("sleep_thread_unless_woken(current)")

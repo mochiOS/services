@@ -98,7 +98,7 @@ mod mnu_abi {pub mod status {
     program.push_str(probe::between(
         table,
         "    pub fn get(",
-        "    /// Captures transferable references",
+        "    /// 呼び出し側の表をロックしたまま転送可能な参照と全メタデータを取得する。",
     ));
     program.push_str("}\nstruct Launch {inherited_handles:BTreeMap<u64,ObjectHandle>,inherited_values:BTreeMap<u64,u64>}\nimpl Launch {\n");
     program.push_str(probe::between(
@@ -148,7 +148,7 @@ mod syscall {
     program.push_str(probe::between(
         include_str!("../../../user/crates/syscall/src/lib.rs"),
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-        "#[inline(always)]\n#[allow(unsafe_op_in_unsafe_fn)]\npub unsafe fn syscall0(",
+        "pub use arch::{syscall0,",
     ));
     program.push_str(
         r#"
@@ -178,7 +178,7 @@ mod production {use crate::{mnu_abi,ObjectHandle};const SUCCESS:u64=0;
         include_str!("../../../core/src/syscall/handle/context.rs"),
         "fn launch_get(",
     ));
-    program.push_str(&kernel[kernel.find("pub fn launch_value_get(").unwrap()..]);
+    program.push_str(&probe::definition(kernel, "fn launch_value_get("));
     program.push_str(
         r#"
 }

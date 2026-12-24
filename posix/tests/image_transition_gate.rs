@@ -11,9 +11,9 @@ fn production_gate_excludes_creators_and_image_operations_and_releases_on_failur
         .split("pub fn clone_address_space() -> u64 {")
         .nth(1)
         .unwrap()
-        .split("// CONTROL authorizes")
-        .next()
-        .unwrap();
+        .split_once("let rights = crate::task::HandleRights::CONTROL")
+        .unwrap()
+        .0;
     let program = format!(
         r#"
 extern crate alloc;
@@ -44,7 +44,7 @@ mod task {{
 use task::image_transition::*;
 fn clone_admission()->u64 {{
     {capture}
-    // This point models image capture, while the actual admission guard lives.
+    // 実際の排他ガードが有効なままイメージを取得する時点を検証する。
     assert!(begin_thread_creation(7).is_none());
     assert!(begin_image_transition(7).is_none());
     0

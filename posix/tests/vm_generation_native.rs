@@ -18,7 +18,7 @@ impl Memory {
     program.push_str(probe::between(
         include_str!("../../../core/src/mem/shared_memory.rs"),
         "    pub(crate) fn with_generation_native<T>(",
-        "    /// The VM coordinator",
+        "    /// VM 管理側はマッピング変更",
     ));
     program.push_str(
         r#"

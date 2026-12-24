@@ -31,7 +31,7 @@ mod mnu_abi {pub mod status {
     program.push_str(probe::between(
         table,
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]",
-        "/// Kernel object identity",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str("#[derive(Clone,Debug)]struct KernelObject(Arc<()>);\n");
     program.push_str(probe::between(
@@ -44,7 +44,7 @@ mod mnu_abi {pub mod status {
     program.push_str(probe::between(
         table,
         "    pub fn get(",
-        "    /// Captures transferable references",
+        "    /// 呼び出し側の表をロックしたまま転送可能な参照と全メタデータを取得する。",
     ));
     program.push_str("}\nmod launch {use crate::{ObjectHandle,Error};\n");
     // Only single-key mutations are in this boundary. Image-transition
@@ -57,8 +57,8 @@ mod mnu_abi {pub mod status {
     program.push_str("}\n");
     program.push_str(probe::between(
         context,
-        "/// Opaque launch metadata",
-        "    /// Prepare a replacement off to the side.",
+        "/// ユーザー空間で定義したキーをプロセス内のカーネルオブジェクトのハンドルに対応付ける起動情報。",
+        "    /// 置換用の表を別に用意する。選択したラベルが変化しないよう、同じプロセスの他スレッドを停止し、",
     ));
     program.push_str(
         r#"

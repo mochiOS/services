@@ -96,7 +96,7 @@ fn replace_current_process_image(bytes:&[u8],identity:&str,authorization:task::p
     program.push_str(probe::between(
         include_str!("../../../core/src/syscall/exec.rs"),
         "fn process_image_replace_impl(",
-        "/// Creates a stopped process",
+        "/// 認可済みイメージから停止中のプロセスを作成し、呼び出し元が明示的に再開する。",
     ));
     program.push_str(
         r#"

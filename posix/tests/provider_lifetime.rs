@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "support/native_error_probe.rs"]
+mod probe;
+
 extern crate alloc;
 use std::collections::BTreeMap;
 use std::sync::{
@@ -219,88 +223,64 @@ fn production_subscriptions_close_retirement_races_and_preserve_generation_ident
 
 #[test]
 fn production_reply_authority_cannot_cross_thread_slot_reuse() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let source = include_str!("../../../core/src/syscall/ipc.rs");
-    let start = source.find("    fn add_reply_target(").unwrap();
-    let end = source[start..].find("    fn reserve_slot(").unwrap() + start;
-    let mut program = String::from(
+    let source = include_str!("../../../core/src/ipc/mod.rs");
+    let mut program = probe::program();
+    program.push_str(
         r#"
-#[derive(Clone,Copy,Debug,PartialEq,Eq)] struct ReplyTarget{endpoint:u64,call_id:u64}
+const MAILBOX_CAP:usize=64;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]struct IpcEndpoint{thread_id:u64,slot:u16,generation:u64}
+fn endpoint_record_from_handle(handle:u64)->Option<IpcEndpoint>{
+    Some(IpcEndpoint{thread_id:handle,slot:handle as u16,generation:1})
+}
+fn endpoint_is_valid(endpoint:IpcEndpoint)->bool{
+    endpoint_record_from_handle(endpoint.thread_id)==Some(endpoint)
+}
+"#,
+    );
+    program.push_str(&probe::definition(source, "struct ReplyTarget"));
+    program.push_str(
+        r#"
 struct Mailbox{reply_owner:Option<(u64,u64)>,reply_targets:Vec<ReplyTarget>}
 impl Mailbox {
 "#,
     );
-    program.push_str(&source[start..end]);
+    program.push_str(probe::between(
+        source,
+        "    pub(crate) fn add_reply_target(",
+        "    pub(crate) fn reserve_slot(",
+    ));
     program.push_str(
         r#"
 }
 fn main(){
  let mut mailbox=Mailbox{reply_owner:None,reply_targets:Vec::new()};
  let old=(7,3);let new=(8,4);
- mailbox.add_reply_target(11,101,old);
- mailbox.add_reply_target(22,102,old);
+ let old_reply = mailbox.add_reply_target(11,101,old).unwrap().unwrap();
+ mailbox.add_reply_target(22,102,old).unwrap().unwrap();
  assert_eq!(mailbox.reply_target(11,old).unwrap().call_id,101);
  assert!(mailbox.reply_target(11,new).is_none());
  assert!(mailbox.reply_target(11,(7,4)).is_none());
  assert!(mailbox.reply_target(11,(8,3)).is_none());
- // Same client endpoint, different native receiver: the old abandoned call
- // must not intercept the next receiver's reply to its current transaction.
- mailbox.add_reply_target(11,202,new);
+ // 同じ送信元でも受信側の世代が異なるため、古い要求が新しい応答を横取りしてはならない。
+ let new_reply = mailbox.add_reply_target(11,202,new).unwrap().unwrap();
  assert_eq!(mailbox.reply_target(11,new).unwrap().call_id,202);
  assert!(mailbox.reply_target(22,new).is_none());
  assert!(mailbox.reply_target(11,old).is_none());
- mailbox.add_reply_target(22,203,new);
- mailbox.add_reply_target(11,202,new);
+ mailbox.add_reply_target(22,203,new).unwrap().unwrap();
+ assert_eq!(mailbox.add_reply_target(11,202,new),Ok(None));
  assert_eq!(mailbox.reply_targets.len(),2);
- mailbox.remove_reply_target(ReplyTarget{endpoint:11,call_id:101});
+ mailbox.remove_reply_target(old_reply);
  assert_eq!(mailbox.reply_target(11,new).unwrap().call_id,202);
- mailbox.remove_reply_target(ReplyTarget{endpoint:11,call_id:202});
+ mailbox.remove_reply_target(new_reply);
  assert!(mailbox.reply_target(11,new).is_none());
  assert_eq!(mailbox.reply_target(22,new).unwrap().call_id,203);
  for generation in 5..2000 {
-   let owner=(8,generation);mailbox.add_reply_target(11,generation,owner);
+   let owner=(8,generation);mailbox.add_reply_target(11,generation,owner).unwrap().unwrap();
    assert_eq!(mailbox.reply_targets.len(),1);
    assert_eq!(mailbox.reply_target(11,owner).unwrap().call_id,generation);
  }
 }
 "#,
     );
-    let directory = std::env::temp_dir().join(format!(
-        "mochios-reply-owner-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let binary = directory.join("probe");
-    let mut compiler = Command::new("rustc")
-        .args(["--edition=2024", "-Awarnings", "-"])
-        .arg("-o")
-        .arg(&binary)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    compiler
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(program.as_bytes())
-        .unwrap();
-    let compiled = compiler.wait_with_output().unwrap();
-    assert!(
-        compiled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
-    let executed = Command::new(&binary).output().unwrap();
-    std::fs::remove_dir_all(directory).unwrap();
-    assert!(
-        executed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&executed.stderr)
-    );
+    probe::run(&program);
 }

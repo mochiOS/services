@@ -40,7 +40,7 @@ mod task{{ pub mod stream{{pub(crate) use crate::syscall::fs::{{read_ready,consu
         assert_eq!(pid,1);assert!(!crate::PIPE.get());assert!(!crate::PROC.replace(true));
         let result=f(&mut Process);crate::PROC.set(false);Some(result)
     }}
-    pub fn sleep_thread_unless_woken(_:u64){{crate::unlocked();crate::syscall::fs::seed(b"later",0);}}
+    pub fn sleep_thread_unless_woken(_:u64)->bool{{crate::unlocked();crate::syscall::fs::seed(b"later",0);true}}
     pub fn yield_now(){{crate::unlocked();}}
 }}
 mod mem{{

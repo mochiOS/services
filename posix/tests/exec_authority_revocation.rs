@@ -33,7 +33,7 @@ impl Process{
     program.push_str(probe::between(
         process,
         "    pub(crate) fn authorize_next_exec(",
-        "    /// A replacement may attenuate",
+        "    /// プロセス表のロック中に権限を縮小できるが、認可後に失効した権限は復元しない。",
     ));
     program.push_str(probe::between(
         process,
@@ -186,7 +186,7 @@ fn late_authority_validation_is_after_quiescence_and_before_old_image_mutation()
     let source = probe::between(
         source,
         "fn replace_current_process_image(",
-        "/// Replaces the current process image",
+        "/// 認可済みのオブジェクトハンドルから現プロセスのイメージを置換する。",
     );
     let quiesce = source
         .find("let quiescence = crate::task::scheduler::quiesce_image_siblings")

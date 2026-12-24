@@ -12,7 +12,7 @@ fn retained_ram_extent_requires_read_or_map_without_provider_io() {
     program.push_str(probe::between(
         include_str!("../../../core/src/task/handle_table.rs"),
         "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\npub struct HandleRights",
-        "/// Kernel object identity stored behind a process-local handle.",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str(
         r#"

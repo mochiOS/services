@@ -83,7 +83,7 @@ mod task{{ pub use crate::syscall::security::current_process_id;
     program.push_str(probe::between(
         table,
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]",
-        "/// Kernel object identity",
+        "/// プロセス内のハンドルが指すカーネルオブジェクト。",
     ));
     program.push_str(probe::between(
         table,

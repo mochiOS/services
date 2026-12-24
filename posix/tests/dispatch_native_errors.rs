@@ -39,7 +39,7 @@ fn dispatcher_rejects_unknown_numbers_without_posix_fallback_or_handler_calls() 
     let dispatch = probe::between(
         include_str!("../../../core/src/syscall/mod.rs"),
         "pub fn dispatch(",
-        "/// Public processor discovery;",
+        "/// 公開プロセッサ情報の取得。互換用の選択処理はユーザー側で行う。",
     );
     // Discover simple handler calls from the actual function so every route is
     // typechecked. Unrecognized/new complex signatures fail compilation rather
@@ -97,6 +97,17 @@ fn dispatcher_rejects_unknown_numbers_without_posix_fallback_or_handler_calls() 
         prefix: &[String],
         stubs: &std::collections::BTreeMap<Vec<String>, usize>,
     ) {
+        // 現スレッドの記録は引数を配列で受け取るため、通常のハンドラーとは別に用意する。
+        if prefix.len() == 1 && prefix[0] == "task" {
+            program.push_str(r#"
+pub mod thread {
+    pub fn record_current_syscall(num: u64, args: [u64; 6]) {
+        let [a, b, c, d, e, f] = args;
+        crate::record("task::thread::record_current_syscall", &[num, a, b, c, d, e, f]);
+    }
+}
+"#);
+        }
         let mut children = std::collections::BTreeSet::new();
         for (path, arity) in stubs {
             if !path.starts_with(prefix) {
@@ -153,10 +164,10 @@ fn check(num:u64,expected:u64,handler:Option<(&str,&[u64])>){
     CALLS.with_borrow_mut(Vec::clear);assert_eq!(dispatch(num,11,22,33,44,55,66),expected);
     CALLS.with_borrow(|calls|{
         let names:Vec<_>=calls.iter().map(|(name,_)|*name).collect();
-        let mut expected_names=vec!["mem::extent_transaction::flush","handle::flush_provider_releases","task::flush_deferred_process_reclaims","record_syscall"];
+        let mut expected_names=vec!["mem::extent_transaction::flush","ipc::provider::flush_releases","task::flush_deferred_process_reclaims","task::thread::record_current_syscall"];
         if let Some((name,_))=handler{expected_names.push(name)}
         expected_names.extend(["task::flush_deferred_process_reclaims","mem::extent_transaction::flush"]);assert_eq!(names,expected_names);
-        assert_eq!(calls[3].1,[num,11,22,33,44,55]);if let Some((_,args))=handler{assert_eq!(calls[4].1,args)}
+        assert_eq!(calls[3].1,[num,11,22,33,44,55,66]);if let Some((_,args))=handler{assert_eq!(calls[4].1,args)}
     });
 }
 fn main(){
@@ -172,7 +183,7 @@ fn main(){
     CALLS.with_borrow_mut(Vec::clear);
     assert_eq!(dispatch(SyscallNumber::HandleWaitManyGuarded as u64,11,22,33,0,55,66),Error::InvalidArgument.into_raw());
     CALLS.with_borrow(|calls|assert_eq!(calls.iter().map(|(name,_)|*name).collect::<Vec<_>>(),[
-        "mem::extent_transaction::flush","handle::flush_provider_releases","task::flush_deferred_process_reclaims","record_syscall",
+        "mem::extent_transaction::flush","ipc::provider::flush_releases","task::flush_deferred_process_reclaims","task::thread::record_current_syscall",
         "task::flush_deferred_process_reclaims","mem::extent_transaction::flush"]));
 }
 "#);

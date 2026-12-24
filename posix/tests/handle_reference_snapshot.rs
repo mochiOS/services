@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 #[test]
 fn production_capture_pins_exact_objects_and_attenuates_without_duplicate_authority() {
     let source = include_str!("../../../core/src/task/handle_table.rs");
-    let identity_end = source.find("/// Kernel object identity stored").unwrap();
+    let identity_end = source.find("/// プロセス内のハンドルが指すカーネルオブジェクト。").unwrap();
     let identity_start = source[..source.find("pub struct ObjectHandle(u32)").unwrap()]
         .rfind("#[derive(")
         .unwrap();

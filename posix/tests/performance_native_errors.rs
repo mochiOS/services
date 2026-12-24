@@ -1,5 +1,4 @@
-//! Compile the production entry point with sampling both enabled and disabled.
-//! Sample collection, usercopy and caller authority are controlled backends.
+//! 計測の有効・無効両方で実際の入口を検査する。サンプル取得、ユーザーコピー、呼び出し権限はテスト側で制御する。
 #[allow(dead_code)]
 #[path = "support/native_error_probe.rs"]
 mod probe;
@@ -56,7 +55,7 @@ mod mochios_posix_protocol{pub mod status {
     program.push_str("mod mochi_user_syscall {pub use crate::{RawSyscallResult,SysError};}\nmod mochios_posix_client {pub use crate::newlib_errno;}\nmod status_regression {use crate::{mochi_user_syscall,mochios_posix_client,mochios_posix_protocol};\n");
     program.push_str(&include_str!("native_status.rs").replace("#[test]", ""));
     program.push_str("pub fn run(){mechanism_failure_is_typed_not_an_errno_and_survives_signed_wire_status();unknown_native_codes_remain_errors_without_becoming_posix_numbers();native_categories_translate_only_at_posix_boundary();high_bit_success_values_and_legacy_errors_keep_their_existing_contract();wire_normalization_is_idempotent_and_distinct_from_c_errno();}}\n");
-    // Inner module documentation belongs before imports in the assembled module.
+    // 組み立てたモジュールでインポートの後に内部ドキュメントが残らないようにする。
     program = program
         .lines()
         .filter(|line| !line.starts_with("//!"))
@@ -66,7 +65,7 @@ mod mochios_posix_protocol{pub mod status {
     program.push_str(probe::between(
         include_str!("../../../user/crates/syscall/src/lib.rs"),
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-        "#[inline(always)]",
+        "pub use arch::{",
     ));
     program.push_str(
         r#"
@@ -110,8 +109,7 @@ fn main(){
     let unknown=(raw&!0xffff)|13;assert_eq!(Error::from_raw(unknown),None);assert!(RawSyscallResult::new(unknown).into_result().is_err());assert_eq!(newlib_errno::from_status(unknown as i64),newlib_errno::EIO);
 }
 "#);
-    // filesystem's production converter names the platform syscall module.
-    // Re-export the actual SysError into that module, alongside usercopy stubs.
+    // ファイルシステムの変換処理が参照する syscall モジュールで実際の SysError を再公開する。
     program = program.replace("mod syscall {", "mod syscall {pub use crate::SysError;");
     probe::run(&program);
     probe::run_with_cfg(&program, "feature=\"performance-instrumentation\"");
