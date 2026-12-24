@@ -20,7 +20,7 @@ thread_local! {
     static WOKEN:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
     static YIELDS:Cell<usize>=const{Cell::new(0)};
 }
-mod instructions {pub mod interrupts {
+mod arch {pub mod interrupts {
     pub fn without_interrupts<T>(operation:impl FnOnce()->T)->T {
         assert!(!crate::CRITICAL.replace(true));
         let result=operation();
@@ -55,7 +55,6 @@ mod task {
 }
 mod syscall {pub mod time {
     use crate::{Error,interrupt::spinlock::SpinLock,task::ThreadId};
-    use crate as x86_64;
     use core::sync::atomic::{AtomicU64,Ordering};
 "#);
     program.push_str(probe::between(

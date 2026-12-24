@@ -69,9 +69,9 @@ mod task {
         pub fn process_has_kernel_capability_authority(pid:u64,_:crate::KernelCapability)->bool{assert_eq!(pid,23);crate::AUTHORITY.get()}
     }
 }
-mod syscall {pub mod ipc {
+mod ipc {
     pub fn resolve_sender_thread_id(id:u64)->Option<u64>{assert_eq!(id,71);crate::SENDER.get().then_some(19)}
-}}
+}
 fn current_process()->Option<u64>{CONTEXT.get().then_some(23)}
 "#);
     program.push_str(probe::between(

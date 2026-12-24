@@ -255,7 +255,9 @@ fn kernel_loads_only_selected_bytes_and_rejects_the_whole_bad_index_before_code_
         r#"
 #![allow(dead_code)]
 extern crate self as mnu_abi;
+extern crate alloc;
 #[path={:?}]mod abi;pub use abi::*;
+#[path={:?}]mod package;use package::parse_cext;
 #[path={:?}]mod provider;use provider::{{CextKind,provider_kind}};
 const MCX_CEXT_ABI:u16=4;
 #[macro_export]macro_rules! warn{{($($x:tt)*)=>{{}}}}
@@ -271,13 +273,9 @@ fn register_provider(kind:CextKind,address:u64,version:u16)->bool{{assert_eq!(ki
 fn load_cext(name:&str,kind:CextKind,pid:Option<u64>){{assert_eq!(name,"opaque");assert_eq!(kind,CextKind::BlockDevice);assert!(pid.is_none());}}
 "#,
         root.join("core/crates/abi/src/lib.rs"),
+        root.join("core/src/cext/package.rs"),
         root.join("core/src/cext/provider.rs")
     );
-    program.push_str(probe::between(
-        source,
-        "struct CextHeader {",
-        "fn register_provider(",
-    ));
     program.push_str(probe::between(
         source,
         "fn load_boot_modules()",

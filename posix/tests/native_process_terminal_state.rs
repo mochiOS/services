@@ -222,6 +222,10 @@ mod task {
                 "crate::syscall_address_wait",
             ),
     );
+    program.push_str(body(scheduler, "fn reap_siblings(", ""));
+    program.push_str(&body(scheduler, "fn reap_sibling(", "")
+        .replace("crate::syscall::address_wait", "crate::syscall_address_wait"));
+    program.push_str(body(scheduler, "fn finish_process(", ""));
     program.push_str(body(scheduler, "pub fn exit_current_process(", ""));
     program.push_str(
         r#"

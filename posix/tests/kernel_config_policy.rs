@@ -176,7 +176,7 @@ fn memory_object_extent_is_an_explicit_bounded_native_setting() {
     assert!(
         task.contains("max_memory_object_pages: crate::config::kernel().memory.max_object_pages")
     );
-    let create = include_str!("../../../core/src/syscall/handle.rs")
+    let create = include_str!("../../../core/src/syscall/handle/memory.rs")
         .split("pub fn memory_object_create(")
         .nth(1)
         .unwrap()

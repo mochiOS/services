@@ -11,8 +11,9 @@ fn production_message_wiping_releases_owned_attachments_before_cache_reuse() {
         .find("#[derive(Clone, Copy, Debug, PartialEq, Eq)]")
         .unwrap()
         + start;
-    let cache = source.find("struct MessageCache {").unwrap();
-    let cache_end = source[cache..]
+    let cache_source = include_str!("../../../core/src/ipc/message_cache.rs");
+    let cache = cache_source.find("struct MessageCache {").unwrap();
+    let cache_end = cache_source[cache..]
         .find("pub(crate) fn allocate_message(")
         .unwrap()
         + cache;
@@ -36,7 +37,7 @@ impl<T>Lock<T>{const fn new(value:T)->Self{Self(Mutex::new(value))}fn lock(&self
 "#,
     );
     program.push_str(&source[start..end]);
-    program.push_str(&source[cache..cache_end]);
+    program.push_str(&cache_source[cache..cache_end]);
     program.push_str(r#"
 static MESSAGE_CACHE:Lock<MessageCache>=Lock::new(MessageCache::new());
 fn owned()->Box<Message>{

@@ -21,8 +21,9 @@ fn production_retirement_releases_only_exact_destinations_and_rejects_late_sends
         + slots;
     let waiter = source.find("    pub(crate) fn take_waiter(").unwrap();
     let waiter_end = source[waiter..].find("\n    }\n").unwrap() + waiter + 7;
-    let cache = source.find("struct MessageCache {").unwrap();
-    let cache_end = source[cache..]
+    let cache_source = include_str!("../../../core/src/ipc/message_cache.rs");
+    let cache = cache_source.find("struct MessageCache {").unwrap();
+    let cache_end = cache_source[cache..]
         .find("pub(crate) static MESSAGE_CACHE:")
         .unwrap()
         + cache;
@@ -110,7 +111,7 @@ fn retire_endpoint_records(_:IpcEndpoint){assert!(MAILBOXES.0.try_lock().is_ok()
     program.push_str(&source[slots..slots_end]);
     program.push_str(&source[waiter..waiter_end]);
     program.push_str("\n}\n");
-    program.push_str(&source[cache..cache_end]);
+    program.push_str(&cache_source[cache..cache_end]);
     program.push_str(
         r#"
 static MESSAGE_CACHE:Lock<MessageCache>=Lock::new(MessageCache::new());

@@ -163,4 +163,13 @@ fn actual_audit_retention_supports_independent_chunked_reads_without_storage() {
     assert_eq!(collected, snapshot);
     assert_eq!(cursor, read.next);
     assert_eq!(audit::read_cursor(read.next, &mut [0; 4]).unwrap().bytes, 0);
+
+    // 160 バイトの末尾に 3 バイトの文字が収まらない場合、途中まで書き込まない。
+    let prefix = "あ".repeat(53);
+    audit::log_args(audit::AuditEventKind::Deny, format_args!("{}い", prefix));
+
+    let mut line = [0; 256];
+    let tail = audit::read_cursor(cursor, &mut line).unwrap();
+    let text = std::str::from_utf8(&line[..tail.bytes]).unwrap();
+    assert!(text.ends_with(&format!("{}\n", prefix)));
 }

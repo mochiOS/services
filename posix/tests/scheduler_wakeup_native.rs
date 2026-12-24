@@ -297,7 +297,7 @@ mod percpu {
     pub fn current_cpu_id() -> usize { CPU.get() }
 }
 "#);
-    program.push_str(probe::between(source, "struct Scheduler {", "fn classify_thread("));
+    program.push_str(probe::between(source, "struct Scheduler {", "#[repr(align(64))]"));
     program.push_str(probe::between(source, "#[repr(align(64))]", "/// タイマー割り込み時"));
     program.push_str(r#"
 fn main() {

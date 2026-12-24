@@ -72,7 +72,8 @@ fn owned_native_extent_composes_real_cache_records_and_cleanup_without_vm_lock_a
     ));
     let scheduler = include_str!("../../../core/src/task/scheduler.rs");
     let start = scheduler.find("pub fn yield_now() {").unwrap();
-    let end = start + scheduler[start..].find("\n}\n").unwrap() + 3;
+    let helper = scheduler.find("fn switch_after_yield(").unwrap();
+    let end = helper + scheduler[helper..].find("\n}\n").unwrap() + 3;
     program.push_str("mod actual_scheduler {\n");
     program.push_str(&scheduler[start..end]);
     program.push_str(
