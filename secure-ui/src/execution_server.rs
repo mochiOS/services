@@ -188,12 +188,12 @@ impl App for ExecutionPromptApp {
     }
     fn window(&self) -> WindowOptions {
         let options = match self.question.presentation.admin_title() {
-            Some(title) => WindowOptions::new(title).size(464.0, 448.0),
+            Some(title) => WindowOptions::new(title).size(464.0, 388.0),
             None => WindowOptions::new("Application Permissions").compact(),
         };
         options
             .resizable(false)
-            .secure_overlay(true)
+
             .fullscreen(false)
     }
     fn protected_presentation_for_window(

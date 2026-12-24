@@ -56,12 +56,13 @@ impl Channel {
         trusted: &TrustedImages,
         renderer: &Peer,
         correlation: Correlation,
-        kind: w::Kind,
+        role: Role,
     ) -> Result<w::Receipt, p::syscall::SysError> {
-        let role = match kind {
-            w::Kind::SecureOverlay => Role::GraphicalPrompt,
-            w::Kind::Window => Role::TextDisplay,
-        };
+        // Renderer identity is independent of the surface role. Both use
+        // compositor-bound protection on a normal decorated window.
+        if !matches!(role, Role::GraphicalPrompt | Role::TextDisplay) {
+            return Err(denied());
+        }
         if trusted.role(renderer)? != Some(role) {
             return Err(denied());
         }
@@ -82,7 +83,7 @@ impl Channel {
             w::Command::Register {
                 context,
                 correlation,
-                kind,
+                kind: w::Kind::Window,
             },
             Some(p::ipc::IpcObjectHandle {
                 handle: process.0,

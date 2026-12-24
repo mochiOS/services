@@ -125,14 +125,14 @@ impl Authority for Native<'_> {
         Ok(bytes)
     }
     fn register(&self, peer: &Peer, correlation: Correlation, kind: Kind) -> Result<u64, SysError> {
-        let kind = match kind {
-            Kind::Text => w::Kind::Window,
-            Kind::Graphical => w::Kind::SecureOverlay,
+        let role = match kind {
+            Kind::Text => Role::TextDisplay,
+            Kind::Graphical => Role::GraphicalPrompt,
         };
         Ok(observed(
             "display registration",
             self.display()?
-                .register(self.trusted, peer, correlation, kind),
+                .register(self.trusted, peer, correlation, role),
         )?
         .registration)
     }

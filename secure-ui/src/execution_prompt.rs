@@ -260,7 +260,6 @@ impl Presentation {
                 );
             return Box::new(
                 Dialog::new()
-                    .window_title(model.title)
                     .accessibility_label(model.title)
                     .on_dismiss(move || cancel(correlation, Choice::Deny))
                     .content(
