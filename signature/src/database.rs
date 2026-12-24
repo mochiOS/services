@@ -11,7 +11,8 @@ use mochios_developer_ca_trust::{
 };
 
 const CERTIFICATE_SIGNING_USAGE: &str = "developer-certificate-signing";
-const DEVELOPMENT_SIGNING_USAGE: &str = "development-package-signing";
+// Public devkit fixture. The trust protocol has no development key usage.
+const DEVELOPMENT_ROOT_ID: &str = "1b845b897a217b2482bffa9bb9870c4ae1cf8cd3a7637d38699f7c9e5d419eef";
 const REVOCATION_SIGNING_USAGE: &str = "revocation-signing";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,11 +114,7 @@ impl ActiveDatabase {
         }
         let public_key =
             decode_public_key(&issuer.public_key).map_err(|_| DatabaseError::UnknownIssuer)?;
-        let provenance = if issuer
-            .allowed_key_usages
-            .iter()
-            .any(|usage| usage == DEVELOPMENT_SIGNING_USAGE)
-        {
+        let provenance = if self.trust.content.root_key_id == DEVELOPMENT_ROOT_ID {
             InstallProvenance::Development
         } else {
             InstallProvenance::VerifiedPackage

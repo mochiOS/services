@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 const DEVELOPMENT_ROOT_PUBLIC_KEY_HEX: &str =
-    "fa28925b7ff0727ba081679e31af05a87f1b3cda98dda5900c1371695cdef56b";
+    "93425ade29e80d01803bbe01583c78a4866c0920c1fe1748b7b89ab2934a2ff4";
 // Public release-manifest verification key. The private signing key must never
 // be present in this repository or in an OS build environment.
 const RELEASE_PUBLIC_KEYS: &str =

@@ -1,7 +1,7 @@
 use std::{env, fs, path::PathBuf};
 
 const DEVELOPMENT_ROOT_PUBLIC_KEY_HEX: &str =
-    "fa28925b7ff0727ba081679e31af05a87f1b3cda98dda5900c1371695cdef56b";
+    "93425ade29e80d01803bbe01583c78a4866c0920c1fe1748b7b89ab2934a2ff4";
 
 fn decode_public_key(value: &str) -> [u8; 32] {
     assert_eq!(
