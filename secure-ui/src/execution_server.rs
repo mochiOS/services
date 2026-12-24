@@ -187,8 +187,11 @@ impl App for ExecutionPromptApp {
         }
     }
     fn window(&self) -> WindowOptions {
-        WindowOptions::new("Application Permissions")
-            .compact()
+        let options = match self.question.presentation.package_title() {
+            Some(title) => WindowOptions::new(title).size(464.0, 416.0),
+            None => WindowOptions::new("Application Permissions").compact(),
+        };
+        options
             .resizable(false)
             .secure_overlay(true)
             .fullscreen(false)
