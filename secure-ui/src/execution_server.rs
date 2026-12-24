@@ -187,8 +187,8 @@ impl App for ExecutionPromptApp {
         }
     }
     fn window(&self) -> WindowOptions {
-        let options = match self.question.presentation.package_title() {
-            Some(title) => WindowOptions::new(title).size(464.0, 416.0),
+        let options = match self.question.presentation.admin_title() {
+            Some(title) => WindowOptions::new(title).size(464.0, 448.0),
             None => WindowOptions::new("Application Permissions").compact(),
         };
         options

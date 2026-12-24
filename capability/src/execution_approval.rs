@@ -19,6 +19,10 @@ pub(crate) trait Administration {
     fn authority(&self) -> (&ApplicationIdentity, &[String], &[u8; 32]);
     fn requirements(&self) -> [u8; 32];
     fn is_run(&self) -> bool;
+    fn target_name(&self) -> Option<&str> {
+        None
+    }
+    fn presentation_operation(&self) -> p::capability::consent::question::Operation;
     fn question(&self) -> p::capability::consent::question::Administrator<'_>;
     fn complete(
         self: Box<Self>,
@@ -139,6 +143,7 @@ pub(crate) fn requirements(key: &str, capabilities: &[String]) -> Result<[u8; 32
 /// reference. Consuming or cancelling this request releases all three.
 pub(crate) struct Pending {
     source: Zeroizing<Vec<u8>>,
+    presentation_images: Vec<u8>,
     selection: Selection,
     requester: Peer,
     key: String,
@@ -212,6 +217,33 @@ impl Pending {
             .map_err(|_| error(NativeError::ResourceUnavailable))?;
         retained_key.push_str(key);
         Ok(Self {
+            presentation_images: if administrator {
+                let mut images = [0; mochios_posix_protocol::MAX_PRESENTATION_IMAGES * 32];
+                let n = requester
+                    .transfer_reference()
+                    .ok()
+                    .flatten()
+                    .and_then(|process| {
+                        crate::persistent_grant::with_client(|client| {
+                            client.presentation_images(
+                                mochios_posix_client::ObjectHandleAttachment {
+                                    handle: process.0,
+                                    rights: p::handle::HANDLE_RIGHT_WAIT,
+                                },
+                                &mut images,
+                            )
+                        })
+                        .ok()
+                    })
+                    .unwrap_or(0);
+                if images.get(..32) == Some(&requester.instance.digest[..]) && n >= 32 {
+                    images[..n].to_vec()
+                } else {
+                    requester.instance.digest.to_vec()
+                }
+            } else {
+                Vec::new()
+            },
             source: Zeroizing::new(source),
             selection,
             requester,
@@ -293,7 +325,14 @@ impl Pending {
         };
         match &self.selection {
             Selection::Administration(request) => {
-                p::capability::consent::question::encode(prompt, request.question(), output)
+                p::capability::consent::question::encode_presentation(
+                    prompt,
+                    request.question(),
+                    request.presentation_operation(),
+                    request.target_name(),
+                    &self.presentation_images,
+                    output,
+                )
             }
             _ => prompt::encode(prompt, output),
         }

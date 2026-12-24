@@ -419,10 +419,11 @@ fn root_home() -> Result<String, SysError> {
     Ok(root.home.to_string())
 }
 fn username(peer: &Peer) -> String {
+    let Ok(Some(process)) = peer.transfer_reference() else { return String::new() };
     let mut bytes = [0; mochios_user_protocol::public_account::MAX_RECORD];
     let result = crate::persistent_grant::with_client(|client| {
         let info = client.process_session_info(ObjectHandleAttachment {
-            handle: peer.process.0,
+            handle: process.0,
             rights: mnu_abi::HANDLE_RIGHT_WAIT,
         })?;
         client.lookup_account(
@@ -668,6 +669,21 @@ impl crate::execution_approval::Administration for Request {
     }
     fn is_run(&self) -> bool {
         self.is_run()
+    }
+    fn target_name(&self) -> Option<&str> {
+        let Operation::Package { prepared, .. } = &self.action else {return None};
+        Some(mochios_package_protocol::transaction::decode_plan(&prepared.bytes, 0).ok()?.name)
+    }
+    fn presentation_operation(&self) -> consent::question::Operation {
+        use consent::question::Operation as Display;
+        use mochios_package_protocol::transaction::{decode_plan, Mutation};
+        let Operation::Package { prepared, .. } = &self.action else {return Display::Authenticate};
+        match decode_plan(&prepared.bytes, 0).map(|plan| plan.mutation) {
+            Ok(Mutation::Install) => Display::Install,
+            Ok(Mutation::Update) => Display::Update,
+            Ok(Mutation::Remove) => Display::Remove,
+            _ => Display::Authenticate,
+        }
     }
     fn question(&self) -> consent::question::Administrator<'_> {
         self.question()

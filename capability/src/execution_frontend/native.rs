@@ -41,13 +41,7 @@ impl Authority for Native<'_> {
     }
     fn requester_kind(&self, peer: &Peer) -> Result<Kind, SysError> {
         self.current(peer)?;
-        let process = crate::consent_peer::ProcessReference(p::process::open_handle_for_endpoint(
-            peer.instance.endpoint,
-            p::handle::HANDLE_RIGHT_WAIT | p::handle::HANDLE_RIGHT_TRANSFER,
-        )?);
-        if !p::handle::same_object(process.0, peer.process.0)? {
-            return Err(denied());
-        }
+        let process = peer.transfer_reference()?.ok_or_else(denied)?;
         let terminal = crate::persistent_grant::with_client(|client| {
             client.process_has_terminal(mochios_posix_client::ObjectHandleAttachment {
                 handle: process.0,

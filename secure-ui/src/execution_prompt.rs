@@ -11,65 +11,49 @@ use zeroize::Zeroizing;
 
 use crate::login_language::LoginLanguage;
 
-struct PackagePrompt {
-    destructive: bool,
+mod requester;
+
+struct AdminPrompt {
     title: &'static str,
     action: &'static str,
-    name: String,
-    version: String,
-    id: String,
-    publisher: String,
+    destructive: bool,
+    requester: Option<requester::Requester>,
 }
-
-// Presentation only. Never infer an operation from an application name.
-// Unknown or ambiguous broker descriptions keep the original prompt.
-fn package_prompt(cap: &str, description: &str, lang: LoginLanguage) -> Option<PackagePrompt> {
-    let (prefix, title, action) = match cap {
-        "package.install" => (
-            "Install ",
-            lang.text("Install application", "アプリをインストール"),
-            lang.text("Install", "インストール"),
-        ),
-        "package.update" => (
-            "Update ",
-            lang.text("Update application", "アプリを更新"),
-            lang.text("Update", "更新"),
-        ),
-        "package.remove" => (
-            "Remove ",
-            lang.text("Remove application", "アプリを削除"),
-            lang.text("Remove", "削除"),
-        ),
-        _ => return None,
-    };
-    let (subject, publisher) = description
-        .strip_prefix(prefix)?
-        .rsplit_once(" — Publisher: ")?;
-    let (subject, version) = subject.rsplit_once(") version ")?;
-    let (name, id) = subject.rsplit_once(" (")?;
-    if [name, version, id, publisher].iter().any(|s| s.is_empty())
-        || name.contains(") version ")
-        || name.contains(" — Publisher: ")
-        || [id, version, publisher]
-            .iter()
-            .any(|s| s.contains(char::is_whitespace))
-    {
-        return None;
+impl AdminPrompt {
+    fn new(operation: question::Operation, lang: LoginLanguage, images: &[u8]) -> Self {
+        use question::Operation::*;
+        let (title, action) = match operation {
+            Install => (
+                lang.text("Install application", "アプリをインストール"),
+                lang.text("Install", "インストール"),
+            ),
+            Update => (
+                lang.text("Update application", "アプリを更新"),
+                lang.text("Update", "更新"),
+            ),
+            Remove => (
+                lang.text("Remove application", "アプリを削除"),
+                lang.text("Remove", "削除"),
+            ),
+            Authenticate => (
+                lang.text("Administrator authentication", "管理者認証"),
+                lang.text("Authenticate", "認証"),
+            ),
+        };
+        Self {
+            title,
+            action,
+            destructive: operation == Remove,
+            requester: requester::resolve(images),
+        }
     }
-    Some(PackagePrompt {
-        title,
-        action,
-        destructive: cap == "package.remove",
-        name: name.to_owned(),
-        version: version.to_owned(),
-        id: id.to_owned(),
-        publisher: publisher.to_owned(),
-    })
 }
 
 pub struct Presentation {
-    package: Option<PackagePrompt>,
+    admin: Option<AdminPrompt>,
     language: LoginLanguage,
+    expanded: State<bool>,
+    edit_account: State<bool>,
     details: ScrollState,
     bytes: Vec<u8>,
     username: TextFieldInteractionState,
@@ -89,17 +73,14 @@ impl Presentation {
             username.set_focused(admin.username.is_empty());
         }
         let language = LoginLanguage::current();
-        let package = question.administrator.and_then(|admin| {
-            let mut caps = question.offer.capabilities();
-            let first = caps.next()?;
-            if caps.next().is_some() {
-                return None;
-            }
-            package_prompt(first, admin.description, language)
-        });
+        let admin = question
+            .administrator
+            .map(|_| AdminPrompt::new(question.operation, language, question.images));
         Ok(Self {
             language,
-            package,
+            admin,
+            expanded: State::new(false),
+            edit_account: State::new(false),
             details: ScrollState::new(),
             bytes: bytes.to_vec(),
             username,
@@ -107,8 +88,8 @@ impl Presentation {
         })
     }
 
-    pub fn package_title(&self) -> Option<&'static str> {
-        self.package.as_ref().map(|p| p.title)
+    pub fn admin_title(&self) -> Option<&'static str> {
+        self.admin.as_ref().map(|p| p.title)
     }
 
     pub fn binding(&self) -> viewkit::platform::ProtectedPresentation {
@@ -155,37 +136,74 @@ impl Presentation {
             let correlation = offer.correlation;
             let propose = Rc::new(propose);
             let cancel = Rc::clone(&propose);
-            if let Some(package) = &self.package {
-                let lang = self.language;
-                let account = self.username.clone();
-                let password = self.password.clone();
-                let details = VStack::new()
-                    .alignment(StackAlignment::Center)
-                    .gap(StackGap::Small)
+            let model = self
+                .admin
+                .as_ref()
+                .expect("decoded administrator presentation");
+            let lang = self.language;
+            let account = self.username.clone();
+            let password = self.password.clone();
+            let icon: Box<dyn View> = match &model.requester {
+                Some(app) => {
+                    Box::new(Image::new(app.image.clone()).content_mode(ImageContentMode::Fit))
+                }
+                None => Box::new(Icon::new(IconName::Lock).size(44.0)),
+            };
+            let source = model
+                .requester
+                .as_ref()
+                .map(|app| app.name.as_str())
+                .unwrap_or(offer.package);
+            let mut details = VStack::new()
+                .alignment(StackAlignment::Center)
+                .gap(StackGap::Small);
+            if let Some(name) = question.target {
+                let summary = match question.operation {
+                    question::Operation::Install => format!("「{name}」をインストールしますか？"),
+                    question::Operation::Update => format!("「{name}」を更新しますか？"),
+                    question::Operation::Remove => format!("「{name}」を削除しますか？"),
+                    _ => model.title.to_string(),
+                };
+                let toggle = self.expanded.clone();
+                details = details
                     .child(
-                        Text::body_emphasized(format!("{}  ·  {}", package.name, package.version))
-                            .alignment(TextAlignment::Center),
+                        Text::body_emphasized(if lang == LoginLanguage::Japanese {
+                            summary
+                        } else {
+                            format!("{} {name}?", model.action)
+                        })
+                        .alignment(TextAlignment::Center),
                     )
-                    .child(Text::caption(package.id.clone()).tone(TextTone::Secondary))
                     .child(
-                        Text::caption(format!(
-                            "{}  {}",
-                            lang.text("Publisher", "発行者"),
-                            package.publisher
-                        ))
-                        .tone(TextTone::Secondary),
-                    )
-                    .child(
-                        Text::caption(format!(
-                            "{}  {}",
-                            lang.text("Requested by", "要求元"),
-                            offer.package
-                        ))
-                        .tone(TextTone::Secondary),
+                        HStack::new()
+                            .gap(StackGap::Small)
+                            .child(Text::caption(format!(
+                                "{}  {source}",
+                                lang.text("Requested by", "要求元")
+                            )))
+                            .child(
+                                Button::new(if toggle.get() {
+                                    lang.text("Hide details", "詳細を閉じる")
+                                } else {
+                                    lang.text("Details", "詳細")
+                                })
+                                .style(ButtonStyle::Ghost)
+                                .on_click(move || toggle.set(!toggle.get())),
+                            ),
                     );
-                let fields = VStack::new()
-                    .alignment(StackAlignment::Start)
-                    .gap(StackGap::Small)
+            }
+            if question.target.is_none() || self.expanded.get() {
+                details = details
+                    .child(
+                        Text::body(admin.description.to_owned()).alignment(TextAlignment::Center),
+                    )
+                    .child(Text::caption(offer.package.to_owned()));
+            }
+            let mut fields = VStack::new()
+                .alignment(StackAlignment::Start)
+                .gap(StackGap::Small);
+            if admin.username.is_empty() || self.edit_account.get() {
+                fields = fields
                     .child(Text::label(
                         lang.text("Administrator account", "管理者アカウント"),
                     ))
@@ -197,96 +215,68 @@ impl Presentation {
                                 password.set_focused(true);
                             })
                             .width(376.0),
-                    )
-                    .child(Text::label(lang.text("Password", "パスワード")))
-                    .child(
-                        TextField::with_interaction(self.password.clone())
-                            .size(TextFieldSize::Large)
-                            .secure(true)
-                            .on_submit(move || on_enter())
-                            .width(376.0),
                     );
-                let actions = HStack::new()
-                    .gap(StackGap::Medium)
-                    .child(
-                        Button::new(lang.text("Cancel", "キャンセル"))
-                            .style(ButtonStyle::Standard)
-                            .size(ButtonSize::Medium)
-                            .on_click(move || propose(correlation, Choice::Deny))
-                            .width(180.0),
-                    )
-                    .child(
-                        Button::new(package.action)
-                            .style(if package.destructive {
-                                ButtonStyle::Danger
-                            } else {
-                                ButtonStyle::Accent
-                            })
-                            .size(ButtonSize::Medium)
-                            .on_click(move || submit())
-                            .width(180.0),
-                    );
-                return Box::new(
-                    Dialog::new()
-                        .accessibility_label(package.title)
-                        .on_dismiss(move || cancel(correlation, Choice::Deny))
-                        .content(
-                            VStack::new()
-                                .alignment(StackAlignment::Center)
-                                .distribution(StackDistribution::Center)
-                                .gap(StackGap::Medium)
-                                .child(Icon::new(IconName::Lock).size(36.0))
-                                .child(Text::styled(package.title, TextRole::TitleMedium))
-                                .child(
-                                    Scroll::new(self.details.clone())
-                                        .content(details)
-                                        .width(400.0)
-                                        .height(94.0),
-                                )
-                                .child(fields)
-                                .child(actions),
+            } else {
+                let edit = self.edit_account.clone();
+                fields = fields.child(
+                    HStack::new()
+                        .gap(StackGap::Small)
+                        .child(Text::label(admin.username.to_string()))
+                        .child(
+                            Button::new(lang.text("Other account", "別のアカウントを使う"))
+                                .style(ButtonStyle::Ghost)
+                                .on_click(move || edit.set(true)),
                         ),
                 );
             }
+            let fields = fields
+                .child(Text::label(lang.text("Password", "パスワード")))
+                .child(
+                    TextField::with_interaction(self.password.clone())
+                        .size(TextFieldSize::Large)
+                        .secure(true)
+                        .on_submit(move || on_enter())
+                        .width(376.0),
+                );
+            let actions = HStack::new()
+                .gap(StackGap::Medium)
+                .child(
+                    Button::new(lang.text("Cancel", "キャンセル"))
+                        .style(ButtonStyle::Standard)
+                        .size(ButtonSize::Medium)
+                        .on_click(move || propose(correlation, Choice::Deny))
+                        .width(180.0),
+                )
+                .child(
+                    Button::new(model.action)
+                        .style(if model.destructive {
+                            ButtonStyle::Danger
+                        } else {
+                            ButtonStyle::Accent
+                        })
+                        .size(ButtonSize::Medium)
+                        .on_click(move || submit())
+                        .width(180.0),
+                );
             return Box::new(
                 Dialog::new()
-                    .accessibility_label("Administrator authentication")
+                    .window_title(model.title)
+                    .accessibility_label(model.title)
                     .on_dismiss(move || cancel(correlation, Choice::Deny))
                     .content(
                         VStack::new()
-                            .gap(StackGap::Large)
-                            .child(Text::styled(
-                                "Administrator authentication",
-                                TextRole::TitleMedium,
-                            ))
-                            .child(Text::body(admin.description.to_owned()))
+                            .alignment(StackAlignment::Center)
+                            .distribution(StackDistribution::Center)
+                            .gap(StackGap::Medium)
+                            .child(icon.width(52.0).height(52.0))
                             .child(
-                                Text::body(format!("Application: {}", offer.package))
-                                    .tone(TextTone::Secondary),
+                                Scroll::new(self.details.clone())
+                                    .content(details)
+                                    .width(400.0)
+                                    .height(94.0),
                             )
-                            .child(
-                                TextField::with_interaction(self.username.clone())
-                                    .placeholder("Administrator account"),
-                            )
-                            .child(
-                                TextField::with_interaction(self.password.clone())
-                                    .placeholder("Password")
-                                    .secure(true)
-                                    .on_submit(move || on_enter()),
-                            )
-                            .child(
-                                HStack::new()
-                                    .gap(StackGap::Medium)
-                                    .child(
-                                        Button::new("Cancel")
-                                            .on_click(move || propose(correlation, Choice::Deny)),
-                                    )
-                                    .child(
-                                        Button::new("Authenticate")
-                                            .style(ButtonStyle::Accent)
-                                            .on_click(move || submit()),
-                                    ),
-                            ),
+                            .child(fields)
+                            .child(actions),
                     ),
             );
         }
@@ -353,41 +343,21 @@ impl Drop for Presentation {
 }
 
 #[cfg(test)]
-mod package_tests {
+mod tests {
     use super::*;
     #[test]
-    fn explicit_actions_follow_broker_capability() {
-        for (cap, verb, label) in [
-            ("package.install", "Install", "インストール"),
-            ("package.update", "Update", "更新"),
-            ("package.remove", "Remove", "削除"),
+    fn operation_is_typed_and_independent_of_display_text() {
+        use question::Operation::*;
+        for (op, label) in [
+            (Install, "インストール"),
+            (Update, "更新"),
+            (Remove, "削除"),
+            (Authenticate, "認証"),
         ] {
-            let text = format!(
-                "{verb} Hello World (org.mochios.hello) version 1.0.0 — Publisher: developer"
-            );
-            let prompt = package_prompt(cap, &text, LoginLanguage::Japanese).unwrap();
-            assert_eq!(prompt.action, label);
-            assert_eq!(prompt.name, "Hello World");
-            assert_eq!(prompt.id, "org.mochios.hello");
-            assert_eq!(prompt.publisher, "developer");
-            assert_eq!(prompt.destructive, verb == "Remove");
-            assert!(package_prompt("process.spawn", &text, LoginLanguage::English).is_none());
+            let model = AdminPrompt::new(op, LoginLanguage::Japanese, &[]);
+            assert_eq!(model.action, label);
+            assert_eq!(model.destructive, op == Remove);
+            assert!(model.requester.is_none());
         }
-        assert!(
-            package_prompt(
-                "package.install",
-                "Remove Test (org.test) version 1 — Publisher: id",
-                LoginLanguage::English
-            )
-            .is_none()
-        );
-        assert!(
-            package_prompt(
-                "package.update",
-                "Allow future Stable updates",
-                LoginLanguage::English
-            )
-            .is_none()
-        );
     }
 }

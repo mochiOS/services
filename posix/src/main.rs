@@ -1452,12 +1452,18 @@ fn main() {
                 })
             }
             (Some(peer), Some((header, payload)), true)
-                if header.opcode == protocol::OP_PROCESS_SESSION_INFO
+                if matches!(header.opcode, protocol::OP_PROCESS_SESSION_INFO | protocol::OP_PRESENTATION_IMAGES)
+                    && header.status == 0
                     && header.flags == 0
                     && payload.is_empty()
                     && attachments.len() == 1 =>
             {
-                let response = match inspect_sender_process(&service, peer, attachments[0]) {
+                let inspected = if header.opcode == protocol::OP_PRESENTATION_IMAGES {
+                    presentation_images(&service, peer, attachments[0])
+                } else {
+                    inspect_sender_process(&service, peer, attachments[0])
+                };
+                let response = match inspected {
                     Ok(payload) => posix_service::Response {
                         header: protocol::Header {
                             opcode: protocol::OP_STATUS,
@@ -3193,6 +3199,32 @@ fn initialize_sender_process(
         gid,
         &groups[..count],
     )
+}
+
+#[cfg(target_os = "mochios")]
+fn presentation_images(
+    service: &posix_service::PosixService<u32>,
+    peer: posix_service::PeerIdentity,
+    process: posix_service::AttachedObject<u32>,
+) -> Result<Vec<u8>, i32> {
+    use mochi_user_platform as platform;
+    if process.rights != platform::handle::HANDLE_RIGHT_WAIT
+        || service.session(peer.process_id).map(|s| s.effective_uid) != Some(0)
+    { return Err(mochios_posix_protocol::STATUS_EPERM); }
+    let mut image = platform::process::image_info(Some(process.handle)).map_err(|e| e.raw() as i32)?;
+    let uid = service.session(image.process_id).ok_or(mochios_posix_protocol::STATUS_ESRCH)?.effective_uid;
+    let mut chain = Vec::new();
+    for _ in 0..mochios_posix_protocol::MAX_PRESENTATION_IMAGES {
+        if image.digest_kind != mnu_abi::PROCESS_IMAGE_DIGEST_SHA256 { break; }
+        chain.extend_from_slice(&image.digest);
+        let Some(parent) = service.parent_id(image.process_id) else { break };
+        if parent == 0 || service.session(parent).map(|s| s.effective_uid) != Some(uid) { break; }
+        let Some(handle) = service.process_handle(parent) else { break };
+        let Ok(next) = platform::process::image_info(Some(handle)) else { break };
+        if next.process_id != parent { break; }
+        image = next;
+    }
+    Ok(chain)
 }
 
 #[cfg(target_os = "mochios")]

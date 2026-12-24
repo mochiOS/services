@@ -22,3 +22,18 @@ pub(crate) fn capture(endpoint: u64) -> Result<Peer, p::syscall::SysError> {
         process: peer.process,
     })
 }
+
+impl Peer {
+    pub(crate) fn transfer_reference(
+        &self,
+    ) -> Result<Option<ProcessReference>, p::syscall::SysError> {
+        let process = ProcessReference(p::process::open_handle_for_endpoint(
+            self.instance.endpoint,
+            p::handle::HANDLE_RIGHT_WAIT | p::handle::HANDLE_RIGHT_TRANSFER,
+        )?);
+        if !p::handle::same_object(process.0, self.process.0)? {
+            return Ok(None);
+        }
+        Ok(Some(process))
+    }
+}
