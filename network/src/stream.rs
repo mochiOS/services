@@ -12,7 +12,9 @@ const RESOURCE_LIMIT: usize = 64;
 const TCP_LIMIT: usize = 32;
 const QUEUE_LIMIT: usize = 64;
 pub(crate) const PUMP_BUDGET: usize = 32;
-const BUFFER: usize = 16 * 1024;
+const SEND_BUFFER: usize = 16 * 1024;
+// Allow several TLS records per window without negotiating window scaling.
+const RECEIVE_BUFFER: usize = u16::MAX as usize;
 const CLOSE_TIMEOUT: u64 = 60_000;
 const EMPTY: Endpoint = Endpoint {
     address: [0; 4],
@@ -369,8 +371,8 @@ impl Transport {
             tuple,
             (random >> 32) as u32,
             self.local_mss,
-            BUFFER,
-            BUFFER,
+            SEND_BUFFER,
+            RECEIVE_BUFFER,
             500,
             5,
         )
@@ -411,8 +413,8 @@ impl Transport {
                 TcpListenConfig {
                     backlog: backlog.min(TCP_LIMIT),
                     local_mss: self.local_mss,
-                    send_capacity: BUFFER,
-                    receive_capacity: BUFFER,
+                    send_capacity: SEND_BUFFER,
+                    receive_capacity: RECEIVE_BUFFER,
                     retransmit_timeout: 500,
                     retry_limit: 5,
                 },

@@ -722,3 +722,29 @@ fn interface_availability_does_not_expand_factory_scope_or_privileged_bind_autho
         -100
     );
 }
+
+#[test]
+fn stream_buffers_more_than_one_tls_record_before_reader_runs() {
+    let mut s = setup();
+    let (_, client, accepted) = pair(&mut s);
+    // Pump both directions without draining the receiver. The sender must be
+    // able to make progress beyond a single 16 KiB record in either direction.
+    for (from, to) in [(client, accepted), (accepted, client)] {
+        for tag in 0..24u8 {
+            let block = [tag; 1024];
+            assert_eq!(
+                native(&mut s, from, provider::OP_WRITE, 0, &block, 0, true),
+                (0, 1024, vec![])
+            );
+            for _ in 0..4 {
+                s.pump(0);
+            }
+        }
+        for tag in 0..24u8 {
+            assert_eq!(
+                native(&mut s, to, provider::OP_READ, 0, &[], 1024, true),
+                (0, 1024, vec![tag; 1024])
+            );
+        }
+    }
+}

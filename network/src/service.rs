@@ -96,9 +96,10 @@ pub(crate) fn run() -> ! {
         http.reap(now);
         tls.reap(&mut stack);
         stack.tick(now);
+        let mut received = false;
         for _ in 0..32 {
             match stack.poll_receive(now) {
-                Ok(true) => {}
+                Ok(true) => received = true,
                 Ok(false) | Err(_) => break,
             }
         }
@@ -110,7 +111,13 @@ pub(crate) fn run() -> ! {
         let mut handles = platform::ipc::IpcObjectHandles::default();
         let Some(message) = receive_request(&mut request, &mut handles, &mut last_receive_error)
         else {
-            idle();
+            // Give consumers a turn, then flush window updates and continue
+            // draining bursts. Retain the timer backoff on an empty interface.
+            if received {
+                platform::thread::yield_now();
+            } else {
+                idle();
+            }
             continue;
         };
 
