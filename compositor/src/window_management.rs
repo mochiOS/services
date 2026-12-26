@@ -198,8 +198,18 @@ pub(crate) fn snapshot(
         put_u32(reply, 0, errno_status(mochi_user_syscall::EACCES));
         return 16;
     }
-    let mut count = 0;
-    for window in windows.iter().filter(|window| window.live) {
+    encode_snapshot(surfaces, windows, focus, reply)
+}
+
+fn encode_snapshot(
+    surfaces: &[Surface],
+    windows: &[Window],
+    focus: Option<usize>,
+    reply: &mut [u8; wire::MAX_REPLY],
+) -> usize {
+    let mut order = [(0usize, 0usize); wire::MAX_WINDOWS];
+    let mut len = 0;
+    for (slot, window) in windows.iter().enumerate().filter(|(_, window)| window.live) {
         let Some(index) = content_surface_index_for_window(surfaces, window) else {
             continue;
         };
@@ -207,9 +217,18 @@ pub(crate) fn snapshot(
         if surface.role != SurfaceRole::Toplevel || surface.owner_process == 0 {
             continue;
         }
-        if count == wire::MAX_WINDOWS {
+        order[len] = (slot, index);
+        len += 1;
+        if len == order.len() {
             break;
         }
+    }
+    // Window slots are reused. Equal z values follow surface order, as in rendering.
+    order[..len].sort_unstable_by_key(|&(_, index)| (surfaces[index].z, index));
+    let mut count = 0;
+    for &(slot, index) in &order[..len] {
+        let window = &windows[slot];
+        let surface = &surfaces[index];
         let (width, height) = surface_extent(surface);
         let width = if window.configured_width > 0 {
             window.configured_width
@@ -930,6 +949,41 @@ mod tests {
         surfaces[0].protected_presentation = true;
         assert_eq!(press.target(&surfaces, &windows, false), None);
     }
+    #[test]
+    fn snapshot_follows_surface_z_order_even_when_window_slots_are_reused() {
+        use crate::surface::SurfaceHandle;
+
+        let mut surfaces: [Surface; 4] = std::array::from_fn(|_| Surface::empty());
+        let mut windows: [Window; 4] = std::array::from_fn(|_| Window::empty());
+        for (index, (surface, window)) in surfaces.iter_mut().zip(&mut windows).enumerate() {
+            let token = index as u64 + 1;
+            surface.live = true;
+            surface.owner_process = token + 10;
+            surface.handle = SurfaceHandle(token);
+            surface.token = token;
+            surface.z = [40, 10, 10, 20][index];
+            surface.width = 640;
+            surface.height = 480;
+            window.live = true;
+            window.token = token;
+            window.content = surface.handle;
+        }
+        windows[2].minimize();
+        surfaces[3].role = SurfaceRole::Panel;
+        windows.swap(1, 2);
+        let mut reply = [0; wire::MAX_REPLY];
+        let len = encode_snapshot(&surfaces, &windows, Some(0), &mut reply);
+        let records = wire::snapshot_records(&reply[..len]).unwrap();
+        let entries: Vec<_> = records
+            .chunks_exact(wire::RECORD_LEN)
+            .map(|record| wire::WindowInfo::decode(record).unwrap())
+            .collect();
+        assert_eq!(entries.iter().map(|w| w.token).collect::<Vec<_>>(), [2, 3, 1]);
+        assert_ne!(entries[1].flags & wire::MINIMIZED, 0);
+        assert_ne!(entries[2].flags & wire::FOCUSED, 0);
+        assert_eq!(entries[2].process, 11);
+    }
+
     #[test]
     fn unregistered_senders_cannot_enumerate_windows() {
         let mut reply = [0; wire::MAX_REPLY];
