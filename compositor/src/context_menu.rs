@@ -4,9 +4,10 @@ use mochi_user_platform as platform;
 
 use crate::client::ClientId;
 use crate::decoration::sender_has_overlay_compat_capability;
-use crate::input::update_keyboard_focus;
+use crate::input::{send_event, update_keyboard_focus};
 use crate::protocol::{
     CONTEXT_MENU_EVENT_DISMISS, CONTEXT_MENU_EVENT_SHOW, EVENT_CONTEXT_MENU_RESULT,
+    EVENT_FOCUS_GAINED, EVENT_FOCUS_LOST,
     OP_CONTEXT_MENU_COMPLETE, OP_CONTEXT_MENU_SHOW, OP_CONTEXT_MENU_SUBSCRIBE, errno_status,
     put_i32, put_u32, put_u64, read_u32, read_u64,
 };
@@ -28,6 +29,15 @@ struct PendingMenu {
     event_endpoint: u64,
     request_id: u64,
     surface_token: u64,
+    menu_panel: Option<(u64, u64)>,
+}
+
+impl PendingMenu {
+    fn end_panel_navigation(self) {
+        if let Some((endpoint, token)) = self.menu_panel {
+            send_event(endpoint, token, EVENT_FOCUS_LOST, 0, 0, 0);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,14 +165,28 @@ impl ContextMenuBroker {
         if platform::ipc::send(self.manager_endpoint, &event).is_err() {
             return mochios_errno(mochi_user_syscall::EIO);
         }
+        // route_key already reserves navigation for Binder. Activate the
+        // panel's navigation scope without blurring the active editor: it
+        // needs its selection and command state when the result arrives.
+        let focused = keyboard_focus.and_then(|index| surfaces.get(index));
+        let menu_panel = if focused.is_some_and(|current| retains_menu_focus(current, surface))
+            && *keyboard_focus != Some(panel)
+        {
+            let target = &surfaces[panel];
+            send_event(target.event_endpoint, target.token, EVENT_FOCUS_GAINED, 0, 0, 0);
+            Some((target.event_endpoint, target.token))
+        } else {
+            update_keyboard_focus(surfaces, keyboard_focus, Some(panel));
+            None
+        };
         self.pending = Some(PendingMenu {
             owner: client,
             event_endpoint: surface.event_endpoint,
             request_id,
             surface_token,
+            menu_panel,
         });
         self.dismiss_sent = false;
-        update_keyboard_focus(surfaces, keyboard_focus, Some(panel));
         0
     }
 
@@ -188,6 +212,7 @@ impl ContextMenuBroker {
         if pending.request_id != request_id {
             return mochios_errno(mochi_user_syscall::EINVAL);
         }
+        pending.end_panel_navigation();
         let mut event = [0u8; 32];
         put_u32(&mut event, 0, EVENT_CONTEXT_MENU_RESULT);
         put_u32(&mut event, 4, status);
@@ -295,12 +320,17 @@ impl ContextMenuBroker {
     pub(crate) fn cleanup_client(&mut self, client: ClientId) {
         if self.manager == client {
             *self = Self::default();
-        } else if self.pending.is_some_and(|pending| pending.owner == client) {
+        } else if let Some(pending) = self.pending.filter(|menu| menu.owner == client) {
+            pending.end_panel_navigation();
             self.pending = None;
             self.dismiss_sent = false;
             self.suppress_pointer_release = false;
         }
     }
+}
+
+fn retains_menu_focus(current: &Surface, requester: &Surface) -> bool {
+    core::ptr::eq(current, requester) && current.keyboard_capture.get().is_none()
 }
 
 fn validate_items(request: &[u8], item_count: u32) -> bool {
@@ -341,6 +371,16 @@ fn mochios_errno(errno: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_requester_keeps_its_responder_but_other_windows_do_not() {
+        let mut editor = Surface::empty();
+        editor.owner = ClientId(1);
+        let mut sibling = Surface::empty();
+        sibling.owner = editor.owner;
+        assert!(retains_menu_focus(&editor, &editor));
+        assert!(!retains_menu_focus(&sibling, &editor));
+    }
 
     #[test]
     fn menu_routes_only_navigation_and_keeps_activation_release_out_of_the_app() {
