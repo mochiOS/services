@@ -24,7 +24,10 @@ pub(crate) use spotlight_shortcut::SpotlightShortcut;
 use spotlight_shortcut::Route as SpotlightRoute;
 
 const INPUT_SERVICE_NAME: &str = "input.service";
-const RELIABLE_SEND_RETRIES: usize = 256;
+// A full client queue must not monopolize the compositor and block Binder.
+// Yield for transient congestion but stop retrying after one scheduler tick.
+const RELIABLE_SEND_RETRIES: usize = 8;
+const DELIVERY_BUDGET_MS: u64 = 2;
 
 static mut INPUT_SUBSCRIBE_REQ: [u8; 16] = [0; 16];
 static mut INPUT_SUBSCRIBE_REP: [u8; 8] = [0; 8];
@@ -503,16 +506,24 @@ fn deliver_event(endpoint: u64, event: &[u8]) -> SysResult<()> {
     retry_backpressure(
         || platform::ipc::send(endpoint, event).map(|_| ()),
         platform::thread::yield_now,
+        || platform::time::monotonic_milliseconds().ok(),
     )
 }
 
 fn retry_backpressure<T>(
     mut send: impl FnMut() -> SysResult<T>,
     mut give_way: impl FnMut(),
+    mut clock: impl FnMut() -> Option<u64>,
 ) -> SysResult<T> {
+    let mut started = None;
     for _ in 1..RELIABLE_SEND_RETRIES {
         let result = send();
         if !result.as_ref().is_err_and(|error| error.native_error() == Some(NativeError::NotReady)) {
+            return result;
+        }
+        let Some(now) = clock() else { return result };
+        let first = *started.get_or_insert(now);
+        if now.saturating_sub(first) >= DELIVERY_BUDGET_MS {
             return result;
         }
         give_way();
@@ -1165,6 +1176,7 @@ mod tests {
                     }
                 },
                 || yields += 1,
+                || Some(0),
             ).unwrap();
             assert_eq!(attempts, vec![event; 3]);
             assert_eq!(yields, 2);
@@ -1182,10 +1194,27 @@ mod tests {
                 Err(full)
             },
             || yields += 1,
+            || Some(0),
         );
         assert_eq!(result, Err(full));
         assert_eq!(attempts, super::RELIABLE_SEND_RETRIES);
         assert_eq!(yields + 1, attempts);
+    }
+
+    #[test]
+    fn stalled_client_cannot_consume_the_next_clients_input_budget() {
+        let full = super::NativeError::NotReady.into_raw().into();
+        let mut attempts = 0;
+        let mut times = [0, super::DELIVERY_BUDGET_MS].into_iter();
+        let result: super::SysResult<()> = super::retry_backpressure(
+            || { attempts += 1; Err(full) }, || {}, || times.next(),
+        );
+        assert_eq!(result, Err(full));
+        assert_eq!(attempts, 2);
+        assert_eq!(super::retry_backpressure(|| Ok(42), || panic!(), || panic!()), Ok(42));
+        let result: super::SysResult<()> =
+            super::retry_backpressure(|| Err(full), || panic!(), || None);
+        assert_eq!(result, Err(full));
     }
 
     #[test]
@@ -1196,6 +1225,7 @@ mod tests {
         let result: super::SysResult<()> = super::retry_backpressure(
             || Err(denied),
             || panic!("a permanent error must not be retried"),
+            || panic!(),
         );
         assert_eq!(result, Err(denied));
     }
