@@ -1,5 +1,6 @@
 //! A single authority-owned consent stream, independent of public subscribers.
 use super::physical_input::Seat;
+use super::pointer_buttons::PointerButtons;
 use mochi_user_platform as p;
 use p::capability::{consent::Correlation, input_authority as wire};
 
@@ -106,8 +107,9 @@ impl Authority {
         let observation = self.seat.keyboard(byte, synthetic);
         self.publish(observation);
     }
-    pub fn pointer(&mut self, buttons: u8) {
-        for observation in self.seat.pointer(buttons) {
+
+    pub fn pointer(&mut self, buttons: &PointerButtons) {
+        for observation in self.seat.pointer(buttons.consent_buttons()) {
             self.publish(observation);
         }
     }

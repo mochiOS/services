@@ -11,8 +11,12 @@ use capability::{
     consent::{Correlation, Ticket},
     input_authority as w,
 };
+#[path = "../../input/src/mdriver_input.rs"]
+mod mdriver_input;
 #[path = "../../input/src/physical_input.rs"]
 mod physical_input;
+#[path = "../../input/src/pointer_buttons.rs"]
+mod pointer_buttons;
 #[path = "../../input/src/consent_input.rs"]
 mod production;
 
@@ -120,6 +124,38 @@ fn synthetic_releases_and_prefixes_never_change_physical_state_or_become_presenc
     }
     assert!(seat.all_released());
 }
+#[test]
+fn mdriver_buttons_only_affect_public_pointer_state() {
+    use pointer_buttons::{PointerButtons, PointerSource};
+
+    let mut authority = production::Authority::default();
+    let mut buttons = PointerButtons::default();
+    let generation = command(&mut authority, 41, w::Command::Register).generation;
+
+    buttons.update(PointerSource::MDriver, 7);
+    authority.pointer(&buttons);
+    assert!(arm(&mut authority, generation).all_released);
+    assert_eq!(buttons.current(), 7);
+
+    buttons.update(PointerSource::MDriver, 0);
+    authority.pointer(&buttons);
+    buttons.update(PointerSource::MDriver, 1);
+    authority.pointer(&buttons);
+    assert!(events().is_empty());
+
+    // 通常のボタン状態が変化しない押下と機器の切断を検査する。
+    assert_eq!(buttons.update(PointerSource::Driver(7), 1), (1, 1));
+    authority.pointer(&buttons);
+    assert_eq!(buttons.remove_dead_drivers(|_| false), Some((1, 1)));
+    authority.pointer(&buttons);
+
+    let observed = events();
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[0].observation.transition, w::Transition::PhysicalPress);
+    assert_eq!(observed[1].observation.transition, w::Transition::AllReleased);
+    assert_eq!(buttons.current(), 1);
+}
+
 #[test]
 fn pointer_report_does_not_invent_a_release_between_swapped_buttons() {
     let mut seat = physical_input::Seat::default();

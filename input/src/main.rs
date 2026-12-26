@@ -2,6 +2,8 @@ use std::fs;
 
 use input::ime;
 mod consent_input;
+mod mdriver_events;
+mod mdriver_input;
 mod physical_input;
 mod pointer_buttons;
 use pointer_buttons::{PointerButtons, PointerSource};
@@ -10,35 +12,6 @@ mod touch_contacts;
 use mochi_user_platform as platform;
 
 const SETTINGS_PATH: &str = "/var/config/input/settings.conf";
-fn poll_pointer() -> Result<Option<[i32; 4]>, ()> {
-    use mochios_mdriver_protocol::control::{
-        MDRIVER_CONTROL_READ_POINTER, MDRIVER_CONTROL_STATUS_END, MDRIVER_CONTROL_STATUS_OK,
-    };
-    let response = platform::device::control(
-        "device.input",
-        platform::device::DeviceControlRequest {
-            operation: MDRIVER_CONTROL_READ_POINTER,
-            ..Default::default()
-        },
-    );
-    match response {
-        Ok(response) if response.status == MDRIVER_CONTROL_STATUS_OK => {
-            Ok(Some(response.values.map(|value| value as u32 as i32)))
-        }
-        Ok(response) if response.status == MDRIVER_CONTROL_STATUS_END => Ok(None),
-        Ok(response) => {
-            platform::logln!("input.service: mDriver input status={}", response.status);
-            Err(())
-        }
-        Err(error) => {
-            platform::logln!(
-                "input.service: mDriver input unavailable errno={:?}",
-                error.errno()
-            );
-            Err(())
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct InputPreferences {
@@ -84,7 +57,7 @@ impl InputPreferences {
         if self.natural_scrolling {
             delta
         } else {
-            -delta
+            delta.saturating_neg()
         }
     }
 }
@@ -519,8 +492,6 @@ fn process_keyboard_byte(
     subscribers: &[u64; MAX_SUBSCRIBERS],
     input_method: &mut ime::InputMethod,
 ) {
-    use platform::input::*;
-
     if byte == 0xe0 {
         state.extended_prefix = true;
         return;
@@ -531,6 +502,29 @@ fn process_keyboard_byte(
     let extended = state.extended_prefix;
     state.extended_prefix = false;
 
+    match (scancode, extended) {
+        (0x2a | 0x36, false) => state.shift = !is_break,
+        (0x1d, _) => state.ctrl = !is_break,
+        (0x38, _) => state.alt = !is_break,
+        _ => {}
+    }
+
+    publish_key(
+        mdriver_input::Key { scan: scancode, extended, released: is_break },
+        synthetic, state, subscribers, input_method,
+    );
+}
+
+fn publish_key(
+    key: mdriver_input::Key,
+    synthetic: bool,
+    state: &mut KeyboardState,
+    subscribers: &[u64; MAX_SUBSCRIBERS],
+    input_method: &mut ime::InputMethod,
+) {
+    use platform::input::*;
+
+    let mdriver_input::Key { scan: scancode, extended, released: is_break } = key;
     let pressed_caps_lock = matches!((scancode, extended, is_break), (0x3a, false, false));
     if pressed_caps_lock {
         if state.shift {
@@ -538,12 +532,6 @@ fn process_keyboard_byte(
         } else {
             input_method.toggle();
         }
-    }
-    match (scancode, extended) {
-        (0x2a | 0x36, false) => state.shift = !is_break,
-        (0x1d, _) => state.ctrl = !is_break,
-        (0x38, _) => state.alt = !is_break,
-        _ => {}
     }
 
     let Some(keycode) = keycode_for_scancode(scancode, extended) else {
@@ -661,7 +649,7 @@ fn main() {
         platform::logln!("input.service: IME worker creation failed: {}", error);
         ime::InputMethod::unavailable()
     });
-    let mut hardware_input = true;
+    let mut hardware_input = mdriver_events::Source::default();
     let mut mouse = MouseState::default();
     let input_preferences = InputPreferences::load();
     let mut subscribers = [0u64; MAX_SUBSCRIBERS];
@@ -691,44 +679,25 @@ fn main() {
         contacts.cancel_dead_sources(platform::ipc::endpoint_alive, |contact| {
             publish_touch(&subscribers, contact);
         });
-        let (previous, current) = mouse.buttons.remove_dead_drivers(platform::ipc::endpoint_alive);
-        if previous != current {
+        if let Some((previous, current)) = mouse.buttons.remove_dead_drivers(platform::ipc::endpoint_alive) {
             send_pointer_button_changes(previous, current, &subscribers);
-            consent_input.pointer(current);
+            // 同じボタンを mDriver が保持中でも、切断された機器の解放を反映する。
+            consent_input.pointer(&mouse.buttons);
         }
-        let mut pointer_received = false;
-        if hardware_input {
-            match poll_pointer() {
-                Ok(Some(report)) => {
-                    process_relative_pointer(
-                        report,
-                        PointerSource::MDriver,
-                        &mut mouse,
-                        &subscribers,
-                        input_preferences,
-                    );
-                    consent_input.pointer(mouse.buttons.current());
-                    pointer_received = true;
-                }
-                Ok(None) => {}
-                Err(()) => {
-                    hardware_input = false;
-                    let (previous, current) = mouse.buttons.update(PointerSource::MDriver, 0);
-                    send_pointer_button_changes(previous, current, &subscribers);
-                    consent_input.pointer(current);
-                }
-            }
-        }
+
+        let received = hardware_input.poll(
+            &mut mouse, &subscribers, input_preferences, &mut input_method,
+        );
         let buf = input_wait_buf();
         buf.fill(0);
         let mut attached = platform::ipc::IpcObjectHandles::default();
-        let message = if hardware_input {
+        let message = if hardware_input.available() {
             platform::ipc::try_wait_object_handles(buf, &mut attached)
         } else {
             platform::ipc::wait_object_handles(endpoint, buf, &mut attached)
         };
         let Ok(msg) = message else {
-            if hardware_input && !pointer_received {
+            if hardware_input.available() && !received {
                 let _ = platform::thread::sleep_milliseconds(8);
             } else {
                 platform::thread::yield_now();
@@ -846,11 +815,11 @@ fn main() {
                 process_mouse_packet(
                     &packet, PointerSource::Driver(sender), &mut mouse, &subscribers, input_preferences,
                 );
-                consent_input.pointer(mouse.buttons.current());
+                consent_input.pointer(&mouse.buttons);
             }
             raw_input::Packet::Absolute(packet) => {
                 process_absolute_pointer(&packet, PointerSource::Driver(sender), &mut mouse, &subscribers);
-                consent_input.pointer(mouse.buttons.current());
+                consent_input.pointer(&mouse.buttons);
             }
             raw_input::Packet::Touch(contact) => {
                 if let Some(contact) = contacts.update(sender, contact) {

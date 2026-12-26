@@ -1,4 +1,4 @@
-//! Only the input source that asserted a button can release its contribution.
+//! ボタンの押下状態は入力元ごとに管理し、別の機器からは解除しない。
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -9,32 +9,47 @@ pub(crate) enum PointerSource {
 
 #[derive(Default)]
 pub(crate) struct PointerButtons {
-    pressed: BTreeMap<PointerSource, u8>,
+    mdriver: u8,
+    drivers: BTreeMap<u64, u8>,
 }
 
 impl PointerButtons {
     pub(crate) fn current(&self) -> u8 {
-        self.pressed.values().fold(0, |all, buttons| all | buttons)
+        self.mdriver | self.consent_buttons()
+    }
+
+    // mDriver の報告は通常操作にだけ反映する。承認の押下にも解放にも使わない。
+    pub(crate) fn consent_buttons(&self) -> u8 {
+        self.drivers.values().fold(0, |all, buttons| all | buttons)
     }
 
     pub(crate) fn update(&mut self, source: PointerSource, buttons: u8) -> (u8, u8) {
         let previous = self.current();
         let buttons = buttons & 7;
-        if buttons == 0 {
-            self.pressed.remove(&source);
-        } else {
-            self.pressed.insert(source, buttons);
+        match source {
+            PointerSource::MDriver => self.mdriver = buttons,
+            PointerSource::Driver(endpoint) if buttons == 0 => {
+                self.drivers.remove(&endpoint);
+            }
+            PointerSource::Driver(endpoint) => {
+                self.drivers.insert(endpoint, buttons);
+            }
         }
         (previous, self.current())
     }
 
-    pub(crate) fn remove_dead_drivers(&mut self, is_alive: impl Fn(u64) -> bool) -> (u8, u8) {
+    pub(crate) fn remove_dead_drivers(
+        &mut self,
+        is_alive: impl Fn(u64) -> bool,
+    ) -> Option<(u8, u8)> {
+        if self.drivers.is_empty() {
+            return None;
+        }
+
+        let count = self.drivers.len();
         let previous = self.current();
-        self.pressed.retain(|source, _| match source {
-            PointerSource::MDriver => true,
-            PointerSource::Driver(endpoint) => is_alive(*endpoint),
-        });
-        (previous, self.current())
+        self.drivers.retain(|endpoint, _| is_alive(*endpoint));
+        (count != self.drivers.len()).then(|| (previous, self.current()))
     }
 }
 
@@ -69,9 +84,10 @@ mod tests {
         buttons.update(PointerSource::Driver(8), 4);
         assert_eq!(
             buttons.remove_dead_drivers(|endpoint| endpoint == 8),
-            (7, 6)
+            Some((7, 6))
         );
-        assert_eq!(buttons.remove_dead_drivers(|_| false), (6, 2));
+        assert_eq!(buttons.remove_dead_drivers(|_| false), Some((6, 2)));
+        assert_eq!(buttons.remove_dead_drivers(|_| false), None);
         assert_eq!(buttons.update(PointerSource::MDriver, 0), (2, 0));
     }
 }
