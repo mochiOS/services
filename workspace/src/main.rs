@@ -1413,6 +1413,17 @@ impl WorkspaceService {
         // reports a selection or cancellation.
     }
 
+    fn selection_error(&self, sender: u64, request_id: u64, token: [u8; protocol::FILE_PANEL_TOKEN_LEN], stage: &str, status: u64) {
+        let text = format!("{stage} (error {status})");
+        let mut payload = [0; protocol::FILE_PANEL_FINISH_PREFIX_LEN + 192];
+        let finish = protocol::FilePanelFinish { token, status: 1, error: &text };
+        if let Ok(n) = protocol::encode_file_panel_finish(finish, &mut payload) {
+            self.reply(sender, protocol::OP_FILE_PANEL_OPERATION_ERROR, request_id, &payload[..n]);
+        } else {
+            self.reply_status(sender, request_id, -(status as i32), 0);
+        }
+    }
+
     fn file_panel_complete(&mut self, sender: u64, request: protocol::Message<'_>) {
         let Ok(result) = protocol::decode_file_panel_result(request.payload) else {
             self.reply_status(
@@ -1486,14 +1497,14 @@ impl WorkspaceService {
             Err(status) => {
                 // Keep both the requesting application and its picker alive so
                 // the user can correct the selection and try again.
-                self.reply_status(sender, request.request_id, -(status as i32), 0);
+                self.selection_error(sender, request.request_id, result.token, "Cannot validate this location.", status);
                 return;
             }
         };
         let file = if self.pending_file_panels[index].object_reply {
             match self.file_targets.select(&self.posix, &path, self.pending_file_panels[index].mode) {
                 Ok(file) => Some(file),
-                Err(status) => { self.reply_status(sender, request.request_id, -(status as i32), 0); return; }
+                Err((stage, status)) => { self.selection_error(sender, request.request_id, result.token, stage, status); return; }
             }
         } else { None };
         let pending = &mut self.pending_file_panels[index];

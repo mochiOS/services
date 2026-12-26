@@ -11,7 +11,11 @@ use std::{
 use workspace_service::save_transaction::{Backend, Transaction};
 
 type Client = PosixClient<SyscallEndpointTransport>;
-const TAG: u64 = 9 << 60;
+// ProviderObjectIdentify returns negative values for errors. Keep bit 63 clear.
+const TAG: u64 = 1 << 60;
+const SEQUENCE_LIMIT: u64 = 1 << 60;
+const _: () = assert!(TAG & (SEQUENCE_LIMIT - 1) == 0);
+const _: () = assert!(TAG | (SEQUENCE_LIMIT - 1) <= i64::MAX as u64);
 const LIMIT: usize = 256;
 pub const RIGHTS: u64 = mnu_abi::HANDLE_RIGHT_CONTROL
     | mnu_abi::HANDLE_RIGHT_DUPLICATE
@@ -155,18 +159,18 @@ impl Targets {
             ObjectHandleAttachment<u32>,
             Option<ObjectHandleAttachment<u32>>,
         ),
-        u64,
+        (&'static str, u64),
     > {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .and_then(|p| fs::canonicalize(p).ok())
-            .ok_or(13u64)?;
-        let relative = Path::new(path).strip_prefix(&home).map_err(|_| 13u64)?;
+            .ok_or(("Invalid file or folder.", 13u64))?;
+        let relative = Path::new(path).strip_prefix(&home).map_err(|_| ("Select a folder in your home directory.", 13u64))?;
         let name = relative
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
-            .ok_or(22u64)?
+            .ok_or(("Invalid file or folder.", 22u64))?
             .to_owned();
         let root = client
             .open_at(
@@ -175,7 +179,7 @@ impl Targets {
                 0,
                 home.as_os_str().as_encoded_bytes(),
             )
-            .map_err(error::posix_errno)?;
+            .map_err(|e| ("Cannot open the home folder.", error::posix_errno(e)))?;
         let _root = OwnedObjectHandle(root.handle);
         let parent_path = relative
             .parent()
@@ -188,7 +192,7 @@ impl Targets {
                 0,
                 parent_path.as_os_str().as_encoded_bytes(),
             )
-            .map_err(error::posix_errno)?;
+            .map_err(|e| ("Cannot open the selected folder.", error::posix_errno(e)))?;
         let owned = OwnedObjectHandle(parent.handle);
         let flags = p::OPEN_READ | p::OPEN_NOFOLLOW | p::OPEN_NONBLOCK | p::OPEN_BENEATH;
         let opened = if mode == protocol::FILE_PANEL_MODE_SAVE {
@@ -209,11 +213,11 @@ impl Targets {
             } else {
                 client.open_at(OpenAtBase::Directory(parent), flags, 0, &name)
             }
-            .map_err(error::posix_errno)?;
+            .map_err(|e| ("Cannot open the selected file.", error::posix_errno(e)))?;
             let owner = OwnedObjectHandle(file.handle);
-            let metadata = client.fstat(file).map_err(error::posix_errno)?;
+            let metadata = client.fstat(file).map_err(|e| ("Cannot inspect the selected file.", error::posix_errno(e)))?;
             if metadata.mode & 0o170000 != 0o100000 {
-                return Err(13);
+                return Err(("Cannot use this destination.", 13));
             }
             Some((file, owner))
         };
@@ -222,7 +226,7 @@ impl Targets {
                 .as_ref()
                 .is_some_and(|(file, _)| file.rights & mnu_abi::HANDLE_RIGHT_WRITE != 0);
         if !writable {
-            let (file, owner) = opened.ok_or(22u64)?;
+            let (file, owner) = opened.ok_or(("Invalid file or folder.", 22u64))?;
             std::mem::forget(owner);
             return Ok((
                 ObjectHandleAttachment {
@@ -232,23 +236,23 @@ impl Targets {
                 None,
             ));
         }
-        if self.targets.len() >= LIMIT || self.next >= 1 << 60 {
-            return Err(28);
+        if self.targets.len() >= LIMIT || self.next >= SEQUENCE_LIMIT {
+            return Err(("Cannot use this destination.", 28));
         }
         let id = TAG | self.next;
         self.next += 1;
         let native =
-            platform::handle::create_provider_object(self.endpoint.ok_or(11u64)?, id, RIGHTS)
-                .map_err(error::native_errno)?;
+            platform::handle::create_provider_object(self.endpoint.ok_or(("Invalid file or folder.", 11u64))?, id, RIGHTS)
+                .map_err(|e| ("Cannot create the save target.", error::native_errno(e)))?;
         let native_owner = OwnedObjectHandle(native);
         let mode = if let Some((file, _)) = opened.as_ref() {
-            client.fstat(*file).map_err(error::posix_errno)?.mode & 0o777
+            client.fstat(*file).map_err(|e| ("Cannot inspect file access.", error::posix_errno(e)))?.mode & 0o777
         } else {
             match client.stat_at(StatAtBase::Directory(parent), p::STAT_NOFOLLOW, &name) {
                 Ok(status) if status.mode & 0o170000 == 0o100000 => status.mode & 0o777,
                 Err(mochios_posix_client::ClientError::Remote(-2)) => 0o600,
-                Ok(_) => return Err(13),
-                Err(error) => return Err(error::posix_errno(error)),
+                Ok(_) => return Err(("Cannot use this destination.", 13)),
+                Err(error) => return Err(("Cannot inspect the destination.", error::posix_errno(error))),
             }
         };
         let mut target = Target {
@@ -268,7 +272,7 @@ impl Targets {
         };
         let file = match file {
             Ok(file) => file,
-            Err(error) => return Err(error),
+            Err(error) => return Err(("Cannot prepare a temporary file.", error)),
         };
         self.targets.insert(id, target);
         std::mem::forget(native_owner);
@@ -293,7 +297,7 @@ impl Targets {
         let Ok((header, payload)) = mnu_abi::provider::RequestHeader::decode(bytes) else {
             return false;
         };
-        if header.object_id & (15 << 60) != TAG {
+        if header.object_id & !(SEQUENCE_LIMIT - 1) != TAG {
             return false;
         }
         if header.opcode == mnu_abi::provider::OP_RELEASE && payload.is_empty() {
