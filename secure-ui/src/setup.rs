@@ -178,7 +178,7 @@ impl AccountSetup {
                 )
                 .child(
                     Text::styled(
-                        "Review these documents. Device privacy choices are confirmed after account creation.",
+                        "You can use a local account. Automatic reporting is disabled.",
                         TextRole::Caption,
                     )
                     .alignment(TextAlignment::Center)

@@ -306,7 +306,9 @@ pub(crate) fn orchestrate<O: BootstrapOperations>(
     // The desktop is usable before any downloads begin. This is a normal
     // unprivileged Store process in the authenticated session, not a new service
     // or an installer-media job. Failure never prevents login.
-    if !installation_required {
+    // Store access is manual even on Owner images. Never launch stale copies on upgrade.
+    const AUTO_INSTALL_STANDARD_APPS: bool = false;
+    if AUTO_INSTALL_STANDARD_APPS && !installation_required {
         children.standard_applications = operations.spawn_user_session(
             FixedService::StandardApplications, identity, session_id,
         );
@@ -614,22 +616,19 @@ mod tests {
             Event::SpawnUserSession(FixedService::Linux, TEST_IDENTITY),
             Event::Spawn(FixedService::Network),
             Event::Spawn(FixedService::Update),
-            Event::SpawnUserSession(FixedService::StandardApplications, TEST_IDENTITY),
             Event::WaitDiscovery,
             Event::WaitNetwork,
         ]
     }
 
     #[test]
-    fn standard_applications_start_after_desktop_and_never_block_login() {
+    fn standard_applications_never_start_automatically() {
         let mut operations = FakeOperations::new(Failure::Spawn(FixedService::StandardApplications));
         let result = orchestrate(&mut operations);
         assert_eq!(result.reason, StopReason::Running);
         assert_eq!(result.children.standard_applications, None);
-        let desktop = operations.events.iter().position(|event| *event == Event::NotifyMbootStage(MbootStage::Desktop)).unwrap();
-        let worker = operations.events.iter().position(|event|
-            *event == Event::SpawnUserSession(FixedService::StandardApplications, TEST_IDENTITY)).unwrap();
-        assert!(desktop < worker);
+        assert!(!operations.events.iter().any(|event| matches!(event,
+            Event::SpawnUserSession(FixedService::StandardApplications, _))));
 
         let mut media = FakeOperations::first_boot();
         assert_eq!(orchestrate(&mut media).children.standard_applications, None);

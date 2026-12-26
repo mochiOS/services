@@ -117,6 +117,9 @@ fn consent_stamp(record: &ConsentRecord, category: DataCategory) -> Option<Value
 }
 
 fn current_stamp(category: DataCategory) -> Option<Value> {
+    // Keep the OS manifest poll alive. The normal revoked-consent path
+    // discards pending reports and never constructs a device identifier.
+    if !mochios_device_consent::REPORTING_ENABLED { return None; }
     consent_stamp(&ConsentStore::system().load().ok()?, category)
 }
 
@@ -641,6 +644,7 @@ impl Agent {
     }
 
     fn flush<T: Transport>(&mut self, transport: &mut T, now_utc: u64) {
+        if !mochios_device_consent::REPORTING_ENABLED { return; }
         let Ok(paths) = queue_files(Path::new(QUEUE_ROOT)) else { return; };
         for path in paths {
             if path.with_extension("rejected").exists()
@@ -735,6 +739,13 @@ mod tests {
             consent.set_permission(category, false, category.policy_version(), 4);
         }
         consent
+    }
+
+    #[test]
+    fn suspended_reporting_never_issues_a_stamp() {
+        for category in DataCategory::ALL {
+            assert!(current_stamp(category).is_none());
+        }
     }
 
     #[test]

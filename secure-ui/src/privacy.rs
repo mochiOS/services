@@ -35,6 +35,9 @@ impl Draft {
         }
     }
     fn advance(&mut self, docs: &Documents, now: u64) -> Result<(), &'static str> {
+        self.advance_with_policy(docs, now, mochios_device_consent::REPORTING_ENABLED)
+    }
+    fn advance_with_policy(&mut self, docs: &Documents, now: u64, reporting: bool) -> Result<(), &'static str> {
         if now < 1_577_836_800 {
             return Err("Set the correct date and time before saving privacy choices.");
         }
@@ -60,7 +63,15 @@ impl Draft {
             }
             _ => return Err("Privacy choices are already complete."),
         }
-        self.page += 1;
+        if self.page == 2 && !reporting {
+            for category in DataCategory::ALL {
+                self.record.set_permission(category, false, category.policy_version(), now);
+            }
+            self.choices = [Some(false); 3];
+            self.page = 6;
+        } else {
+            self.page += 1;
+        }
         Ok(())
     }
 }
@@ -135,6 +146,7 @@ impl PrivacySetup {
                     }
                     body
                 }
+                _ if !mochios_device_consent::REPORTING_ENABLED => "Usage statistics and automatic reporting are disabled.".into(),
                 _ => DataCategory::ALL
                     .into_iter()
                     .map(|c| {
@@ -198,7 +210,7 @@ impl PrivacySetup {
             let details = self.details.clone();
             let finished = self.finished.clone();
             let enabled = !(3..=5).contains(&page) || draft.choices[page - 3].is_some();
-            content = content.child(Button::new(match page {0 => "Agree and Continue", 1 | 2 => "Confirm and Continue", 6 => "Save Choices", _ => "Continue"}).style(ButtonStyle::Accent).size(ButtonSize::Large).enabled(enabled).on_click(move || {
+            content = content.child(Button::new(match page {0 => "Continue", 1 | 2 => "Confirm and Continue", 6 => "Finish", _ => "Continue"}).style(ButtonStyle::Accent).size(ButtonSize::Large).enabled(enabled).on_click(move || {
                 let Ok(docs) = documents.as_ref() else { return; };
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|v| v.as_secs()).unwrap_or(0);
                 let mut draft = state.get();
@@ -217,7 +229,9 @@ impl PrivacySetup {
                 content = content.child(Button::new("Back").style(ButtonStyle::Ghost).on_click(
                     move || {
                         let mut d = state.get();
-                        d.page -= 1;
+                        d.page = if d.page == 6 && !mochios_device_consent::REPORTING_ENABLED {
+                            2
+                        } else { d.page - 1 };
                         state.set(d);
                         details.set(false);
                     },
@@ -246,17 +260,29 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn disabled_setup_skips_all_reporting_even_with_previous_grants() {
+        let docs = docs();
+        let mut d = Draft::new(ConsentRecord::default());
+        for c in DataCategory::ALL {
+            d.record.set_permission(c, true, c.policy_version(), 1_800_000_000);
+        }
+        for _ in 0..3 { d.advance(&docs, 1_800_000_001).unwrap(); }
+        assert_eq!(d.page, 6);
+        assert!(d.record.complete());
+        for c in DataCategory::ALL { assert!(!d.record.permission(c).unwrap().agreed()); }
+    }
+    #[test]
     fn selecting_a_choice_does_not_commit_or_advance() {
         let mut d = Draft::new(ConsentRecord::default());
         let docs = docs();
         for _ in 0..3 {
-            d.advance(&docs, 1_800_000_000).unwrap();
+            d.advance_with_policy(&docs, 1_800_000_000, true).unwrap();
         }
-        assert!(d.advance(&docs, 1_800_000_000).is_err());
+        assert!(d.advance_with_policy(&docs, 1_800_000_000, true).is_err());
         d.choices[0] = Some(true);
         assert_eq!(d.page, 3);
         assert!(d.record.usage_diagnostics.is_none());
-        d.advance(&docs, 1_800_000_000).unwrap();
+        d.advance_with_policy(&docs, 1_800_000_000, true).unwrap();
         assert!(
             d.record
                 .permission(DataCategory::UsageDiagnostics)
@@ -270,11 +296,11 @@ mod tests {
         let docs = docs();
         let mut d = Draft::new(ConsentRecord::default());
         for _ in 0..3 {
-            d.advance(&docs, 1_800_000_000).unwrap();
+            d.advance_with_policy(&docs, 1_800_000_000, true).unwrap();
         }
         for (i, value) in [true, false, false].into_iter().enumerate() {
             d.choices[i] = Some(value);
-            d.advance(&docs, 1_800_000_000).unwrap();
+            d.advance_with_policy(&docs, 1_800_000_000, true).unwrap();
         }
         assert!(docs.legal_matches(&d.record));
         assert!(d.record.complete());
@@ -288,7 +314,7 @@ mod tests {
         );
         d.page = 3;
         d.choices[0] = Some(false);
-        d.advance(&docs, 1_800_000_001).unwrap();
+        d.advance_with_policy(&docs, 1_800_000_001, true).unwrap();
         assert!(
             !d.record
                 .allows(DataCategory::UsageDiagnostics, "placeholder-2")
@@ -305,11 +331,11 @@ mod tests {
         let docs = docs();
         let mut initial = Draft::new(ConsentRecord::default());
         for _ in 0..3 {
-            initial.advance(&docs, 1_800_000_000).unwrap();
+            initial.advance_with_policy(&docs, 1_800_000_000, true).unwrap();
         }
         for i in 0..3 {
             initial.choices[i] = Some(true);
-            initial.advance(&docs, 1_800_000_000).unwrap();
+            initial.advance_with_policy(&docs, 1_800_000_000, true).unwrap();
         }
         let before = initial
             .record
@@ -318,10 +344,10 @@ mod tests {
             .revision;
         let mut changed = Draft::new(initial.record);
         for _ in 0..3 {
-            changed.advance(&docs, 1_800_000_000).unwrap();
+            changed.advance_with_policy(&docs, 1_800_000_000, true).unwrap();
         }
         changed.choices[0] = Some(false);
-        changed.advance(&docs, 1_800_000_000).unwrap();
+        changed.advance_with_policy(&docs, 1_800_000_000, true).unwrap();
         assert!(
             changed
                 .record
