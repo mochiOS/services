@@ -218,48 +218,40 @@ impl App for ExecutionPromptApp {
         let administrator = Rc::clone(&question);
         Box::new(ProtectedContent {
             question,
-            inner: Box::new(
-                ZStack::new()
-                    .alignment(ZStackAlignment::Center)
-                    .child(
-                        Rectangle::new()
-                            .color(RectangleColor::Custom(Theme::current().shell.scrim)),
-                    )
-                    .child(self.question.presentation.content(
-                        move |correlation, choice| {
-                            if choice != Choice::Deny && !proposal.armed.load(Ordering::Acquire) {
-                                return;
-                            }
-                            match proposal
-                                .broker
-                                .command(correlation, wire::Action::Decide(choice))
-                            {
-                                Ok(()) => viewkit::request_exit(),
-                                Err(reason) if retryable(reason) => {}
-                                Err(_) => viewkit::request_exit(),
-                            }
-                        },
-                        move |bytes| {
-                            if !administrator.armed.load(Ordering::Acquire) {
+            inner: self.question.presentation.content(
+                move |correlation, choice| {
+                    if choice != Choice::Deny && !proposal.armed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match proposal
+                        .broker
+                        .command(correlation, wire::Action::Decide(choice))
+                    {
+                        Ok(()) => viewkit::request_exit(),
+                        Err(reason) if retryable(reason) => {}
+                        Err(_) => viewkit::request_exit(),
+                    }
+                },
+                move |bytes| {
+                    if !administrator.armed.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    let mut reply = [0; 8];
+                    match administrator.broker.call(bytes, &mut reply) {
+                        Ok(8) => {
+                            let status = u64::from_le_bytes(reply);
+                            if status == 11 {
                                 return false;
                             }
-                            let mut reply = [0; 8];
-                            match administrator.broker.call(bytes, &mut reply) {
-                                Ok(8) => {
-                                    let status = u64::from_le_bytes(reply);
-                                    if status == 11 {
-                                        return false;
-                                    }
-                                    viewkit::request_exit();
-                                    true
-                                }
-                                _ => {
-                                    viewkit::request_exit();
-                                    true
-                                }
-                            }
-                        },
-                    )),
+                            viewkit::request_exit();
+                            true
+                        }
+                        _ => {
+                            viewkit::request_exit();
+                            true
+                        }
+                    }
+                },
             ),
         })
     }

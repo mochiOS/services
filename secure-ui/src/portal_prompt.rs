@@ -141,14 +141,8 @@ impl App for PortalPromptApp {
                                     .width(132.0),
                             ),
                     ),
-            )
-            .frame(520.0, 330.0);
-        Box::new(
-            ZStack::new()
-                .alignment(ZStackAlignment::Center)
-                .child(Rectangle::new().color(RectangleColor::Custom(Theme::current().shell.scrim)))
-                .child(prompt),
-        )
+            );
+        Box::new(prompt)
     }
 }
 

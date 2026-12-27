@@ -51,41 +51,32 @@ impl App for NetworkPromptApp {
             .cloned()
             .unwrap_or_else(|| "This application".to_owned());
         Box::new(
-            ZStack::new()
-                .alignment(ZStackAlignment::Center)
-                .child(
-                    Rectangle::new()
-                        .color(RectangleColor::Custom(Theme::current().shell.scrim)),
-                )
-                .child(
-                    Dialog::new()
-                        .accessibility_label("Network access permission")
-                        .content(
-                            VStack::new()
-                                .alignment(StackAlignment::Center)
-                                .distribution(StackDistribution::Center)
-                                .gap(StackGap::Large)
-                                .child(Icon::new(IconName::ExternalLink).size(44.0))
-                                .child(Text::styled(
-                                    format!("Allow {application} to access the network?"),
-                                    TextRole::TitleMedium,
-                                )
-                                    .alignment(TextAlignment::Center))
-                                .child(Text::styled(
-                                    "The application can connect to public Internet services. Access to this device and private local networks remains blocked.",
-                                    TextRole::Body,
-                                )
-                                    .alignment(TextAlignment::Center)
-                                    .tone(TextTone::Secondary))
-                                .child(HStack::new()
-                                    .alignment(StackAlignment::Center)
-                                    .distribution(StackDistribution::Center)
-                                    .gap(StackGap::Medium)
-                                    .child(Button::new("Don't Allow").style(ButtonStyle::Standard).size(ButtonSize::Medium).on_click(|| finish(false)).width(132.0))
-                                    .child(Button::new("Allow").style(ButtonStyle::Accent).size(ButtonSize::Medium).on_click(|| finish(true)).width(132.0)))
+            Dialog::new()
+                .accessibility_label("Network access permission")
+                .content(
+                    VStack::new()
+                        .alignment(StackAlignment::Center)
+                        .distribution(StackDistribution::Center)
+                        .gap(StackGap::Large)
+                        .child(Icon::new(IconName::ExternalLink).size(44.0))
+                        .child(Text::styled(
+                            format!("Allow {application} to access the network?"),
+                            TextRole::TitleMedium,
                         )
-                        .frame(520.0, 330.0)
-                )
+                            .alignment(TextAlignment::Center))
+                        .child(Text::styled(
+                            "The application can connect to public Internet services. Access to this device and private local networks remains blocked.",
+                            TextRole::Body,
+                        )
+                            .alignment(TextAlignment::Center)
+                            .tone(TextTone::Secondary))
+                        .child(HStack::new()
+                            .alignment(StackAlignment::Center)
+                            .distribution(StackDistribution::Center)
+                            .gap(StackGap::Medium)
+                            .child(Button::new("Don't Allow").style(ButtonStyle::Standard).size(ButtonSize::Medium).on_click(|| finish(false)).width(132.0))
+                            .child(Button::new("Allow").style(ButtonStyle::Accent).size(ButtonSize::Medium).on_click(|| finish(true)).width(132.0)))
+                ),
         )
     }
 }
