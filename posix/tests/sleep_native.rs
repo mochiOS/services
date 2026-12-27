@@ -44,12 +44,15 @@ mod task {
     pub struct ThreadQueue;
     impl ThreadQueue{pub const MAX_THREADS:usize=2;}
     pub fn current_thread_id()->Option<ThreadId>{crate::CURRENT.get()}
-    pub fn sleep_thread(tid:ThreadId){
+    pub fn sleep_thread_unless_woken(tid:ThreadId)->bool{
         assert!(crate::CRITICAL.get());crate::SLEPT.with_borrow_mut(|items|items.push(tid));
+        true
     }
     pub fn yield_now(){
-        assert!(!crate::CRITICAL.get());crate::YIELDS.set(crate::YIELDS.get()+1);
+        crate::YIELDS.set(crate::YIELDS.get()+1);
         crate::NOW.set(crate::NOW.get().saturating_add(1));
+        // A tick can resume the caller early. Deliver due wakeups before resuming.
+        crate::syscall::time::wake_due_sleepers(crate::NOW.get());
     }
     pub fn wake_registered_waiter(tid:ThreadId){crate::WOKEN.with_borrow_mut(|items|items.push(tid));}
 }
@@ -109,9 +112,9 @@ fn main(){
 
     reset();
     assert_eq!(sleep(6),0);assert_eq!(NOW.get(),12);assert_eq!(YIELDS.get(),2);
-    SLEPT.with_borrow(|items|assert_eq!(items,&[7]));
-    syscall::time::wake_due_sleepers(11);
-    WOKEN.with_borrow(|items|assert!(items.is_empty()));
+    SLEPT.with_borrow(|items|assert_eq!(items,&[7,7]));
+    assert!(!CRITICAL.get());
+    WOKEN.with_borrow(|items|assert_eq!(items,&[7]));
     syscall::time::wake_due_sleepers(12);
     WOKEN.with_borrow(|items|assert_eq!(items,&[7]));
 
