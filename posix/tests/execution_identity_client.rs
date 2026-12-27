@@ -1,5 +1,5 @@
 use mnu_abi::status::Error;
-pub use mnu_abi::{ClockInstant, ExecutionIdentity, ProcessExecutionUsage, SyscallNumber};
+pub use mnu_abi::{ClockInstant, ExecutionIdentity, ProcessExecutionUsage, ProcessImageInfo, ProcessMemoryUsage, SyscallNumber};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SysError(i64);
@@ -144,9 +144,11 @@ fn self_identification_callers_do_not_request_kernel_credentials() {
         .unwrap();
     assert!(!current.contains("thread_security_context"));
     assert!(current.contains("syscall::execution::identity()"));
+    let grant = include_str!("../../capability/src/dynamic_grant.rs");
+    assert!(!grant.contains("current_security_context()"));
+    assert!(grant.contains("crate::consent_peer::capture(endpoint)"));
     for source in [
         include_str!("../src/main.rs"),
-        include_str!("../../capability/src/dynamic_grant.rs"),
         include_str!("../../../binaries/coreutils/src/bin/test_desktop.rs"),
     ] {
         assert!(!source.contains("current_security_context()"));

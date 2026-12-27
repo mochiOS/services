@@ -50,12 +50,12 @@ fn session_launcher_registers_credentials_before_resume_without_legacy_creation(
         .split("fn append_posix_handle(")
         .next()
         .unwrap();
-    assert!(native.contains("NativeProcess::create_with_rollback"));
+    assert!(native.contains("NativeProcess::create_from"));
     let compact: String = native
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect();
-    assert!(compact.contains("client.register_spawned_child"));
+    assert!(compact.contains("client.register_spawned_child_in_domain"));
     assert!(native.contains("identity.uid"));
     assert!(native.contains("identity.gid"));
     assert!(native.contains("retain_failed_launch(process, endpoint)"));
@@ -64,11 +64,11 @@ fn session_launcher_registers_credentials_before_resume_without_legacy_creation(
         .filter(|character| !character.is_whitespace())
         .collect();
     assert!(launcher_compact.contains("pending.client.abort_launched_child"));
-    assert!(native.contains("close(image.handle)"));
+    assert!(native.contains("create_native_process(spec.path, label, spec.execution_class, arguments)"));
     let runtime = include_str!("../../service-manager/src/bootstrap.rs");
     assert!(!runtime.contains("ActiveSession::from_launch_threads"));
     assert!(runtime.contains("session_processes.insert(id, process)"));
-    assert!(runtime.contains("self.wait_ready(ReadyService::Binder, process.watch_target())"));
+    assert!(runtime.contains("self.wait_ready_result(ReadyService::Binder, process.watch_target())"));
 }
 
 #[test]

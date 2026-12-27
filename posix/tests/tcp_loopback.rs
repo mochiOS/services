@@ -96,24 +96,33 @@ mod backend {
     fn short_writes_backpressure_and_draining_window_update_resume_the_sender() {
         let mut b = Transport::new();
         let (_, client, accepted) = pair(&mut b);
-        let first = vec![1; BUFFER + 17];
-        assert_eq!(b.send(client, &first), Ok(BUFFER));
+        let first = vec![1; SEND_BUFFER + 17];
+        assert_eq!(b.send(client, &first), Ok(SEND_BUFFER));
         assert_eq!(b.send(client, b"x"), Err(-11));
         assert!(!b.status(client).unwrap().writable);
         advance(&mut b);
         assert!(b.status(accepted).unwrap().readable);
-        assert_eq!(b.send(client, &vec![2; BUFFER]), Ok(BUFFER));
+        // Fill the remainder of the peer's window before queuing a second payload.
+        let mut remaining = RECEIVE_BUFFER - SEND_BUFFER;
+        while remaining > 0 {
+            let chunk = remaining.min(SEND_BUFFER);
+            assert_eq!(b.send(client, &vec![1; chunk]), Ok(chunk));
+            advance(&mut b);
+            remaining -= chunk;
+        }
+        assert_eq!(b.send(client, &vec![2; SEND_BUFFER]), Ok(SEND_BUFFER));
         advance(&mut b);
         assert!(!b.status(client).unwrap().writable);
-        let mut out = vec![0; BUFFER];
-        assert_eq!(b.receive(accepted, true, &mut out), Ok(BUFFER));
+        let mut out = vec![0; RECEIVE_BUFFER];
+        assert_eq!(b.receive(accepted, true, &mut out), Ok(RECEIVE_BUFFER));
         assert!(out.iter().all(|byte| *byte == 1));
         advance(&mut b);
         assert!(!b.status(client).unwrap().writable);
-        assert_eq!(b.receive(accepted, false, &mut out), Ok(BUFFER));
+        assert_eq!(b.receive(accepted, false, &mut out), Ok(RECEIVE_BUFFER));
         advance(&mut b);
         assert!(b.status(client).unwrap().writable);
-        assert_eq!(b.receive(accepted, false, &mut out), Ok(BUFFER));
+        out.truncate(SEND_BUFFER);
+        assert_eq!(b.receive(accepted, false, &mut out), Ok(SEND_BUFFER));
         assert!(out.iter().all(|byte| *byte == 2));
     }
 
@@ -143,7 +152,7 @@ mod backend {
         let (_, client, accepted) = pair(&mut b);
         b.shutdown(accepted, true, false).unwrap();
         for _ in 0..3 {
-            assert_eq!(b.send(client, &vec![7; BUFFER]), Ok(BUFFER));
+            assert_eq!(b.send(client, &vec![7; SEND_BUFFER]), Ok(SEND_BUFFER));
             advance(&mut b);
             assert!(b.status(client).unwrap().writable);
             let mut out = [0; 8];

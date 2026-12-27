@@ -34,6 +34,7 @@ thread_local! {
 mod package_index {
     use super::*;
     pub(crate) struct PackageIndex {
+        pub(crate) by_package: std::collections::BTreeMap<String, ()>,
         pub(crate) duplicate: bool,
         pub(crate) generation: u64,
     }
@@ -45,6 +46,7 @@ mod package_index {
             return Err(error);
         }
         Ok(PackageIndex {
+            by_package: Default::default(),
             duplicate: DUPLICATE.get(),
             generation: 2,
         })
@@ -133,6 +135,7 @@ fn publishes_the_new_index_and_policy_only_after_both_reads_succeed() {
         DUPLICATE.set(duplicate);
         let mut state = state::CapabilityServiceState {
             package_index: package_index::PackageIndex {
+                by_package: Default::default(),
                 duplicate: false,
                 generation: 1,
             },
@@ -189,6 +192,7 @@ fn policy_generation_exhaustion_cannot_publish_a_new_policy_with_an_old_consent_
     DUPLICATE.set(false);
     let mut state = state::CapabilityServiceState {
         package_index: package_index::PackageIndex {
+            by_package: Default::default(),
             duplicate: false,
             generation: 1,
         },

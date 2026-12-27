@@ -201,11 +201,12 @@ fn actual_libc_generator_updates_every_matching_sync_size_branch() {
     assert!(output.contains("{ 4 } else { 32 }"));
     assert!(output.contains("{ 8 } else { 4 }"));
     assert!(output.contains("{ 8 } else { 12 }"));
-    assert_eq!(
-        output
-            .matches("#[cfg(not(target_os = \"mochios\"))]")
-            .count(),
-        36
-    ); // Eight structures, three initializers, three scalar types, 22 socket declarations.
+    // Check the synchronization declarations themselves. Unrelated additions
+    // to socket and terminal bindings must not affect this assertion.
+    for ty in ["pthread_mutex_t", "pthread_cond_t", "pthread_rwlock_t"] {
+        let declaration = format!("pub struct {ty} {{");
+        let (before, _) = output.split_once(&declaration).expect("missing pthread declaration");
+        assert!(before.trim_end().ends_with("#[cfg(not(target_os = \"mochios\"))]"), "{ty}");
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }

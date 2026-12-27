@@ -25,9 +25,16 @@ unsafe extern "C" {
 }
 pub mod syscall {
     pub use mnu_abi::SyscallNumber;
+    // This support module is also compiled by standalone Linux probes.
+    unsafe extern "C" {
+        fn munmap(address: *mut super::c_void, length: usize) -> super::c_int;
+        fn mprotect(address: *mut super::c_void, length: usize, flags: super::c_int) -> super::c_int;
+    }
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
     pub fn raw_syscall2(number: SyscallNumber, address: u64, length: u64) -> Result<u64, i32> {
         assert_eq!(number, SyscallNumber::MemoryUnmap);
-        if unsafe { libc::munmap(address as *mut _, length as usize) } != 0 {
+        if unsafe { munmap(address as *mut _, length as usize) } != 0 {
             return Err(14);
         }
         Ok(0)
@@ -49,13 +56,13 @@ pub mod syscall {
                 length == mnu_abi::MEMORY_ACCESS_READ
                     || length == mnu_abi::MEMORY_ACCESS_READ | mnu_abi::MEMORY_ACCESS_WRITE
             );
-            let flags = libc::PROT_READ
+            let flags = PROT_READ
                 | if length & mnu_abi::MEMORY_ACCESS_WRITE != 0 {
-                    libc::PROT_WRITE
+                    PROT_WRITE
                 } else {
                     0
                 };
-            if unsafe { libc::mprotect(destination as *mut _, source as usize, flags) } != 0 {
+            if unsafe { mprotect(destination as *mut _, source as usize, flags) } != 0 {
                 return Err(14);
             }
             return Ok(0);

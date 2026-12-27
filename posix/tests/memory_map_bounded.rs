@@ -31,6 +31,9 @@ fn fixed_native_request_roundtrips_and_rejects_extensions() {
 
 type SysResult<T> = Result<T, i32>;
 use mnu_abi::SyscallNumber;
+fn call0(_: SyscallNumber) -> SysResult<u64> {
+    panic!("unexpected syscall without arguments")
+}
 fn call2(number: SyscallNumber, pointer: u64, length: u64) -> SysResult<u64> {
     assert_eq!(number, SyscallNumber::MemoryMapBounded);
     assert_eq!(length, 64);

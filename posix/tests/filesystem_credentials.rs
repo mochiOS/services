@@ -24,7 +24,9 @@ fn credential_envelope_is_bounded_and_rejects_truncation() {
     let groups = [3u32; protocol::MAX_SUPPLEMENTARY_GROUPS];
     let length =
         protocol::encode_credentials_payload(0, 0, &groups, &[], &mut encoded).unwrap();
-    assert_eq!(length, protocol::CREDENTIALS_MAX_LEN);
+    // The optional namespace policy is absent from a plain credential envelope.
+    assert_eq!(length, protocol::CREDENTIALS_HEADER_LEN + std::mem::size_of_val(&groups));
+    assert!(length <= protocol::CREDENTIALS_MAX_LEN);
     assert_eq!(
         protocol::decode_credentials_payload(&encoded[..length - 1]),
         Err(protocol::ProtocolError::InvalidLength)

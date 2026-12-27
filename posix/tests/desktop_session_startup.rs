@@ -7,6 +7,7 @@ fn presenters_and_dictionary_start_only_after_authenticated_session_publication(
     let mut program = probe::program();
     program.push_str(r#"
 use std::cell::{Cell,RefCell};
+macro_rules! boot_status {($($args:tt)*)=>{let _=format_args!($($args)*);};}
 #[macro_export] macro_rules! logln {($($args:tt)*)=>{let _=format_args!($($args)*);};}
 mod platform {pub use crate::logln;}
 thread_local! {

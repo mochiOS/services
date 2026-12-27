@@ -295,6 +295,7 @@ fn process_entry_identity_is_literal_userspace_data_before_any_runtime_patch() {
                 identity,
                 lifecycle: &[],
                 tls: &[],
+                loaded_objects: &[],
                 indirect: &[],
             },
             &mut output,
@@ -340,6 +341,7 @@ fn process_entry_identity_is_literal_userspace_data_before_any_runtime_patch() {
                     identity,
                     lifecycle: &[],
                     tls: &[],
+                    loaded_objects: &[],
                     indirect: &[],
                 },
                 &mut output

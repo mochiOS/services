@@ -156,7 +156,8 @@ pub mod ipc{{pub use crate::abi::IpcObjectHandles;}}
 pub mod handle{{pub fn close(handle:u32)->Result<(),i32>{{super::CLOSED.with_borrow_mut(|v|v.push(handle));Ok(())}}}}
 struct RuntimeFilesystem;
 impl RuntimeFilesystem{{
- fn credential_payload(uid:u32,gid:u32,groups:&[u32],path:&[u8])->Result<Vec<u8>,i32>{{
+ fn credential_payload(&self,uid:u32,gid:u32,groups:&[u32],flags:u32,path:&[u8])->Result<Vec<u8>,i32>{{
+  assert_eq!(flags,0);
   assert_eq!((uid,gid),(0,0));assert!(groups.is_empty());
   let mut bytes=vec![0;wire::CREDENTIALS_MAX_LEN+path.len()];
   let length=wire::encode_credentials_payload(uid,gid,groups,path,&mut bytes).unwrap();bytes.truncate(length);Ok(bytes)

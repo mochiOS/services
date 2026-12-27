@@ -165,11 +165,11 @@ fn native_inspection_authenticates_handle_and_never_retains_query_reference() {
     assert!(inspection.contains("platform::process::handle_status(process.handle)"));
     assert!(inspection.contains("process_id: status.process_id"));
     let start = source
-        .find("if header.opcode == protocol::OP_PROCESS_SESSION_INFO")
+        .find("if matches!(header.opcode, protocol::OP_PROCESS_SESSION_INFO | protocol::OP_PRESENTATION_IMAGES)")
         .unwrap();
     let end = start
         + source[start..]
-            .find("if header.opcode == protocol::OP_PROCESS_INITIALIZE")
+            .find("if header.opcode == protocol::OP_NETWORK_ENDPOINT_GET")
             .unwrap();
     let dispatch = &source[start..end];
     assert!(dispatch.contains("payload.is_empty()"));

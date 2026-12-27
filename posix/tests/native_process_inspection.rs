@@ -1,8 +1,11 @@
 // 表示名の依存先だけを読み込み、アプリ本体と同じレコード復号処理を検査する。
 extern crate self as appcore;
 
-#[path = "../../../tools/devkit/crates/appcore/src/localization.rs"]
-pub mod localization;
+#[path = "../../../tools/devkit/crates/appcore/src"]
+mod appcore_sources {
+    pub mod localization;
+}
+pub use appcore_sources::localization;
 
 #[path = "../../../applications/system-monitor/src/processes.rs"]
 mod monitor;

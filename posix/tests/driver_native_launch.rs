@@ -66,12 +66,15 @@ fn driver_launch_has_no_path_syscall_or_security_identity_argument_fallback() {
     assert!(!source.contains("security.identity"));
     assert!(source.contains("ExecutionClass::Unprivileged"));
     assert!(source.contains(".find(|part| part.ends_with(\".driver\"))"));
-    assert!(source.contains("launch_arguments::encode_native_launch"));
+    let launch = include_str!("../../../user/crates/posix-client/src/native_launch.rs");
+    assert!(launch.contains("launch_arguments::collect_arguments"));
+    assert!(launch.contains("wire::encode("));
     assert!(source.contains("process_creation::create_with_rollback"));
-    assert!(source.contains("platform::process::create_stopped(image.handle, &metadata)"));
+    assert!(source.contains("mochios_posix_client::native_launch::create_stopped("));
     assert!(source.contains("register_spawned_child"));
     assert!(source.contains("CONTROL_HANDLE_KEY"));
-    assert!(source.contains("close(image.handle)"));
+    assert!(source.contains("rollback(DriverProcess { handle })"));
+    assert!(!source.contains("platform::process::create_stopped("));
 }
 
 #[test]

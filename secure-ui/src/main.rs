@@ -1,5 +1,4 @@
 #[cfg(mochios_presentation_probe_307)]
-#[path = "../../posix/tests/native_presentation_ui_307.rs"]
 mod presentation_probe;
 
 fn main() -> Result<(), viewkit::ViewKitError> {

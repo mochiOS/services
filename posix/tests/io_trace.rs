@@ -30,12 +30,26 @@ fn monotonic_nanoseconds() -> Result<u64, c_int> {
     Ok(NOW.fetch_add(10, Ordering::Relaxed))
 }
 mod syscall {
-    #[derive(Debug, PartialEq)]
-    pub enum SyscallNumber {
-        DebugWrite,
+    use mochi_user_syscall::RawSyscallResult;
+    pub use mochi_user_syscall::SyscallNumber;
+
+    pub fn raw_syscall2(number: SyscallNumber, source: u64, length: u64) -> RawSyscallResult {
+        match number {
+            SyscallNumber::DebugWrite => RawSyscallResult::new(
+                mochi_user_syscall::NativeError::AccessDenied.into_raw(),
+            ),
+            SyscallNumber::FindProcessByName => {
+                let name = unsafe { std::slice::from_raw_parts(source as *const u8, length as usize) };
+                assert_eq!(name, b"logger.service");
+                RawSyscallResult::new(42)
+            }
+            _ => panic!("unexpected diagnostic operation"),
+        }
     }
-    pub fn raw_syscall2(number: SyscallNumber, source: u64, length: u64) -> u64 {
-        assert_eq!(number, SyscallNumber::DebugWrite);
+
+    pub fn raw_syscall3(number: SyscallNumber, endpoint: u64, source: u64, length: u64) -> RawSyscallResult {
+        assert!(matches!(number, SyscallNumber::IpcSend));
+        assert_eq!(endpoint, 42);
         assert!(length <= 256);
         let bytes = unsafe { std::slice::from_raw_parts(source as *const u8, length as usize) };
         let mut log = super::LOG.lock().unwrap();
@@ -43,7 +57,7 @@ mod syscall {
         let start = log.1;
         log.0[start..end].copy_from_slice(bytes);
         log.1 = end;
-        length
+        RawSyscallResult::new(length)
     }
 }
 

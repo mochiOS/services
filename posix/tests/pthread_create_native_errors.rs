@@ -104,7 +104,7 @@ mod syscall {
     program.push_str(probe::between(
         include_str!("../../../user/crates/syscall/src/lib.rs"),
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct RawSyscallResult",
-        "#[inline(always)]",
+        "pub use arch::",
     ));
     program.push_str(
         r#"

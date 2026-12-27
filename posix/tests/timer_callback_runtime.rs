@@ -12,6 +12,8 @@ use std::{
 };
 #[path = "../../../user/crates/newlib-runtime/src/pthread_attr.rs"]
 mod attr_api;
+#[path = "../../../user/crates/newlib-runtime/src/thread_stack_info.rs"]
+mod thread_stack_info;
 #[path = "../../../user/crates/newlib-runtime/src/timer_callbacks.rs"]
 mod implementation;
 #[path = "../../../user/crates/newlib-runtime/src/user_copy.rs"]

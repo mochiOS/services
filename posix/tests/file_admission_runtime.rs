@@ -2,7 +2,7 @@
 fn openat_captures_directory_authority_and_tracks_it_before_reopening_callbacks() {
     let runtime = include_str!("../../../user/crates/newlib-runtime/src/lib.rs");
     let exported = runtime
-        .split("pub extern \"C\" fn openat(")
+        .split("pub unsafe extern \"C\" fn openat(")
         .nth(1)
         .unwrap()
         .split("#[unsafe(no_mangle)]")
@@ -18,7 +18,7 @@ fn openat_captures_directory_authority_and_tracks_it_before_reopening_callbacks(
     let slot = mutation.split("fn open_in_slot(").nth(1).unwrap();
     assert!(
         slot.find("let native = delivery(control)").unwrap()
-            < slot.find("rename_posix_base(dirfd, path)").unwrap()
+            < slot.find("rename_posix_base(dirfd, &snapshot[..length])").unwrap()
     );
     assert!(slot.find("prepare_open_at(base,").unwrap() < slot.find("drop(native)").unwrap());
     assert!(slot.find("_directory: directory").unwrap() < slot.find("activate()").unwrap());
@@ -26,7 +26,7 @@ fn openat_captures_directory_authority_and_tracks_it_before_reopening_callbacks(
     assert_eq!(slot.matches("path_io::capture(path,").count(), 1);
     assert!(
         slot.find("path_io::capture(path,").unwrap()
-            < slot.find("rename_posix_base(dirfd, path)").unwrap()
+            < slot.find("rename_posix_base(dirfd, &snapshot[..length])").unwrap()
     );
 }
 
@@ -82,14 +82,14 @@ fn spawn_actions_use_the_live_child_table_and_the_same_queued_open_owner() {
     assert!(actions.contains("state().fds.close_for_spawn"));
     assert!(actions.contains("file_mutation::open_for_spawn("));
     let child = runtime
-        .split("pub extern \"C\" fn _posix_spawn(")
+        .split("fn spawn_with_resources_target(")
         .nth(1)
         .unwrap()
         .split("#[unsafe(no_mangle)]")
         .next()
         .unwrap();
     assert!(
-        child.find("state().fds = desired_fds").unwrap()
+        child.find(".child_writer()").unwrap()
             < child.find("apply_spawn_file_actions(").unwrap()
     );
     assert!(child.contains("execve_with_launch_context("));

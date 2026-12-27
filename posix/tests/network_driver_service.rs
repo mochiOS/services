@@ -24,6 +24,9 @@ pub mod logger {
     }
 }
 pub mod thread {
+    pub fn sleep_milliseconds(_: u64) -> Result<(), mochi_user_syscall::SysError> {
+        panic!("unexpected idle sleep instead of a device reply")
+    }
     pub fn yield_now() {
         panic!("unexpected idle loop instead of a device reply")
     }

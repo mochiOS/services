@@ -34,7 +34,14 @@ fn program() -> String {
     program.push_str(
         "const ENOTSUP:c_int=134;\n#[repr(C)] pub struct SchedParam {sched_priority:c_int}\n",
     );
-    program.push_str("mod mnu_abi {#[derive(Debug,PartialEq)] pub enum SyscallNumber {MemoryCopy} pub mod memory_copy {pub const MAX_BYTES:usize=4096;}}\nmod posix_protocol {pub const MAX_PATH_LEN:usize=4096;}\nmod user_copy_native {\n");
+    program.push_str("mod thread_stack_info {\n");
+    program.push_str(probe::between(
+        include_str!("../../../user/crates/newlib-runtime/src/thread_stack_info.rs"),
+        "pub(super) struct Stack {",
+        "/// Never infer",
+    ));
+    program.push_str("}\n");
+    program.push_str("mod mnu_abi {#[derive(Debug,PartialEq)] pub enum SyscallNumber {MemoryCopy,MemoryProtect,MemoryUnmap} pub const MEMORY_ACCESS_READ:u64=1;pub const MEMORY_ACCESS_WRITE:u64=2;pub mod memory_copy {pub const MAX_BYTES:usize=4096;}}\nmod posix_protocol {pub const MAX_PATH_LEN:usize=4096;}\nmod user_copy_native {\n");
     program.push_str(
         &include_str!("support/user_copy_native.rs").replace("mnu_abi::", "crate::mnu_abi::"),
     );

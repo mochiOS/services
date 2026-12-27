@@ -18,8 +18,8 @@ use std::ptr;
 use std::sync::atomic::{{AtomicU32,Ordering}};
 extern crate self as mnu_abi;
 extern crate self as mochios_posix_client;
-#[derive(Debug,PartialEq)]pub enum SyscallNumber{{MemoryCopy}}
-pub mod memory_copy{{pub const MAX_BYTES:usize=4096;}}
+#[derive(Debug,PartialEq)]pub enum SyscallNumber{{MemoryCopy,MemoryProtect,MemoryUnmap}}
+pub const MEMORY_ACCESS_READ:u64=1;pub const MEMORY_ACCESS_WRITE:u64=2;pub mod memory_copy{{pub const MAX_BYTES:usize=4096;}}
 mod posix_protocol{{pub const MAX_PATH_LEN:usize=4096;}}
 const EFAULT:i32=14;const EINVAL:i32=22;const EIO:i32=5;const ENOMEM:i32=12;
 const ENOSYS:i32=88;const ENOENT:i32=2;const ENAMETOOLONG:i32=91;

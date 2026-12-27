@@ -153,6 +153,11 @@ mod task {
 fn reset(stage:u8){STAGE.set(stage);DESTROYS.set(0);MAPS.set(0);PROCESSES.set(0);CLOSES.set(0);FREES.set(0);RELEASES.set(0);}
 fn main(){
     for native in [false,true] {
+        reset(15);
+        let launch = if native { ImageLaunch::Created(&(), [7;32]) } else { ImageLaunch::Bootstrap(None) };
+        assert_eq!(exec_with_data(request(launch), &mut ExecMeasurement), Error::AccessDenied.into_raw());
+        assert_eq!(DESTROYS.get(), 1);
+        assert_eq!(PROCESSES.get(), 0);
         for (stage,error) in [(1,Error::ResourceUnavailable),(2,Error::InvalidArgument),(3,Error::ResourceUnavailable),
             (4,Error::ResourceUnavailable),(5,Error::ResourceUnavailable),(8,Error::ResourceUnavailable),
             (9,Error::ResourceUnavailable),(10,Error::ResourceUnavailable),(12,Error::AccessDenied),
@@ -184,7 +189,17 @@ fn main(){
     );
     program.push_str("struct Kernel;impl Kernel {fn Memory(_:())->(){}}mod result {pub type Result<T>=core::result::Result<T,()>;pub struct Memory;impl Memory {pub const PermissionDenied:()=();}}\n");
     program.push_str(&probe::prepared_launch());
-    program.push_str(r#"mod capability {pub type CapabilitySet=();pub type KernelAuthoritySet=();}
+    program.push_str(r#"mod hypervisor_guest {
+    pub fn approve_boot_pages(table: u64) -> bool {
+        assert_eq!(table, 17);
+        crate::STAGE.get() != 15
+    }
+    pub fn approve_image_pages(table: u64, digest: [u8; 32]) -> bool {
+        assert_eq!(digest, [7; 32]);
+        approve_boot_pages(table)
+    }
+}
+mod capability {pub type CapabilitySet=();pub type KernelAuthoritySet=();}
 fn request(launch:ImageLaunch<'_>)->PreparedLaunch<'_>{
  PreparedLaunch{data:&[],process_name:"name",exec_path:"opaque:target",security:LaunchSecurity{capabilities:(),authorities:(),privilege:task::PrivilegeLevel,application_identity:None},inherited_handles:&[],inherited_values:&[],launch}
 }

@@ -9,7 +9,11 @@ fn boot_status_records_exact_lifecycle_messages_without_console_fallback() {
         r#"
 use std::cell::RefCell;
 thread_local!{static MESSAGES:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};}
-mod platform { pub mod logger {
+mod platform {
+pub mod time {
+    pub fn monotonic_milliseconds() -> Result<u64, ()> { Err(()) }
+}
+pub mod logger {
     pub fn write_status_fmt(message:core::fmt::Arguments<'_>)->Result<(),()> {
         crate::MESSAGES.with_borrow_mut(|lines|lines.push(message.to_string()));
         Err(())

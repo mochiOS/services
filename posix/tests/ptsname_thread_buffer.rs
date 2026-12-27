@@ -13,7 +13,11 @@ fn ptsname_uses_thread_owned_storage_preserves_errors_and_allows_reentrant_contr
 #![allow(dead_code,non_camel_case_types)]
 extern crate self as mnu_abi;
 #[path={:?}]mod abi;pub use abi::*;pub use abi::status;
-#[path={:?}]mod posix_protocol;pub use posix_protocol::*;
+extern crate self as posix_protocol;
+#[derive(Debug)]
+{}
+{}
+#[path={:?}]pub mod pty_name;
 use std::ffi::{{c_char,c_int,CStr}};
 use std::ptr;
 const EAGAIN:i32=11;const EFAULT:i32=14;const EIO:i32=5;const ERANGE:i32=34;
@@ -64,7 +68,13 @@ mod user_copy{{pub fn write(output:*mut u8,bytes:&[u8])->Result<(),i32>{{
 }}}}
 "#,
         root.join("core/crates/abi/src/lib.rs"),
-        root.join("user/crates/posix-protocol/src/lib.rs"),
+        probe::between(
+            include_str!("../../../user/crates/posix-protocol/src/lib.rs"),
+            "pub enum ProtocolError {", "pub fn encode(header:",
+        ),
+        include_str!("../../../user/crates/posix-protocol/src/lib.rs").lines()
+            .find(|line| line.starts_with("pub const PTY_CONTROL_GET_SLAVE_NAME:")).unwrap(),
+        root.join("user/crates/posix-protocol/src/pty_name.rs"),
         root.join("user/crates/newlib-runtime/src/terminal_name.rs"),
     );
     let runtime = include_str!("../../../user/crates/newlib-runtime/src/lib.rs");
