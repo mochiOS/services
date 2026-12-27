@@ -3,7 +3,12 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 mod capability {
-    pub use mochios_capability_protocol::application_launch;
+    pub use mochios_capability_protocol::{administrator, application_launch};
+}
+mod administration {
+    pub fn authenticate_broker(_: u32) -> super::syscall::SysResult<()> {
+        panic!("ordinary application launch must not request administrator authority");
+    }
 }
 mod syscall {
     pub use mochi_user_syscall::{NativeError, SysError, SysResult};
