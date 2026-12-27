@@ -16,7 +16,7 @@ pub(crate) const WINDOW_SHADOW_MARGIN: u32 = 20;
 pub(crate) const ACTIVE_WINDOW_BORDER_ALPHA: u8 = crate::window_elevation::BORDER_ALPHA;
 pub(crate) const MAX_WINDOW_TITLE_BYTES: usize = 64;
 const FIRST_DECORATION_FRAME_TIMEOUT_MS: u64 = 5_000;
-const NORMAL_WINDOW_TOP_INSET: u32 = 40;
+pub(crate) const NORMAL_WINDOW_TOP_INSET: u32 = 40;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WindowId(pub(crate) u64);
@@ -39,6 +39,7 @@ pub(crate) struct Window {
     pub(crate) decorator: ClientId,
     pub(crate) decorator_endpoint: u64,
     initial_placement_done: bool,
+    pub(crate) dock_inset: u32,
     pub(crate) insets: Insets,
     pub(crate) state: u32,
     state_before_minimize: u32,
@@ -182,6 +183,7 @@ impl Window {
             decorator: ClientId(0),
             decorator_endpoint: 0,
             initial_placement_done: false,
+            dock_inset: 0,
             insets: Insets {
                 left: 0,
                 top: 0,
@@ -419,6 +421,19 @@ pub(crate) fn configured_content_extent(content: &Surface, window: &Window) -> (
 }
 
 impl Window {
+    pub(crate) fn place_desktop(&mut self, surface: &mut Surface, area: Rect) -> bool {
+        if !self.resizable || self.presentation.is_some() || surface.protected_presentation
+            || self.state != WINDOW_STATE_NORMAL || area.width < self.controls_width.max(120)
+            || area.height < self.titlebar_height.max(60) || area.width > crate::state::MAX_DIMENSION
+            || area.height > crate::state::MAX_DIMENSION { return false; }
+        if !send_window_configure(surface, area.width, area.height) { return false; }
+        self.configured_width = area.width;
+        self.configured_height = area.height;
+        surface.x = area.x;
+        surface.y = area.y;
+        true
+    }
+
     pub(crate) fn fit_initial_frame(
         &mut self,
         content: &mut Surface,

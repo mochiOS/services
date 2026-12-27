@@ -877,11 +877,11 @@ pub(crate) fn handle_input_event(
             let pressed = event.flags & platform::input::FLAG_PRESS != 0;
             let released = event.flags & platform::input::FLAG_RELEASE != 0;
             if primary && released && pointer_grab.is_some_and(|grab| grab.compositor_owned) {
-                *pointer_grab = None;
+                let snapped = snap_on_release(surfaces, windows, pointer_grab.take(), *pointer_x, display_width, display_height);
                 dispatch_pointer_motion(
                     surfaces, windows, modal_sessions, *pointer_x, *pointer_y, pointer_focus,
                 );
-                return None;
+                return snapped.then_some(Rect::full(display_width, display_height));
             }
             let capture = captured_pointer_target(surfaces);
             let raw_target = button_target.or(capture)
@@ -1014,7 +1014,7 @@ pub(crate) fn handle_input_event(
                 send_reliable_event(surface.event_endpoint, &wire);
             }
             if event.flags & platform::input::FLAG_RELEASE != 0 && event.detail == 1 {
-                *pointer_grab = None;
+                needs_window_redraw |= snap_on_release(surfaces, windows, pointer_grab.take(), *pointer_x, display_width, display_height);
                 for record in pointer_serials.iter_mut() {
                     record.used = true;
                 }
@@ -1626,6 +1626,40 @@ pub(crate) fn raise_window(
     {
         surfaces[index].z = *next_z;
     }
+}
+
+fn edge_half(x: i32, start: i32, width: u32) -> Option<(i32, u32)> {
+    if x.abs_diff(start) < 8 || width < 320 { return None; }
+    let half = width / 2;
+    if x <= 3 { Some((0, half)) }
+    else if x >= width as i32 - 4 { Some((half as i32, width - half)) }
+    else { None }
+}
+
+#[test]
+fn edge_split_requires_motion_and_covers_odd_widths() {
+    assert_eq!(edge_half(1, 2, 1001), None);
+    assert_eq!(edge_half(500, 20, 1001), None);
+    assert_eq!(edge_half(0, 500, 1001), Some((0, 500)));
+    assert_eq!(edge_half(1000, 500, 1001), Some((500, 501)));
+}
+
+fn snap_on_release(surfaces: &mut [Surface], windows: &mut [Window], grab: Option<PointerGrab>,
+    x: i32, width: u32, height: u32) -> bool {
+    let Some(grab) = grab.filter(|g| g.resize_edges == 0) else { return false };
+    let Some((left, span)) = edge_half(x, grab.pointer_x, width) else { return false };
+    let Some(index) = window_index_by_id(windows, grab.window) else { return false };
+    let window = &mut windows[index];
+    let Some(content) = content_surface_index_for_window(surfaces, window) else { return false };
+    let i = window.insets;
+    let top = crate::window::NORMAL_WINDOW_TOP_INSET + i.top;
+    let area = Rect { x: left + i.left as i32, y: top as i32,
+        width: span.saturating_sub(i.left + i.right),
+        height: height.saturating_sub(top + i.bottom + window.dock_inset) };
+    if !window.place_desktop(&mut surfaces[content], area) { return false; }
+    crate::window::reposition_window_surfaces(surfaces, window);
+    crate::window::send_window_metadata(window, surfaces, window.decorator_endpoint);
+    true
 }
 
 fn apply_pointer_grab(

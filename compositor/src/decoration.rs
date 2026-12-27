@@ -157,6 +157,7 @@ pub(crate) fn handle_request(
                 return reply;
             }
             windows[index].titlebar_separator = flags & 1 != 0;
+            let became_fixed = windows[index].resizable && flags & 2 == 0;
             windows[index].resizable = flags & 2 != 0;
             let integrated = mode == 1;
             if windows[index].integrated != integrated {
@@ -173,6 +174,23 @@ pub(crate) fn handle_request(
                 metrics::physical_pixels(metrics::CONTROLS_WIDTH, scale);
             windows[index].titlebar_background = read_u32(request, 20).unwrap_or(0) | 0xff;
             let requested_height = windows[index].titlebar_height;
+            let owner = surfaces[content_index].owner_process;
+            if became_fixed && !integrated && owner != 0 && windows[index].presentation.is_none()
+                && !surfaces[content_index].protected_presentation
+                && let Some(parent) = surfaces.iter().filter(|s| s.live && s.visible && !s.is_decoration
+                    && s.role == SurfaceRole::Toplevel && s.owner_process == owner
+                    && !s.protected_presentation && s.window != windows[index].id)
+                    .max_by_key(|s| s.z)
+            {
+                let (pw, ph) = crate::surface::surface_extent(parent);
+                let (w, h) = crate::surface::surface_extent(&surfaces[content_index]);
+                let x = parent.x.saturating_add((pw as i32 - w as i32) / 2);
+                let y = parent.y.saturating_add((ph as i32 - h as i32) / 2);
+                let top = (crate::window::NORMAL_WINDOW_TOP_INSET + requested_height) as i32;
+                let bottom = display_height.saturating_sub(windows[index].dock_inset).saturating_sub(h) as i32;
+                surfaces[content_index].x = x.clamp(0, display_width.saturating_sub(w) as i32);
+                surfaces[content_index].y = y.clamp(top, bottom.max(top));
+            }
             if let Some(presentation) = windows[index].presentation.as_mut() {
                 presentation.decoration_changed(mode == 1, requested_height);
             }
@@ -431,6 +449,7 @@ pub(crate) fn handle_request(
             windows[window_index].decorator = client;
             *needs_present = true;
             windows[window_index].decorator_endpoint = surfaces[decoration_index].event_endpoint;
+            windows[window_index].dock_inset = read_u32(request, 36).unwrap_or(0).min(display_height);
             windows[window_index].insets = insets;
             if windows[window_index].integrated {
                 windows[window_index].insets = Insets::default();

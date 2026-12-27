@@ -633,6 +633,19 @@ pub(crate) fn handle_request(
             return send_window_close(&surfaces[content]);
         }
         let command = wire::Present::decode(request).ok_or(mochi_user_syscall::EINVAL)?;
+        if command.flags == wire::PLACE {
+            let b = command.bounds;
+            let w = &mut windows[index];
+            if pointer_grab.is_some() || !valid_bounds(b, display_width, display_height)
+                || b.y < (crate::window::NORMAL_WINDOW_TOP_INSET + w.insets.top) as i32
+                || !w.place_desktop(&mut surfaces[content], crate::geometry::Rect {
+                    x: b.x, y: b.y, width: b.width, height: b.height,
+                }) { return Err(mochi_user_syscall::EINVAL); }
+            crate::window::reposition_window_surfaces(surfaces, w);
+            crate::window::send_window_metadata(w, surfaces, w.decorator_endpoint);
+            *needs_present = true;
+            return Ok(());
+        }
         if pointer_grab
             .as_ref()
             .is_some_and(|grab| grab.window == windows[index].id)
