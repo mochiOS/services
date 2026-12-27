@@ -72,9 +72,65 @@ pub(crate) const fn x11_keycode(key: u16) -> Option<u8> {
     })
 }
 
+pub(crate) const EVENT_POINTER_BUTTON: u32 = 5;
+
+// The compositor appends a press serial to button events. Linux clients only
+// consume the original fields and never use that serial for a window grab.
+pub(crate) fn surface_event(bytes: &[u8]) -> Option<&[u8; 24]> {
+    let prefix: &[u8; 24] = bytes.first_chunk()?;
+    match bytes.len() {
+        24 => Some(prefix),
+        32 if prefix[..4] == EVENT_POINTER_BUTTON.to_le_bytes() => Some(prefix),
+        _ => None,
+    }
+}
+
+pub(crate) fn button_event(detail: u32) -> Option<(u8, i32)> {
+    let button = match u8::try_from(detail & 0xffff).ok()? {
+        0 => return None,
+        2 => 3,
+        3 => 2,
+        other => other,
+    };
+    match (detail >> 16) & 3 {
+        1 => Some((button, 1)),
+        2 => Some((button, 0)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::x11_keycode;
+    use super::*;
+
+    #[test]
+    fn button_serial_preserves_legacy_fields_and_surface_identity() {
+        let mut wire = [0u8; 32];
+        wire[..4].copy_from_slice(&5u32.to_le_bytes());
+        wire[4..8].copy_from_slice(&(-3i32).to_le_bytes());
+        wire[12..16].copy_from_slice(&0x10002u32.to_le_bytes());
+        wire[16..24].copy_from_slice(&123u64.to_le_bytes());
+        wire[24..].copy_from_slice(&456u64.to_le_bytes());
+        assert_eq!(surface_event(&wire).unwrap().as_slice(), &wire[..24]);
+        assert_eq!(surface_event(&wire), surface_event(&wire[..24]));
+        for size in [0, 23, 25, 31] {
+            assert!(surface_event(&wire[..size]).is_none());
+        }
+        wire[0] = 6;
+        assert!(surface_event(&wire).is_none());
+        assert!(surface_event(&wire[..24]).is_some());
+    }
+
+    #[test]
+    fn maps_x11_button_edges_without_truncating_button_ids() {
+        for (source, target) in [(1, 1), (2, 3), (3, 2)] {
+            assert_eq!(button_event(0x10000 | source), Some((target, 1)));
+            assert_eq!(button_event(0x20000 | source), Some((target, 0)));
+        }
+        for invalid in [0, 1, 0x10000, 0x10101, 0x30001] {
+            assert_eq!(button_event(invalid), None);
+        }
+    }
 
     #[test]
     fn maps_letters_digits_modifiers_and_navigation_to_xorg_keycodes() {

@@ -8,21 +8,19 @@ use mochios_linux_gui_protocol::{
 use crate::compositor::Surface;
 use crate::error::launch_status as host_status;
 use crate::host::{HostClient, HostError, decode_frame};
-use crate::input::x11_keycode;
+use crate::input::{button_event, surface_event, x11_keycode, EVENT_POINTER_BUTTON};
 
 const FRAME_INTERVAL_MS: u64 = 100;
 const DISCOVERY_INTERVAL_MS: u64 = 25;
 const EVENT_BUFFER_LEN: usize = 256;
 const MAX_INSTANCES: usize = 16;
 const EVENT_POINTER_MOTION: u32 = 4;
-const EVENT_POINTER_BUTTON: u32 = 5;
 const EVENT_KEY: u32 = 6;
 const EVENT_CLOSE_REQUESTED: u32 = 7;
 const EVENT_FOCUS_GAINED: u32 = 8;
 const EVENT_FOCUS_LOST: u32 = 9;
 const EVENT_CONFIGURE: u32 = 11;
 const EVENT_POINTER_SCROLL: u32 = 12;
-const INPUT_FLAG_PRESS: u32 = 1;
 const INPUT_FLAG_RELEASE: u32 = 2;
 
 struct LinuxInstance {
@@ -521,9 +519,9 @@ fn advance_pending_frame(
 }
 
 fn handle_event(event: &[u8], sender: u64, instances: &mut [LinuxInstance], host: &mut HostClient) {
-    if event.len() != 24 {
+    let Some(event) = surface_event(event) else {
         return;
-    }
+    };
     let surface_token = read_u64(event, 16);
     let Some((instance, active)) = instances.iter_mut().find_map(|instance| {
         instance
@@ -557,18 +555,7 @@ fn handle_event(event: &[u8], sender: u64, instances: &mut [LinuxInstance], host
             );
         }
         EVENT_POINTER_BUTTON => {
-            let mochi_button = (c & 0xffff) as u8;
-            let button = match mochi_button {
-                2 => 3,
-                3 => 2,
-                value => value,
-            };
-            let flags = c >> 16;
-            let value = if flags & INPUT_FLAG_RELEASE != 0 {
-                0
-            } else if flags & INPUT_FLAG_PRESS != 0 {
-                1
-            } else {
+            let Some((button, value)) = button_event(c) else {
                 return;
             };
             let _ = host.input(
