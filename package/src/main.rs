@@ -703,6 +703,22 @@ fn install_package(
         ));
     }
 
+    // Binder launches the installed bundle entry. Reject an MPKG whose
+    // executable authorization would refer to a different location.
+    if let Some(app) = manifest.application.as_ref().filter(|_| manifest.linux.is_none()) {
+        let path = alloc::format!("/applications/{}.app/{}", manifest.package_name, app.entry);
+        let bound = manifest.binaries.iter().any(|binary| {
+            binary.path == path && manifest.files.iter().any(|file| {
+                binary.file.as_deref() == Some(file.id.as_str())
+                    && manifest_target_path(Some("application"), &manifest.package_name, &file.path)
+                        .as_deref() == Some(path.as_str())
+            })
+        });
+        if !bound {
+            return Err(mochi_user_syscall::SysError::from_raw(mochi_user_syscall::EINVAL as i64));
+        }
+    }
+
     let mut installed_payloads = Vec::new();
     let mut install_files = Vec::new();
     let mut install_targets = Vec::new();
