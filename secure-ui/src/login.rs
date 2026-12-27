@@ -17,6 +17,7 @@ const SETTINGS_PATH: &str = "/var/config/account/settings.conf";
 
 pub(crate) struct LoginApp {
     language: LoginLanguage,
+    clock: LoginClock,
     users: Vec<authentication::LoginUser>,
     selected_username: State<String>,
     password: TextFieldInteractionState,
@@ -73,6 +74,7 @@ impl App for LoginApp {
         };
         Self {
             language,
+            clock: LoginClock::new(language),
             users,
             selected_username: State::new(selected_username),
             password,
@@ -294,7 +296,7 @@ impl LoginApp {
             VStack::new()
                 .alignment(StackAlignment::Center)
                 .gap(StackGap::None)
-                .child(LoginClock::new(self.language).frame(520.0, 118.0))
+                .child(self.clock.frame(520.0, 118.0))
                 .child(Spacer::new()),
         );
         let centered_form = Padding::symmetric(28.0, 54.0).content(

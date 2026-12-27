@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+appcore = { package = "mochios-appcore", git = "https://github.com/mochiOS/devkit", default-features = false }
 mochios-device-consent = { git = "https://github.com/mochiOS/devkit" }
 mochios-posix-client = { git = "https://github.com/mochiOS/syscalls", default-features = false }
 mochi-user-platform = { git = "https://github.com/mochiOS/syscalls", package = "mochi-user-platform", default-features = false, features = ["std", "mboot-wifi"] }
