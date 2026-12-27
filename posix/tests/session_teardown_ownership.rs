@@ -493,3 +493,17 @@ fn teardown_never_captures_an_arbitrary_pid_or_discards_an_owner_before_reply() 
     assert!(owner.contains("handle: self.handle"));
     assert!(owner.contains("HANDLE_RIGHT_WAIT | platform::handle::HANDLE_RIGHT_SIGNAL"));
 }
+
+#[test]
+fn retired_shell_owners_are_kept_until_logout_and_current_shell_is_last() {
+    let closed = Rc::new(Cell::new(0));
+    let owners = session_owners(&closed);
+    let plan = || production::SessionTeardown::begin(None, 1040, 1050, &owners).unwrap();
+    assert!(plan().include_retired_shells(&[1050], &owners).is_err());
+    assert!(plan().include_retired_shells(&[999], &owners).is_err());
+    let mut logout = plan().include_retired_shells(&[1030], &owners).unwrap();
+    for pid in [1030, 1040, 1050] {
+        assert_eq!(logout.pending_root(), Some(pid));
+        assert_eq!(logout.step(|_| Ok::<_, ()>(())), Ok(pid == 1050));
+    }
+}

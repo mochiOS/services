@@ -168,6 +168,11 @@ fn spawn_authorized(
             mochi_user_syscall::EACCES as i64,
         ));
     }
+    // Back off discretionary application launches before system services
+    // run out of working space. Service bootstrap uses a separate path.
+    if mochi_user_syscall::memory::available_mib().is_some_and(|free| free < 32) {
+        return Err(mochi_user_syscall::SysError::from_raw(mochi_user_syscall::ENOMEM as i64));
+    }
     let entry_path = arguments.path;
     let manifest_record = index
         .by_binary
