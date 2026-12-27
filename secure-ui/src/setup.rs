@@ -326,7 +326,7 @@ impl AccountSetup {
         } else if host.available {
             "Choose a Wi-Fi network or continue without one.".to_owned()
         } else {
-            "No wireless adapter is available. Network setup can be completed later.".to_owned()
+            "No Wi-Fi adapter found. You can set up Wi-Fi later.".to_owned()
         };
 
         Box::new(
@@ -728,7 +728,7 @@ fn qr_card(image: Option<ImageData>, title: &'static str, address: &'static str)
                     ),
             ),
         )
-        .frame(216.0, 238.0)
+        .frame(232.0, 258.0)
 }
 
 fn setup_field(
@@ -891,9 +891,15 @@ fn create_first_account(
     user.validate().map_err(|_| SetupError::InvalidInput)?;
     let encoded = user.encode().map_err(|_| SetupError::InvalidInput)?;
 
-    create_home(&user)?;
     let service = authentication::find_user_service().ok_or(SetupError::ServiceUnavailable)?;
+    create_home(&user)?;
+    let library = Path::new("/libraries/users").join(&user.name);
+    if let Err(error) = create_library(&library, &user) {
+        remove_home(&user);
+        return Err(storage_error(error));
+    }
     if let Err(error) = add_user(service, request_id.wrapping_add(1).max(1), &encoded) {
+        let _ = fs::remove_dir(&library);
         remove_home(&user);
         return Err(error);
     }
@@ -904,6 +910,7 @@ fn create_first_account(
         password,
     ) {
         let _ = remove_user(service, request_id.wrapping_add(3).max(1), &user.name);
+        let _ = fs::remove_dir(&library);
         remove_home(&user);
         return Err(error);
     }
@@ -992,6 +999,20 @@ fn call_status(
         );
         Err(SetupError::Storage(status.status))
     }
+}
+
+fn create_library(path: &Path, user: &UserRecord) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let parent = fs::symlink_metadata("/libraries/users")?;
+    if !parent.is_dir() || parent.uid() != 0 || parent.mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    fs::DirBuilder::new().mode(0o700).create(path)?;
+    if let Err(error) = chown(path, Some(user.uid), Some(user.gid)) {
+        let _ = fs::remove_dir(path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn create_home(user: &UserRecord) -> Result<(), SetupError> {
