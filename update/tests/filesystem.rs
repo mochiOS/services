@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mochios_certificate_database::STATE_LEN;
 use mochios_certificate_database::storage::{
-    STATE_PATH, StorageBackend, StorageError, TRUST_A_PATH,
+    DATABASE_DIRECTORY, STATE_PATH, StorageBackend, StorageError, TRUST_A_PATH,
 };
 use mochios_developer_ca_trust::MAX_SNAPSHOT_BYTES;
 use update::filesystem::FileBackend;
@@ -36,7 +36,11 @@ impl Drop for TestRoot {
 fn creates_database_directory_and_round_trips_known_files() {
     let root = TestRoot::new();
     let mut backend = FileBackend::for_root(&root.0).unwrap();
-    assert!(root.0.join("libraries/certificate").is_dir());
+    assert!(
+        root.0
+            .join(DATABASE_DIRECTORY.trim_start_matches('/'))
+            .is_dir()
+    );
     assert_eq!(backend.read(TRUST_A_PATH), Ok(None));
 
     backend.write_sync(TRUST_A_PATH, b"snapshot").unwrap();
@@ -47,7 +51,7 @@ fn creates_database_directory_and_round_trips_known_files() {
 #[test]
 fn accepts_an_existing_database_directory() {
     let root = TestRoot::new();
-    fs::create_dir_all(root.0.join("libraries/certificate")).unwrap();
+    fs::create_dir_all(root.0.join(DATABASE_DIRECTORY.trim_start_matches('/'))).unwrap();
 
     FileBackend::for_root(&root.0).unwrap();
 }
@@ -79,7 +83,7 @@ fn rejects_oversized_snapshot_reads_and_writes() {
     );
 
     fs::write(
-        root.0.join("libraries/certificate/trust-a.json"),
+        root.0.join(TRUST_A_PATH.trim_start_matches('/')),
         &oversized,
     )
     .unwrap();
