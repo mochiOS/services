@@ -28,6 +28,7 @@ mod orchestration;
 mod portal;
 mod portal_status;
 mod presenter;
+mod power;
 mod process_watch;
 mod readiness;
 mod service_config;

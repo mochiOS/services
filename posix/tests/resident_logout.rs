@@ -22,7 +22,7 @@ fn resident_logout_uses_only_retained_process_owners_and_keeps_its_rpc_client() 
     assert!(pending.contains("plan: SessionTeardown"));
     assert!(pending.contains("client: mochios_posix_client::Client<"));
     let begin = source
-        .split("platform::session_control::Action::LogOut => {")
+        .split("Action::ShutDown | Action::Restart | Action::LogOut => {")
         .nth(1)
         .unwrap();
     assert!(begin.contains("runtime.posix_endpoint"));
@@ -188,4 +188,21 @@ fn only_the_initial_login_can_consume_the_auto_login_preference() {
     assert!(launcher.contains("LoginMode::AfterLogout => {}"));
     assert!(launcher.contains(r#"LoginMode::Boot => arguments.push(alloc::string::String::from("--initial-login"))"#));
     assert!(login.contains(r#"is_lock_screen || !std::env::args().any(|arg| arg == "--initial-login")"#));
+}
+
+#[test]
+fn power_actions_require_the_active_shell_and_both_barriers() {
+    let source = include_str!("../../service-manager/src/bootstrap.rs");
+    let resident = source.split_once("fn resident(").unwrap().1;
+    let prepare = resident.split_once("let sender_process =").unwrap().1;
+    let (authorize, after_sync) = prepare.split_once("crate::power::sync(").unwrap();
+    assert!(authorize.contains("sender_process != Some(session.binder_pid)"));
+    assert!(authorize.contains("request.session_id != session.id"));
+    assert!(authorize.contains("transition.supported()"));
+    assert!(after_sync.contains("consent_session.native(session.id, false)"));
+    let finish = resident.split_once("let result = logout.plan.step").unwrap().1;
+    let (success, _) = finish.split_once("Ok(false)").unwrap();
+    assert!(success.contains("Ok(true) =>"));
+    assert!(success.contains("transition.finish(runtime.filesystem_endpoint)"));
+    assert_eq!(resident.matches("transition.finish(").count(), 1);
 }

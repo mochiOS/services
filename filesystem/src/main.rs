@@ -19,6 +19,9 @@ fn main() {
         platform::logln!("filesystem.service: missing ready target");
         platform::process::exit(1);
     };
+    // The manager creates its ready endpoint on the same thread that
+    // performs the final sync. IPC supplies its generation-checked handle.
+    let supervisor = ready_target.endpoint;
     let (first_lba, sector_count) = match find_data_partition(0) {
         Ok(range) => range,
         Err(error) => {
@@ -244,6 +247,30 @@ fn main() {
                     };
                     if let Ok(length) = protocol::encode(denied, &[], &mut response_bytes) {
                         let _ = platform::ipc::reply(sender, &response_bytes[..length]);
+                    }
+                    continue;
+                }
+                if header.opcode == protocol::OP_SYNC && header.flags == protocol::SYNC_QUIESCE {
+                    let authorized = sender != 0 && sender == supervisor;
+                    close_attached_handles(&attached);
+                    let ack = service.quiesce(
+                        header,
+                        authorized && attached.count == 0 && payload.is_empty(),
+                        || platform::time::monotonic_milliseconds().ok(),
+                    ).header;
+                    if let Ok(len) = protocol::encode(ack, &[], &mut response_bytes) {
+                        if platform::ipc::reply(sender, &response_bytes[..len]).is_ok() && ack.status == 0 {
+                            // This loop is the sole dispatcher for both control and
+                            // provider calls. Resume if the supervisor never commits.
+                            loop {
+                                let Ok(now) = platform::time::monotonic_milliseconds() else {
+                                    let _ = platform::thread::sleep_milliseconds(protocol::SYNC_QUIESCE_MS);
+                                    break;
+                                };
+                                if now >= ack.offset { break; }
+                                let _ = platform::thread::sleep_milliseconds(ack.offset - now);
+                            }
+                        }
                     }
                     continue;
                 }

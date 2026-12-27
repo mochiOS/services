@@ -56,6 +56,7 @@ struct PendingSessionCleanup {
 }
 
 struct PendingLogout {
+    action: platform::session_control::Action,
     session: ActiveSession,
     sender: u64,
     plan: SessionTeardown,
@@ -1395,7 +1396,7 @@ fn resident(
             {
                 reply_session_status(
                     logout.sender,
-                    platform::session_control::Action::LogOut,
+                    logout.action,
                     logout.session.id,
                     0,
                 );
@@ -1407,9 +1408,13 @@ fn resident(
             match result {
                 Ok(true) => {
                     let previous = logout.session;
+                    let transition = crate::power::Transition::requested(logout.action);
                     pending_logout = None;
                     recovery = Default::default();
                     let _ = active_session.take();
+                    if let Some(transition) = transition {
+                        transition.finish(runtime.filesystem_endpoint);
+                    }
                     // No authentication or new image may precede this gate.
                     active_session = runtime.login_next_session(previous);
                     if let Some(session) = active_session {
@@ -1543,6 +1548,22 @@ fn resident(
             );
             continue;
         };
+        use platform::session_control::Action;
+        if let Some(transition) = crate::power::Transition::requested(request.action) {
+            let supported = runtime.filesystem_endpoint.is_some()
+                && runtime.posix_endpoint.is_some()
+                && runtime.keychain.is_some()
+                && transition.supported();
+            if !supported || matches!(request.action, Action::CanShutDown | Action::CanRestart) {
+                let status = if supported { 0 } else { mochios_posix_protocol::STATUS_ENOTSUP };
+                reply_session_status(sender, request.action, session.id, status);
+                continue;
+            }
+            if crate::power::sync(runtime.filesystem_endpoint).is_err() {
+                reply_session_status(sender, request.action, session.id, mochi_user_syscall::EIO as i32);
+                continue;
+            }
+        }
         // Resolve every retained owner before changing the active session.
         // A rejected logout must leave the keychain and consent UI usable.
         enum PreparedAction {
@@ -1557,7 +1578,8 @@ fn resident(
                 };
                 PreparedAction::Lock(user.name)
             }
-            platform::session_control::Action::LogOut => {
+            Action::CanShutDown | Action::CanRestart => unreachable!(),
+            Action::ShutDown | Action::Restart | Action::LogOut => {
                 let Some(endpoint) = runtime.posix_endpoint else {
                     reply_session_status(
                         sender,
@@ -1574,6 +1596,7 @@ fn resident(
                     &runtime.session_processes,
                 ).and_then(|plan| plan.include_retired_shells(&recovery.retired, &runtime.session_processes)) {
                     Ok(plan) => PreparedAction::LogOut(PendingLogout {
+                        action: request.action,
                         session,
                         sender,
                         plan,
@@ -1602,12 +1625,17 @@ fn resident(
             reply_session_status(sender, request.action, session.id, mochi_user_syscall::EIO as i32);
             continue;
         };
+        let was_active = presenter_prewarm_allowed;
         presenter_prewarm_allowed = false;
         if let Err(error) = consent_session.native(session.id, false) {
+            presenter_prewarm_allowed = was_active && consent_session.native(session.id, true).is_ok();
             reply_session_status(sender, request.action, session.id, errno(error) as i32);
             continue;
         }
         if crate::keychain_control::lock(keychain).is_err() {
+            // No teardown has started. Republish only a previously active
+            // consent domain with a fresh epoch. Never unlock on an IPC error.
+            presenter_prewarm_allowed = was_active && consent_session.native(session.id, true).is_ok();
             reply_session_status(
                 sender,
                 request.action,

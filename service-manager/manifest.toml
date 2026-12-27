@@ -11,6 +11,8 @@ kind = "service"
 requires = [
     "system.random.read",
     "keychain.session",
+    "power.shutdown",
+    "power.reboot",
     "fs.read.all",
     "process.inspect",
     "process.kill",

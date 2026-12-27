@@ -1601,6 +1601,31 @@ fn open_flush_target(service: &mut FilesystemService, path: &[u8]) -> u64 {
 }
 
 #[test]
+fn quiesce_requires_supervisor_successful_flush_and_valid_clock() {
+    let (root, data) = buffered_filesystem();
+    let mut service = FilesystemService::new(root);
+    let request = protocol::Header {
+        opcode: protocol::OP_SYNC,
+        flags: protocol::SYNC_QUIESCE,
+        request_id: 42,
+        ..Default::default()
+    };
+    let denied = service.quiesce(request, false, || panic!()).header;
+    assert_eq!((denied.status, denied.offset), (-13, 0));
+    assert_eq!(data.lock().unwrap().flushes, 0);
+    let ack = service.quiesce(request, true, || Some(17)).header;
+    assert_eq!(ack.request_id, 42);
+    assert_eq!((ack.status, ack.offset), (0, 17 + protocol::SYNC_QUIESCE_MS));
+    for clock in [None, Some(u64::MAX)] {
+        let failed = service.quiesce(request, true, || clock).header;
+        assert_eq!((failed.status, failed.offset), (-5, 0));
+    }
+    data.lock().unwrap().fail_flush = true;
+    let failed = service.quiesce(request, true, || panic!()).header;
+    assert_eq!((failed.status, failed.offset), (-5, 0));
+}
+
+#[test]
 fn sync_flushes_root_before_namespace_creation() {
     let (root, data) = buffered_filesystem();
     let mut service = FilesystemService::new(root);

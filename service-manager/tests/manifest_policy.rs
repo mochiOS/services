@@ -63,6 +63,8 @@ fn service_manifests_match_policy() {
         &[
             "system.random.read",
             "keychain.session",
+            "power.shutdown",
+            "power.reboot",
             "fs.read.all",
             "process.inspect",
             "process.kill",

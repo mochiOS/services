@@ -331,6 +331,29 @@ impl FilesystemService {
         Ok(())
     }
 
+    /// The dispatcher must not accept another message until the returned
+    /// deadline. Never return a deadline on an unsuccessful synchronisation.
+    pub fn quiesce(&mut self, request: protocol::Header, supervisor: bool,
+        now: impl FnOnce() -> Option<u64>) -> Response {
+        if !supervisor {
+            return self.error(request, EACCES);
+        }
+        if request.opcode != protocol::OP_SYNC || request.flags != protocol::SYNC_QUIESCE {
+            return self.error(request, EINVAL);
+        }
+        if !self.storage_reservations.is_empty() {
+            return self.error(request, EBUSY);
+        }
+        let mut response = self.handle(request, &[]);
+        if response.header.status == 0 {
+            let Some(deadline) = now().and_then(|ms| ms.checked_add(protocol::SYNC_QUIESCE_MS)) else {
+                return self.error(request, EIO);
+            };
+            response.header.offset = deadline;
+        }
+        response
+    }
+
     pub fn handle(&mut self, request: protocol::Header, payload: &[u8]) -> Response {
         let result = match request.opcode {
             protocol::OP_MOUNT => self.mount(request),
