@@ -1,7 +1,7 @@
 {
   "format": 1,
   "steps": [
-    "$(MOCHIOS_CARGO) --config \"patch.\\\"https://github.com/mochiOS/syscalls\\\".mochios-filesystem-protocol.path='$(ROOT)/user/crates/filesystem-protocol'\" --config \"patch.\\\"https://github.com/mochiOS/syscalls\\\".mochios-workspace-protocol.path='$(ROOT)/user/crates/workspace-protocol'\" --manifest-path $(PROJECT)/Cargo.toml --workspace"
+    "$(MOCHIOS_CARGO) --config \"patch.\\\"https://github.com/mochiOS/syscalls\\\".mochios-filesystem-protocol.path='$(ROOT)/user/crates/filesystem-protocol'\" --config \"patch.\\\"https://github.com/mochiOS/syscalls\\\".mochios-workspace-protocol.path='$(ROOT)/user/crates/workspace-protocol'\" --manifest-path $(PROJECT)/Cargo.toml --workspace $(SERVICE_FEATURES)"
   ],
   "package": {
     "name": "services",
