@@ -69,6 +69,22 @@ impl Fixture {
         };
     }
 }
+
+#[test]
+fn status_overlap_tracks_visible_frames_instead_of_pending_placement() {
+    let mut f = Fixture::new();
+    let area = Rect { x: 0, y: 0, width: 120, height: 62 };
+    f.windows[0].opening = mochios_viewkit_gpu_protocol::window_motion::Opening::pending();
+    f.surfaces[0].y = 48;
+    assert!(!native_window_overlaps(&f.windows, &f.surfaces, area));
+    f.windows[0].status_inset = area.height;
+    f.windows[0].fit_initial_frame(&mut f.surfaces[0], 1280, 744);
+    f.windows[0].opening.advance(0, true, true);
+    assert!(!native_window_overlaps(&f.windows, &f.surfaces, area));
+    f.surfaces[0].y -= 1;
+    assert!(native_window_overlaps(&f.windows, &f.surfaces, area));
+}
+
 fn config() -> [u8; 32] {
     let mut bytes = [0; 32];
     put_u32(&mut bytes, 0, OP_SET_DECORATION);

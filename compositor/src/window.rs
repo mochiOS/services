@@ -457,7 +457,9 @@ impl Window {
             return false;
         }
         let original = window_frame_rect(content, self);
-        let top = NORMAL_WINDOW_TOP_INSET.min(display_height - vertical_insets - 1);
+        // The decorator supplies physical pixels, including the reveal margin.
+        // Leave at least one content pixel on unusually small displays.
+        let top = self.status_inset.min(display_height - vertical_insets - 1);
         let fit = fit_initial_window_frame(original, display_width, display_height, top);
         let (width, height) = (fit.width - horizontal_insets, fit.height - vertical_insets);
         let resized = (width, height) != configured_content_extent(content, self);
@@ -576,6 +578,26 @@ mod integrated_frame_tests {
         let oversized = Rect { x: 32, y: 16, width: 1500, height: 792 };
         let fit = fit_initial_window_frame(oversized, 1280, 800, 40);
         assert_eq!((fit.x, fit.y, fit.width, fit.height), (0, 40, 1280, 760));
+    }
+
+    #[test]
+    fn first_frame_clears_the_shell_at_each_decoration_scale() {
+        for (status, caption) in [(62, 32), (93, 48), (124, 64), (62, 0)] {
+            let mut window = Window::empty();
+            window.status_inset = status;
+            window.insets.top = caption;
+            window.integrated = caption == 0;
+            let mut content = Surface::empty();
+            content.width = 600;
+            content.height = 400;
+            content.y = 48;
+            assert!(!window.fit_initial_frame(&mut content, 1280, 744));
+            assert_eq!(window_frame_rect(&content, &window).y, status as i32);
+            assert_eq!(content.y, (status + caption) as i32);
+            content.y = 12;
+            window.fit_initial_frame(&mut content, 1280, 744);
+            assert_eq!(content.y, 12);
+        }
     }
 
     #[test]

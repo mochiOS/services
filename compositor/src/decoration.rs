@@ -59,7 +59,9 @@ fn rectangles_overlap(first: Rect, second: Rect) -> bool {
 
 fn native_window_overlaps(windows: &[Window], surfaces: &[Surface], area: Rect) -> bool {
     windows.iter().any(|window| {
-        if !window.live || window.state == WINDOW_STATE_MINIMIZED {
+        // Before the first visible frame, the cascade position is provisional.
+        // Match the renderer and input hit testing so it cannot hide shell controls.
+        if !window.live || window.state == WINDOW_STATE_MINIMIZED || window.opening.opacity() == 0 {
             return false;
         }
         let Some(content_index) = content_surface_index_for_window(surfaces, window) else {
@@ -186,7 +188,7 @@ pub(crate) fn handle_request(
                 let (w, h) = crate::surface::surface_extent(&surfaces[content_index]);
                 let x = parent.x.saturating_add((pw as i32 - w as i32) / 2);
                 let y = parent.y.saturating_add((ph as i32 - h as i32) / 2);
-                let top = (crate::window::NORMAL_WINDOW_TOP_INSET + requested_height) as i32;
+                let top = windows[index].status_inset.saturating_add(requested_height) as i32;
                 let bottom = display_height.saturating_sub(windows[index].dock_inset).saturating_sub(h) as i32;
                 surfaces[content_index].x = x.clamp(0, display_width.saturating_sub(w) as i32);
                 surfaces[content_index].y = y.clamp(top, bottom.max(top));
