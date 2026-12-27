@@ -50,6 +50,7 @@ pub mod handle {
 }
 
 pub mod process {
+    pub use mnu_abi::PROCESS_STATE_EXITED;
     pub struct Status {
         pub process_id: u64,
         pub state: u32,
