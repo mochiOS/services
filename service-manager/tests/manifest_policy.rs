@@ -30,12 +30,16 @@ fn assert_capabilities(manifest: &str, path: &str, expected: &[&str]) {
         Some(binary) => binary,
         None => panic!("binary is missing for {path}"),
     };
-    let actual = binary
+    let mut actual = binary
         .requires
         .iter()
         .map(alloc::string::String::as_str)
         .collect::<alloc::vec::Vec<_>>();
-    assert_eq!(actual, expected);
+    // Declaration order is not part of the policy. Keep duplicates visible.
+    let mut expected = expected.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "capability policy mismatch for {path}");
 }
 
 #[test]
@@ -51,13 +55,14 @@ fn service_manifests_match_policy() {
     };
     assert_eq!(manager_binary.kind.as_deref(), Some("service"));
 
-    assert_eq!(
-        manager_binary
-            .requires
-            .iter()
-            .map(alloc::string::String::as_str)
-            .collect::<alloc::vec::Vec<_>>(),
-        [
+    // The session manager activates and locks the Keychain. Neither it nor
+    // the capability broker should have outbound network authority.
+    assert_capabilities(
+        SERVICE_MANAGER_MANIFEST,
+        "/system/services/service-manager.service",
+        &[
+            "system.random.read",
+            "keychain.session",
             "fs.read.all",
             "process.inspect",
             "process.kill",
@@ -66,46 +71,51 @@ fn service_manifests_match_policy() {
             "capabilities.manage",
             "ipc.client",
             "ipc.server",
-            "net.connect",
-        ]
+        ],
     );
-    assert!(
-        manager_binary
-            .requires
-            .iter()
-            .any(|capability| capability == "service.register")
+    assert_capabilities(
+        CAPABILITY_MANIFEST,
+        "/system/services/capability.service",
+        &[
+            "fs.read.all",
+            "fs.write.all",
+            "process.spawn",
+            "process.inspect",
+            "system.random.read",
+            "system.time.read",
+            "service.register",
+            "capabilities.manage",
+            "account.authenticate",
+            "account.other.modify",
+            "io.port@0xcf8:8",
+            "device.input",
+            "display.read",
+            "input.keyboard",
+            "input.pointer",
+            "ipc.client",
+            "ipc.server",
+        ],
     );
-
-    let capability = match package::parse_manifest(CAPABILITY_MANIFEST) {
-        Some(manifest) => manifest,
-        None => panic!("capability manifest was rejected"),
-    };
-    let capability_binary = match capability.binary("/system/services/capability.service") {
-        Some(binary) => binary,
-        None => panic!("capability binary is missing"),
-    };
-    assert!(
-        capability_binary
-            .requires
-            .iter()
-            .any(|capability| capability == "capabilities.manage")
-    );
-    assert!(
-        capability_binary
-            .requires
-            .iter()
-            .any(|capability| capability == "net.connect")
-    );
-
     assert_capabilities(
         FILESYSTEM_MANIFEST,
         "/system/services/filesystem.service",
-        &["device.storage", "ipc.client", "ipc.server"],
+        &[
+            "device.storage",
+            "ipc.client",
+            "ipc.server",
+            "system.time.read",
+        ],
     );
     assert_capabilities(
         INPUT_MANIFEST,
         "/system/services/input.service",
-        &["fs.read.all", "ipc.client", "ipc.server"],
+        &[
+            "device.input",
+            "fs.read.all",
+            "ipc.client",
+            "ipc.server",
+            "process.inspect",
+        ],
     );
     assert_capabilities(
         DISPLAY_MANIFEST,
@@ -113,6 +123,7 @@ fn service_manifests_match_policy() {
         &[
             "device.gpu",
             "display.read",
+            "display.present",
             "dma.allocate",
             "ipc.client",
             "ipc.server",
@@ -125,10 +136,14 @@ fn service_manifests_match_policy() {
             "display.read",
             "fs.read.all",
             "input.keyboard",
+            "input.keyboard.global",
             "input.pointer",
+            "input.pointer.global",
             "ipc.client",
             "ipc.server",
+            "process.inspect",
             "process.spawn",
+            "system.random.read",
             "window.create",
             "window.overlay",
         ],
@@ -139,8 +154,10 @@ fn service_manifests_match_policy() {
         &[
             "fs.read.all",
             "process.spawn",
+            "process.inspect",
             "ipc.client",
             "ipc.server",
+            "input.keyboard.global",
             "net.connect",
             "net.tls.connect",
             "net.http.request",
@@ -150,8 +167,8 @@ fn service_manifests_match_policy() {
         BINDER_MANIFEST,
         "/system/applications/Binder.app/entry.elf",
         &[
-            "control-center.read",
             "fs.read.all",
+            "fs.write.user",
             "ipc.client",
             "ipc.server",
             "process.inspect",
@@ -159,6 +176,9 @@ fn service_manifests_match_policy() {
             "system.time.read",
             "window.create",
             "window.overlay",
+            "notification.manage",
+            "file-association.read",
+            "control-center.read",
         ],
     );
     assert_capabilities(
@@ -167,10 +187,12 @@ fn service_manifests_match_policy() {
         &[
             "fs.read.all",
             "fs.write.all",
+            "device.storage",
             "ipc.client",
             "ipc.server",
             "net.http.request",
             "signature.db.write",
+            "system.random.read",
             "system.time.read",
         ],
     );
@@ -183,6 +205,8 @@ fn service_manifests_match_policy() {
             "ipc.client",
             "ipc.server",
             "system.random.read",
+            "process.inspect",
+            "keychain.authentication",
         ],
     );
     assert_capabilities(
@@ -196,6 +220,7 @@ fn service_manifests_match_policy() {
             "fs.write.all",
             "ipc.client",
             "ipc.server",
+            "process.inspect",
             "settings.write",
             "system.time.read",
             "window.secure-overlay",
@@ -216,6 +241,7 @@ fn service_manifests_match_policy() {
         "/system/services/mboot-agent.service",
         &[
             "dma.allocate",
+            "ipc.client",
             "ipc.server",
             "process.inspect",
             "serial.access",
@@ -232,7 +258,10 @@ fn service_manifests_match_policy() {
             "ipc.client",
             "ipc.server",
             "process.inspect",
+            "process.kill",
             "process.spawn",
+            "system.random.read",
+            "window.modal.control",
         ],
     );
 
