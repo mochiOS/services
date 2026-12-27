@@ -37,6 +37,16 @@ impl SessionTeardown {
         )
     }
 
+    pub(crate) fn include_retired_shells(
+        self,
+        retired: &[u64],
+        owners: &BTreeMap<u64, NativeProcess>,
+    ) -> Result<Self, TeardownError> {
+        let mut roots = retired.to_vec();
+        roots.extend(self.roots);
+        Self::from_roots(roots, owners)
+    }
+
     /// Roll back only the roots recorded by this unpublished launch, in reverse
     /// creation order. Validate the whole batch before attempting any teardown.
     pub(crate) fn begin_failed_launch(

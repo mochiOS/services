@@ -1332,6 +1332,7 @@ fn resident(
             runtime.schedule_failed_session_cleanup();
         }
     }
+    let mut recovery = crate::shell_recovery::ShellRecovery::default();
     let mut pending_logout: Option<PendingLogout> = None;
     boot_status!("service-manager.service: resident requests enabled");
     // Logger persists the boot backlog through POSIX. Keep that disk I/O
@@ -1343,6 +1344,24 @@ fn resident(
         service_launcher::retry_failed_launch_cleanup();
         if let Some(runtime) = runtime.as_mut() {
             runtime.retry_failed_session_cleanup();
+            if pending_logout.is_none()
+                && let Some(session) = active_session.as_mut()
+                && let Ok(now) = platform::time::monotonic_milliseconds()
+                && recovery.due(now)
+                && runtime.session_processes.get(&session.binder_pid).is_some_and(NativeProcess::exited)
+                && runtime.session_processes.get(&session.workspace_pid).is_some_and(|p| !p.exited())
+            {
+                recovery.attempt(now);
+                match runtime.launch_session_image(FixedService::Binder, session.identity, session.id, None) {
+                    Ok(pid) => {
+                        runtime.unpublished_session_roots.retain(|id| *id != pid);
+                        recovery.retired.push(session.binder_pid);
+                        session.binder_pid = pid;
+                        platform::logln!("service-manager.service: restarted Binder.app pid={}", pid);
+                    }
+                    Err(error) => platform::logln!("service-manager.service: Binder restart failed: {error:?}"),
+                }
+            }
             if presenter_prewarm_allowed && active_session.is_some() && pending_logout.is_none() {
                 let permission_prepared = crate::portal::prewarm(
                     &mut runtime.permission_prompt,
@@ -1381,6 +1400,7 @@ fn resident(
                 Ok(true) => {
                     let previous = logout.session;
                     pending_logout = None;
+                    recovery = Default::default();
                     let _ = active_session.take();
                     // No authentication or new image may precede this gate.
                     active_session = runtime.login_next_session(previous);
@@ -1572,7 +1592,7 @@ fn resident(
                     session.workspace_pid,
                     session.binder_pid,
                     &runtime.session_processes,
-                ) {
+                ).and_then(|plan| plan.include_retired_shells(&recovery.retired, &runtime.session_processes)) {
                     Ok(plan) => {
                         pending_logout = Some(PendingLogout {
                             session,

@@ -85,6 +85,11 @@ impl NativeProcess {
         })
     }
 
+    pub(crate) fn exited(&self) -> bool {
+        platform::process::handle_status(self.handle)
+            .is_ok_and(|status| status.state == platform::process::PROCESS_STATE_EXITED)
+    }
+
     pub(crate) fn watch_target(&self) -> crate::process_watch::ProcessWatchTarget {
         crate::process_watch::ProcessWatchTarget::RetainedHandle(self.handle)
     }

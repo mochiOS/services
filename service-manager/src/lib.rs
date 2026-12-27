@@ -34,6 +34,7 @@ mod service_config;
 mod service_launcher;
 mod session;
 mod session_teardown;
+mod shell_recovery;
 mod spawn_support;
 
 #[cfg(not(test))]
