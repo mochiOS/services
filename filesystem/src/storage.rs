@@ -230,7 +230,18 @@ fn transfer_write<D: SectorDevice>(
         let lba = first_lba
             .checked_add(current / SECTOR_BYTES as u64)
             .ok_or(PartitionIoError::OffsetOverflow)?;
-        if offset_in_sector != 0 || count != SECTOR_BYTES {
+        // Keep aligned metadata (including both halves of the ext4 superblock)
+        // in one device request. Partial edges still need read-modify-write.
+        if offset_in_sector == 0 && count == SECTOR_BYTES {
+            let bytes = (source.len() - consumed).min(MAX_TRANSFER_BYTES) / SECTOR_BYTES * SECTOR_BYTES;
+            let next = current.checked_add(bytes as u64).ok_or(PartitionIoError::OffsetOverflow)?;
+            device.write_sectors(lba, &source[consumed..consumed + bytes])
+                .map_err(PartitionIoError::Device)?;
+            consumed += bytes;
+            current = next;
+            continue;
+        }
+        {
             device
                 .read_sectors(lba, &mut sector)
                 .map_err(PartitionIoError::Device)?;
@@ -276,6 +287,16 @@ mod tests {
         fn flush(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn superblock_is_not_split_across_requests() {
+        let mut disk = CountingDisk::new();
+        // Simulate a lost completion after the first device write.
+        disk.fail_after_write = true;
+        assert!(transfer_write(&mut disk, 0, 1024, &[42; 1024]).is_err());
+        assert_eq!(&disk.disk.0[1024..2048], &[42; 1024]);
+        assert_eq!(disk.reads, 0);
     }
 
     struct CountingDisk {
