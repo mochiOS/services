@@ -1535,48 +1535,10 @@ fn resident(
             );
             continue;
         };
-        presenter_prewarm_allowed = false;
-        if let Err(error) = consent_session.native(session.id, false) {
-            reply_session_status(sender, request.action, session.id, errno(error) as i32);
-            continue;
-        }
-        let locked = runtime
-            .keychain
-            .as_ref()
-            .is_some_and(|process| crate::keychain_control::lock(process).is_ok());
-        if !locked {
-            reply_session_status(
-                sender,
-                request.action,
-                session.id,
-                mochi_user_syscall::EIO as i32,
-            );
-            continue;
-        }
-        match request.action {
-            platform::session_control::Action::Lock => {
-                let status =
-                    match runtime.authenticate_session(Some(session.identity.uid)) {
-                        Some(identity) if identity == session.identity => {
-                            match runtime.keychain.as_ref().map(|process| {
-                                crate::keychain_control::activate(process, identity.uid)
-                            }) {
-                                Some(Ok(())) => 0,
-                                _ => mochi_user_syscall::EIO as i32,
-                            }
-                        }
-                        Some(_) => mochi_user_syscall::EACCES as i32,
-                        None => mochi_user_syscall::EIO as i32,
-                    };
-                let status = if status == 0 {
-                    consent_session.native(session.id, true).err()
-                        .map_or(0, |error| errno(error) as i32)
-                } else {
-                    status
-                };
-                presenter_prewarm_allowed = status == 0;
-                reply_session_status(sender, request.action, session.id, status);
-            }
+        // Resolve every retained owner before changing the active session.
+        // A rejected logout must leave the keychain and consent UI usable.
+        let prepared = match request.action {
+            platform::session_control::Action::Lock => None,
             platform::session_control::Action::LogOut => {
                 let Some(endpoint) = runtime.posix_endpoint else {
                     reply_session_status(
@@ -1593,30 +1555,74 @@ fn resident(
                     session.binder_pid,
                     &runtime.session_processes,
                 ).and_then(|plan| plan.include_retired_shells(&recovery.retired, &runtime.session_processes)) {
-                    Ok(plan) => {
-                        pending_logout = Some(PendingLogout {
-                            session,
-                            sender,
-                            plan,
-                            client: mochios_posix_client::Client::new(
-                                mochios_posix_client::SyscallEndpointTransport::new(endpoint),
-                            ),
-                            acknowledged: false,
-                            last_error: None,
-                        });
-                    }
-                    Err(error) => reply_session_status(
+                    Ok(plan) => Some(PendingLogout {
+                        session,
                         sender,
-                        request.action,
-                        session.id,
-                        match error {
-                            TeardownError::InvalidRoot => mochi_user_syscall::EINVAL as i32,
-                            TeardownError::MissingOwner => mochios_posix_protocol::STATUS_ESRCH,
-                        },
-                    ),
+                        plan,
+                        client: mochios_posix_client::Client::new(
+                            mochios_posix_client::SyscallEndpointTransport::new(endpoint),
+                        ),
+                        acknowledged: false,
+                        last_error: None,
+                    }),
+                    Err(error) => {
+                        reply_session_status(
+                            sender,
+                            request.action,
+                            session.id,
+                            match error {
+                                TeardownError::InvalidRoot => mochi_user_syscall::EINVAL as i32,
+                                TeardownError::MissingOwner => mochios_posix_protocol::STATUS_ESRCH,
+                            },
+                        );
+                        continue;
+                    }
                 }
             }
+        };
+        let Some(keychain) = runtime.keychain.as_ref() else {
+            reply_session_status(sender, request.action, session.id, mochi_user_syscall::EIO as i32);
+            continue;
+        };
+        presenter_prewarm_allowed = false;
+        if let Err(error) = consent_session.native(session.id, false) {
+            reply_session_status(sender, request.action, session.id, errno(error) as i32);
+            continue;
         }
+        if crate::keychain_control::lock(keychain).is_err() {
+            reply_session_status(
+                sender,
+                request.action,
+                session.id,
+                mochi_user_syscall::EIO as i32,
+            );
+            continue;
+        }
+        if let Some(logout) = prepared {
+            pending_logout = Some(logout);
+            continue;
+        }
+        let status =
+            match runtime.authenticate_session(Some(session.identity.uid)) {
+                Some(identity) if identity == session.identity => {
+                    match runtime.keychain.as_ref().map(|process| {
+                        crate::keychain_control::activate(process, identity.uid)
+                    }) {
+                        Some(Ok(())) => 0,
+                        _ => mochi_user_syscall::EIO as i32,
+                    }
+                }
+                Some(_) => mochi_user_syscall::EACCES as i32,
+                None => mochi_user_syscall::EIO as i32,
+            };
+        let status = if status == 0 {
+            consent_session.native(session.id, true).err()
+                .map_or(0, |error| errno(error) as i32)
+        } else {
+            status
+        };
+        presenter_prewarm_allowed = status == 0;
+        reply_session_status(sender, request.action, session.id, status);
     }
 }
 
