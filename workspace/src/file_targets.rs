@@ -30,13 +30,33 @@ struct Stage {
     file: ObjectHandleAttachment<u32>,
     _owned: OwnedObjectHandle,
 }
+// Ignore access time: reading a document must never invalidate a save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision(u64, u64, i64, i64, i64, i64, i64);
+
+fn revision(s: p::FileStatus) -> Revision {
+    Revision(s.device, s.inode, s.size, s.modification_time_seconds,
+        s.modification_time_nanoseconds, s.change_time_seconds, s.change_time_nanoseconds)
+}
+
+fn current(client: &Client, parent: ObjectHandleAttachment<u32>, name: &str) -> Result<Option<Revision>, u64> {
+    match client.stat_at(StatAtBase::Directory(parent), p::STAT_NOFOLLOW, name) {
+        Ok(status) if status.mode & 0o170000 == 0o100000 => Ok(Some(revision(status))),
+        Err(mochios_posix_client::ClientError::Remote(-2)) => Ok(None),
+        Ok(_) => Err(13),
+        Err(e) => Err(error::posix_errno(e)),
+    }
+}
+
 struct Target {
+    expected: Option<Revision>,
     parent: ObjectHandleAttachment<u32>,
     _owned: OwnedObjectHandle,
     save: Transaction<Stage>,
 }
 
 struct DirectoryBackend<'a> {
+    expected: &'a mut Option<Revision>,
     client: &'a Client,
     parent: ObjectHandleAttachment<u32>,
 }
@@ -67,6 +87,10 @@ impl Backend for DirectoryBackend<'_> {
         self.client.fsync(file.file).map_err(error::posix_errno)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), u64> {
+        // Revalidate after syncing the staged bytes, immediately before publish.
+        if current(self.client, self.parent, to)? != *self.expected {
+            return Err(11);
+        }
         self.client
             .rename_at(
                 StatAtBase::Directory(self.parent),
@@ -74,7 +98,9 @@ impl Backend for DirectoryBackend<'_> {
                 StatAtBase::Directory(self.parent),
                 to,
             )
-            .map_err(error::posix_errno)
+            .map_err(error::posix_errno)?;
+        *self.expected = current(self.client, self.parent, to)?;
+        Ok(())
     }
     fn remove(&mut self, name: &str) -> Result<(), u64> {
         match self
@@ -112,6 +138,7 @@ impl Targets {
         let mut backend = DirectoryBackend {
             client,
             parent: target.parent,
+            expected: &mut target.expected,
         };
         let file = target.save.begin(&mut backend, name)?.file;
         let handle = match platform::handle::duplicate(file.handle, file.rights & FILE_RIGHTS) {
@@ -132,6 +159,7 @@ impl Targets {
         target.save.abort(&mut DirectoryBackend {
             client,
             parent: target.parent,
+            expected: &mut target.expected,
         })
     }
 
@@ -139,6 +167,7 @@ impl Targets {
         if target.save.commit(&mut DirectoryBackend {
             client,
             parent: target.parent,
+            expected: &mut target.expected,
         })? {
             Ok(())
         } else {
@@ -245,17 +274,19 @@ impl Targets {
             platform::handle::create_provider_object(self.endpoint.ok_or(("Invalid file or folder.", 11u64))?, id, RIGHTS)
                 .map_err(|e| ("Cannot create the save target.", error::native_errno(e)))?;
         let native_owner = OwnedObjectHandle(native);
-        let mode = if let Some((file, _)) = opened.as_ref() {
-            client.fstat(*file).map_err(|e| ("Cannot inspect file access.", error::posix_errno(e)))?.mode & 0o777
+        let (mode, expected) = if let Some((file, _)) = opened.as_ref() {
+            let status = client.fstat(*file).map_err(|e| ("Cannot inspect file access.", error::posix_errno(e)))?;
+            (status.mode & 0o777, Some(revision(status)))
         } else {
             match client.stat_at(StatAtBase::Directory(parent), p::STAT_NOFOLLOW, &name) {
-                Ok(status) if status.mode & 0o170000 == 0o100000 => status.mode & 0o777,
-                Err(mochios_posix_client::ClientError::Remote(-2)) => 0o600,
+                Ok(status) if status.mode & 0o170000 == 0o100000 => (status.mode & 0o777, Some(revision(status))),
+                Err(mochios_posix_client::ClientError::Remote(-2)) => (0o600, None),
                 Ok(_) => return Err(("Cannot use this destination.", 13)),
                 Err(error) => return Err(("Cannot inspect the destination.", error::posix_errno(error))),
             }
         };
         let mut target = Target {
+            expected,
             parent,
             _owned: owned,
             save: Transaction::new(name, mode),
