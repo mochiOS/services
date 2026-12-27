@@ -397,7 +397,7 @@ impl Runtime {
 
     fn authenticate_session(
         &mut self,
-        lock_uid: Option<u32>,
+        lock_user: Option<alloc::string::String>,
     ) -> Option<platform::service_ready::SessionIdentity> {
         let mut handshake = match ReadyHandshake::create() {
             Ok(handshake) => handshake,
@@ -413,7 +413,7 @@ impl Runtime {
         let process = match service_launcher::spawn_secure_ui(
             self.logger_endpoint,
             target,
-            lock_uid.map_or(
+            lock_user.map_or(
                 service_launcher::LoginMode::AfterLogout,
                 service_launcher::LoginMode::Unlock,
             ),
@@ -1545,8 +1545,18 @@ fn resident(
         };
         // Resolve every retained owner before changing the active session.
         // A rejected logout must leave the keychain and consent UI usable.
+        enum PreparedAction {
+            Lock(alloc::string::String),
+            LogOut(PendingLogout),
+        }
         let prepared = match request.action {
-            platform::session_control::Action::Lock => None,
+            platform::session_control::Action::Lock => {
+                let Some(user) = service_launcher::session_user(session.identity.uid) else {
+                    reply_session_status(sender, request.action, session.id, mochi_user_syscall::EIO as i32);
+                    continue;
+                };
+                PreparedAction::Lock(user.name)
+            }
             platform::session_control::Action::LogOut => {
                 let Some(endpoint) = runtime.posix_endpoint else {
                     reply_session_status(
@@ -1563,7 +1573,7 @@ fn resident(
                     session.binder_pid,
                     &runtime.session_processes,
                 ).and_then(|plan| plan.include_retired_shells(&recovery.retired, &runtime.session_processes)) {
-                    Ok(plan) => Some(PendingLogout {
+                    Ok(plan) => PreparedAction::LogOut(PendingLogout {
                         session,
                         sender,
                         plan,
@@ -1606,12 +1616,15 @@ fn resident(
             );
             continue;
         }
-        if let Some(logout) = prepared {
-            pending_logout = Some(logout);
-            continue;
-        }
+        let lock_user = match prepared {
+            PreparedAction::LogOut(logout) => {
+                pending_logout = Some(logout);
+                continue;
+            }
+            PreparedAction::Lock(name) => name,
+        };
         let status =
-            match runtime.authenticate_session(Some(session.identity.uid)) {
+            match runtime.authenticate_session(Some(lock_user)) {
                 Some(identity) if identity == session.identity => {
                     match runtime.keychain.as_ref().map(|process| {
                         crate::keychain_control::activate(process, identity.uid)

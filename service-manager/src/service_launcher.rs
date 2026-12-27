@@ -411,7 +411,7 @@ fn append_filesystem_handle(
 pub(crate) enum LoginMode {
     Boot,
     AfterLogout,
-    Unlock(u32),
+    Unlock(alloc::string::String),
 }
 
 pub(crate) fn spawn_secure_ui(
@@ -431,9 +431,8 @@ pub(crate) fn spawn_secure_ui(
     match mode {
         LoginMode::Boot => arguments.push(alloc::string::String::from("--initial-login")),
         LoginMode::AfterLogout => {}
-        LoginMode::Unlock(uid) => {
-            let user = session_user(uid).ok_or_else(|| sys_error(mochi_user_syscall::EINVAL))?;
-            arguments.push(alloc::format!("{LOCK_USER_ARG_PREFIX}{}", user.name));
+        LoginMode::Unlock(name) => {
+            arguments.push(alloc::format!("{LOCK_USER_ARG_PREFIX}{name}"));
         }
     }
     append_posix_handle(&mut arguments, Some(posix_endpoint));
@@ -533,7 +532,7 @@ pub(crate) fn spawn_presentation_probe(
     )
 }
 
-fn session_user(uid: u32) -> Option<mochios_user_database::UserRecord> {
+pub(crate) fn session_user(uid: u32) -> Option<mochios_user_database::UserRecord> {
     use mochios_user_database::{DATABASE_PATH, UserDatabase};
 
     let bytes = std::fs::read(DATABASE_PATH).ok()?;

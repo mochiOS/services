@@ -30,7 +30,9 @@ fn resident_logout_uses_only_retained_process_owners_and_keeps_its_rpc_client() 
     assert!(begin.contains("&runtime.session_processes"));
     let (begin, commit) = begin.split_once("if let Err(error) = consent_session.native(session.id, false)").unwrap();
     assert!(begin.contains("include_retired_shells"));
-    assert!(begin.contains("Some(PendingLogout"));
+    assert!(begin.contains("PreparedAction::LogOut(PendingLogout"));
+    assert!(source.find("service_launcher::session_user(session.identity.uid)").unwrap()
+        < source.rfind("keychain_control::lock(keychain)").unwrap());
     assert!(!begin.contains("keychain_control::lock"));
     assert!(begin.find("Some(keychain)").unwrap()
         < begin.find("presenter_prewarm_allowed = false").unwrap());
