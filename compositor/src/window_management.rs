@@ -184,6 +184,74 @@ pub(crate) fn set_deferred_input(
     reply
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Dispatch {
+    enabled: bool,
+    pending_since: Option<u64>,
+}
+
+impl Dispatch {
+    pub(crate) fn ack(&mut self) {
+        self.enabled = true;
+        self.pending_since = None;
+    }
+
+    fn overdue(&mut self, now: u64, send: impl FnOnce() -> bool) -> bool {
+        if !self.enabled { return false; }
+        if let Some(start) = self.pending_since {
+            return now.saturating_sub(start) >= 8000;
+        }
+        if send() { self.pending_since = Some(now); }
+        false
+    }
+}
+
+#[test]
+fn dispatch_requires_opt_in_delivery_and_a_continuous_timeout() {
+    let mut watch = Dispatch::default();
+    assert!(!watch.overdue(1, || panic!()));
+    watch.ack();
+    assert!(!watch.overdue(2, || false));
+    assert!(!watch.overdue(9000, || true));
+    assert!(!watch.overdue(16999, || panic!()));
+    assert!(watch.overdue(17000, || panic!()));
+    watch.ack();
+    assert!(!watch.overdue(18000, || true));
+}
+
+pub(crate) fn watch_focus(
+    clients: &[Client], surfaces: &mut [Surface], windows: &[Window],
+    focus: Option<usize>, sessions: &[ModalSession], client: ClientId, sender: u64,
+) -> [u8; 16] {
+    let mut reply = [0; 16];
+    if !authorized(clients, client, sender) {
+        put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EACCES));
+        return reply;
+    }
+    let focus = focus.filter(|_| !shell_activation_blocked(surfaces, sessions));
+    for (index, surface) in surfaces.iter_mut().enumerate() {
+        if Some(index) != focus { surface.dispatch.pending_since = None; }
+    }
+    let Some(index) = focus else { return reply };
+    let Some(window) = windows.iter().find(|w| w.live &&
+        content_surface_index_for_window(surfaces, w) == Some(index)) else { return reply };
+    let s = &mut surfaces[index];
+    if !s.live || !s.visible || s.role != SurfaceRole::Toplevel || protected(s) || s.event_endpoint == 0 {
+        return reply;
+    }
+    let Ok(now) = platform::time::monotonic_milliseconds() else { return reply };
+    let mut ping = [0; 32];
+    put_u32(&mut ping, 0, wire::EVENT_DISPATCH);
+    put_u64(&mut ping, 4, s.token);
+    if s.dispatch.overdue(now, || platform::ipc::send(s.event_endpoint, &ping).is_ok())
+        && let Ok(pid) = u32::try_from(s.owner_process)
+    {
+        put_u32(&mut reply, 4, pid);
+        put_u64(&mut reply, 8, window.token);
+    }
+    reply
+}
+
 pub(crate) fn snapshot(
     clients: &[Client],
     surfaces: &[Surface],

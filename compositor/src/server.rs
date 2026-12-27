@@ -299,6 +299,20 @@ fn handle_request(
         return reply;
     };
     match opcode {
+        wm::DISPATCH_READY => {
+            if request.len() == 12 && let Some(surface) = surfaces.iter_mut().find(|s|
+                s.live && s.owner == client && Some(s.token) == read_u64(request, 4))
+            {
+                surface.dispatch.ack();
+            } else {
+                put_u32(&mut reply, 0, errno_status(mochi_user_syscall::EINVAL));
+            }
+            return reply;
+        }
+        wm::WATCH_FOCUS => {
+            return crate::window_management::watch_focus(clients, surfaces, windows,
+                *keyboard_focus, modal_sessions, client, sender);
+        }
         wm::PRESENT | wm::CLOSE | wm::ACTIVATE_DESKTOP_PROCESS => {
             return crate::window_management::handle_request(
                 clients,

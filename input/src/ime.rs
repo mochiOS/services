@@ -136,7 +136,24 @@ impl InputMethod {
         self.enabled
     }
 
+    pub fn prefetch(&mut self) {
+        self.request_dictionary(mochi_user_syscall::memory::available_mib(), true);
+    }
+
     pub fn warmup(&mut self) {
+        if self.warmup.is_some() {
+            self.request_dictionary(mochi_user_syscall::memory::available_mib(), false);
+        }
+    }
+
+    fn request_dictionary(&mut self, free_mib: Option<u64>, speculative: bool) {
+        // The full Japanese dictionary retains ~165 MiB and needs another
+        // ~156 MiB during decoding. Keep room for input and the first app.
+        // Leave the sender intact so the next conversion can retry.
+        let headroom = if speculative { 512 } else { 384 };
+        if free_mib.is_some_and(|free| free < headroom) {
+            return;
+        }
         if let Some(warmup) = self.warmup.take()
             && warmup.send(()).is_err()
         {
@@ -267,7 +284,11 @@ mod tests {
         .unwrap();
         assert_eq!(ready.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert!(!input.enabled());
-        input.warmup();
+        input.request_dictionary(Some(400), true);
+        input.request_dictionary(Some(320), false);
+        assert!(input.warmup.is_some());
+        assert_eq!(ready.try_recv(), Err(mpsc::TryRecvError::Empty));
+        input.request_dictionary(Some(400), false);
         ready
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();

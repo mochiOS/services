@@ -170,7 +170,11 @@ fn spawn_authorized(
     }
     // Back off discretionary application launches before system services
     // run out of working space. Service bootstrap uses a separate path.
-    if mochi_user_syscall::memory::available_mib().is_some_and(|free| free < 32) {
+    // A terminal child with inherited streams must still be able to start
+    // after its parent has allocated the first window. Keep a service reserve
+    // on both paths. The estimates are admission checks, not memory quotas.
+    let headroom_mib = if stdio.is_some() { 64 } else { 128 };
+    if mochi_user_syscall::memory::available_mib().is_some_and(|free| free < headroom_mib) {
         return Err(mochi_user_syscall::SysError::from_raw(mochi_user_syscall::ENOMEM as i64));
     }
     let entry_path = arguments.path;

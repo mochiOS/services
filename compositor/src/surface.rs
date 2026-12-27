@@ -136,6 +136,7 @@ pub(crate) struct GpuSurfaceState {
 
 #[derive(Clone)]
 pub(crate) struct Surface {
+    pub(crate) dispatch: crate::window_management::Dispatch,
     pub(crate) input_regions: Vec<Rect>,
     pub(crate) text_input: bool,
     pub(crate) accessibility_focus:
@@ -196,6 +197,7 @@ impl Surface {
     }
     pub(crate) fn empty() -> Self {
         Self {
+            dispatch: Default::default(),
             input_regions: Vec::new(),
             text_input: false,
             accessibility_focus: None,
@@ -244,6 +246,7 @@ impl Surface {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.dispatch = Default::default();
         self.text_input = false;
         self.deferred_input = None;
         self.keyboard_capture.set(None);

@@ -754,7 +754,7 @@ fn main() {
         if buf[..len] == platform::input::IME_WARMUP_REQUEST {
             let status =
                 if platform::capability::check_thread(sender, "capabilities.manage") == Ok(1) {
-                    input_method.warmup();
+                    input_method.prefetch();
                     0u64
                 } else {
                     platform::syscall::NativeError::AccessDenied.into_raw()
