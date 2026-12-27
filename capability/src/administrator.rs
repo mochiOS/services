@@ -642,6 +642,14 @@ fn create_home(user: &mochios_user_database::UserRecord) -> Result<(), SysError>
     if !parent.is_dir() || parent.uid() != 0 || parent.mode() & 0o022 != 0 {
         return Err(denied());
     }
+    let libraries = fs::symlink_metadata("/libraries/users").map_err(io)?;
+    if !libraries.is_dir() || libraries.uid() != 0 || libraries.mode() & 0o022 != 0 {
+        return Err(denied());
+    }
+    let library = format!("/libraries/users/{}", user.name);
+    fs::create_dir(&library).map_err(io)?;
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o700)).map_err(io)?;
+    chown(&library, Some(user.uid), Some(user.gid)).map_err(io)?;
     fs::create_dir(&user.home).map_err(io)?;
     fs::set_permissions(&user.home, fs::Permissions::from_mode(0o700)).map_err(io)?;
     for name in [
