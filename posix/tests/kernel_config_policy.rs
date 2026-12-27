@@ -187,3 +187,45 @@ fn memory_object_extent_is_an_explicit_bounded_native_setting() {
     assert!(create.contains("SharedMemory::new_resizable(length, maximum_pages)"));
     assert!(create.contains("SharedMemory::new(length, maximum_pages)"));
 }
+
+#[allow(dead_code)]
+mod task {
+    pub mod ids {
+        include!("../../../core/src/task/ids.rs");
+    }
+}
+
+#[path = "../../../core/src/task/scheduler/time_slice.rs"]
+mod time_slice;
+
+#[test]
+fn scheduler_uses_configured_priority_boundaries_and_foreground_override() {
+    use time_slice::time_slice_ticks_for_thread as ticks;
+    let s = config::kernel().scheduler;
+    let normal = s.interactive_priority_threshold + 1;
+    assert_eq!(ticks(false, normal - 1, 0, 0), s.interactive_max_ticks());
+    assert_eq!(ticks(false, normal, 0, 0), s.normal_ticks());
+    assert_eq!(
+        ticks(false, s.cpu_bias_priority_threshold - 1, 0, 0),
+        s.normal_ticks()
+    );
+    assert_eq!(
+        ticks(false, s.cpu_bias_priority_threshold, 0, 0),
+        s.cpu_bound_ticks()
+    );
+    assert_eq!(
+        ticks(false, s.low_priority_threshold - 1, 0, 0),
+        s.cpu_bound_ticks()
+    );
+    assert_eq!(
+        ticks(false, s.low_priority_threshold, 0, 0),
+        s.background_ticks()
+    );
+    assert_eq!(
+        ticks(false, s.low_priority_threshold + 16, 0, 0),
+        s.background_ticks() + 1
+    );
+    assert_eq!(ticks(false, normal, 0, 4), s.cpu_bound_ticks());
+    assert_eq!(ticks(false, normal, 6, 0), s.interactive_min_ticks());
+    assert_eq!(ticks(true, u8::MAX, 0, 4), s.interactive_min_ticks());
+}
