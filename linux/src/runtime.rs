@@ -449,6 +449,9 @@ fn update_window(instance: u64, active: &mut ActiveWindow, host: &mut HostClient
     let Ok(info) = host.window_info(instance, active.host_window) else {
         return;
     };
+    if !crate::codec::valid_frame(info.width, info.height, info.frame_size, info.encoded_size) {
+        return;
+    }
     if active.surface.is_none() {
         active.surface = Surface::create(info.width, info.height).ok();
     }
@@ -462,7 +465,7 @@ fn update_window(instance: u64, active: &mut ActiveWindow, host: &mut HostClient
         return;
     }
     let mut encoded = Vec::new();
-    if info.encoded_size == 0 || encoded.try_reserve_exact(info.encoded_size).is_err() {
+    if encoded.try_reserve_exact(info.encoded_size).is_err() {
         return;
     }
     active.pending_frame = Some(PendingFrame {
