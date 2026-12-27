@@ -1583,6 +1583,83 @@ fn buffered_filesystem() -> (Ext4, Arc<Mutex<BufferedDiskState>>) {
     (filesystem, state)
 }
 
+fn open_flush_target(service: &mut FilesystemService, path: &[u8]) -> u64 {
+    service
+        .open_at(
+            protocol::Header {
+                flags: protocol::OPEN_AT_READ | protocol::OPEN_AT_WRITE | protocol::OPEN_AT_CREATE,
+                mode: 0o600,
+                ..Default::default()
+            },
+            path,
+            PathAnchors::default(),
+            root_credentials(),
+        )
+        .unwrap()
+        .header
+        .open_id
+}
+
+#[test]
+fn sync_flushes_root_before_namespace_creation() {
+    let (root, data) = buffered_filesystem();
+    let mut service = FilesystemService::new(root);
+    let request = protocol::Header {
+        opcode: protocol::OP_SYNC,
+        ..Default::default()
+    };
+    assert_eq!(service.handle(request, &[]).header.status, 0);
+    assert_eq!(data.lock().unwrap().flushes, 1);
+    data.lock().unwrap().fail_flush = true;
+    assert_eq!(service.handle(request, &[]).header.status, -5);
+}
+
+#[test]
+fn sync_attempts_every_volume_even_after_a_failed_flush_and_can_retry() {
+    let (root, data) = buffered_filesystem();
+    let (mounted, other) = buffered_filesystem();
+    let mut service = FilesystemService::new(root);
+    service
+        .configure_memory_updates(Box::new(UnmappedUpdates))
+        .unwrap();
+    service.mount_volume(b"/outside", mounted).unwrap();
+    let first = open_flush_target(&mut service, b"/flush-target");
+    let second = open_flush_target(&mut service, b"/outside/flush-target");
+    service.provider_write(first, b"one").unwrap();
+    service.provider_write(second, b"two").unwrap();
+
+    let request = protocol::Header {
+        opcode: protocol::OP_SYNC,
+        request_id: 42,
+        ..Default::default()
+    };
+    data.lock().unwrap().fail_flush = true;
+    let response = service.handle(request, &[]).header;
+    assert_eq!(response.request_id, 42);
+    assert_eq!(response.status, -5);
+    {
+        let state = data.lock().unwrap();
+        assert_ne!(state.working, state.durable);
+    }
+    {
+        let state = other.lock().unwrap();
+        assert_eq!(state.flushes, 1);
+        assert_eq!(state.working, state.durable);
+    }
+
+    data.lock().unwrap().fail_flush = false;
+    other.lock().unwrap().fail_flush = true;
+    service.provider_write(second, b"three").unwrap();
+    assert_eq!(service.handle(request, &[]).header.status, -5);
+    other.lock().unwrap().fail_flush = false;
+    assert_eq!(service.handle(request, &[]).header.status, 0);
+    for disk in [data, other] {
+        let state = disk.lock().unwrap();
+        assert_eq!(state.flushes, 3);
+        assert_eq!(state.durable, state.working);
+    }
+}
+
 #[test]
 fn sync_uses_the_open_objects_actual_volume_and_propagates_device_flush_failure() {
     let (root, data) = buffered_filesystem();
@@ -1592,26 +1669,8 @@ fn sync_uses_the_open_objects_actual_volume_and_propagates_device_flush_failure(
         .configure_memory_updates(Box::new(UnmappedUpdates))
         .unwrap();
     service.mount_volume(b"/outside", mounted).unwrap();
-    let open = |service: &mut FilesystemService, path: &[u8]| {
-        service
-            .open_at(
-                protocol::Header {
-                    flags: protocol::OPEN_AT_READ
-                        | protocol::OPEN_AT_WRITE
-                        | protocol::OPEN_AT_CREATE,
-                    mode: 0o600,
-                    ..Default::default()
-                },
-                path,
-                PathAnchors::default(),
-                root_credentials(),
-            )
-            .unwrap()
-            .header
-            .open_id
-    };
-    let first = open(&mut service, b"/flush-target");
-    let second = open(&mut service, b"/outside/flush-target");
+    let first = open_flush_target(&mut service, b"/flush-target");
+    let second = open_flush_target(&mut service, b"/outside/flush-target");
     service.provider_write(first, b"one").unwrap();
     service.provider_write(second, b"two").unwrap();
     {

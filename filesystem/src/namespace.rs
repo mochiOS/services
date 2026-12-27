@@ -102,6 +102,19 @@ impl Namespace {
             .count()
     }
 
+    pub(crate) fn flush_volumes(&self) -> Result<(), i32> {
+        // A device failure must not prevent unrelated volumes from reaching disk.
+        let mut first_error = None;
+        for volume in &self.volumes {
+            if let Volume::Ext4(filesystem) = volume {
+                if let Err(error) = filesystem.flush() {
+                    first_error.get_or_insert_with(|| errno(error));
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     pub fn new(filesystem: Ext4) -> Result<Self, i32> {
         let owner = Arc::new(());
         let root = Node {

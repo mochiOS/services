@@ -347,7 +347,11 @@ impl FilesystemService {
             protocol::OP_SYMLINK => self.symlink(request, payload),
             protocol::OP_TRUNCATE => self.truncate(request),
             protocol::OP_READLINK => self.read_link(request),
-            protocol::OP_SYNC => Ok(self.success(request)),
+            protocol::OP_SYNC => match &self.namespace {
+                Some(namespace) => namespace.flush_volumes(),
+                None => self.fs.flush().map_err(errno),
+            }
+            .map(|()| self.success(request)),
             protocol::OP_SETATTR => self.set_attr(request, payload),
             protocol::OP_OPEN_AT
             | protocol::OP_STAT_AT
