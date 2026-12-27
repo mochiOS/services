@@ -740,11 +740,25 @@ fn notify_decoration_focus(surfaces: &[Surface], content: &Surface, kind: u32) {
     }
 }
 
+// Secure UI owns the keyboard until its last visible overlay closes.
+// Use the same z ordering as hit testing, including ties.
+fn secure_keyboard_owner(surfaces: &[Surface]) -> Option<usize> {
+    surfaces.iter().enumerate()
+        .filter(|(_, surface)| {
+            surface.role == SurfaceRole::SecureOverlay
+                && crate::surface::surface_is_visible(surfaces, surface)
+        })
+        .max_by_key(|(_, surface)| surface.z)
+        .map(|(index, _)| index)
+}
+
 pub(crate) fn update_keyboard_focus(
     surfaces: &[Surface],
     keyboard_focus: &mut Option<usize>,
     next: Option<usize>,
 ) {
+    // Allow teardown to clear focus before removing a surface.
+    let next = next.map(|index| secure_keyboard_owner(surfaces).unwrap_or(index));
     if *keyboard_focus == next {
         return;
     }
@@ -1087,6 +1101,13 @@ pub(crate) fn handle_input_event(
                 }
                 return None;
             }
+            // A menu or process-local modal left open behind Secure UI
+            // must not intercept authentication input.
+            if shell_blocked && let Some(owner) = secure_keyboard_owner(surfaces) {
+                update_keyboard_focus(surfaces, keyboard_focus, Some(owner));
+                send_key_event(&surfaces[owner], event);
+                return None;
+            }
             match context_menu.route_key(event) {
                 MenuKeyRoute::Manager => {
                     if !shell_blocked && let Some(panel) = context_menu.manager_panel(surfaces) {
@@ -1108,7 +1129,7 @@ pub(crate) fn handle_input_event(
             if target != *keyboard_focus {
                 update_keyboard_focus(surfaces, keyboard_focus, target);
             }
-            if let Some(index) = target {
+            if let Some(index) = *keyboard_focus {
                 if let Some(surface) = surfaces.get(index)
                     && surface.live
                 {
@@ -1156,6 +1177,36 @@ mod tests {
     use crate::state::ModalSession;
     use crate::surface::{Surface, SurfaceHandle, SurfaceRole};
     use crate::window::{Window, WindowId};
+
+    #[test]
+    fn secure_keyboard_owner_survives_new_windows_and_yields_on_close() {
+        let mut surfaces = [Surface::empty(), Surface::empty(), Surface::empty()];
+        for surface in &mut surfaces {
+            surface.live = true;
+            surface.visible = true;
+        }
+        surfaces[0].role = SurfaceRole::SecureOverlay;
+        surfaces[1].role = SurfaceRole::Toplevel;
+        surfaces[1].z = 99;
+        surfaces[2].role = SurfaceRole::SystemModal;
+        let mut focus = Some(0);
+        for requested in [1, 2] {
+            super::update_keyboard_focus(&surfaces, &mut focus, Some(requested));
+            assert_eq!(focus, Some(0));
+        }
+        surfaces[2].role = SurfaceRole::SecureOverlay;
+        surfaces[2].z = 2;
+        assert_eq!(super::secure_keyboard_owner(&surfaces), Some(2));
+        super::update_keyboard_focus(&surfaces, &mut focus, Some(2));
+        assert_eq!(focus, Some(2));
+        surfaces[2].visible = false;
+        super::restore_keyboard_focus(&surfaces, &mut focus);
+        assert_eq!(focus, Some(0));
+        surfaces[0].live = false;
+        assert_eq!(super::secure_keyboard_owner(&surfaces), None);
+        super::restore_keyboard_focus(&surfaces, &mut focus);
+        assert_eq!(focus, Some(1));
+    }
 
     #[test]
     fn button_delivery_retries_without_changing_its_surface_event_or_serial() {
