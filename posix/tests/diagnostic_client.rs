@@ -32,7 +32,7 @@ mod syscall {
     }
 }
 
-#[path = "../../../user/crates/platform/src/diagnostic.rs"]
+#[path = "../../../user/crates/platform/src/diagnostic/history.rs"]
 mod diagnostic;
 
 fn response(bytes: u64, next_cursor: u64, dropped: u64) {

@@ -14,7 +14,6 @@ requires = [
     "fs.write.all",
     "ipc.client",
     "ipc.server",
-    "kernel.debug",
     "process.inspect",
     "system.random.read",
     "system.time.read",

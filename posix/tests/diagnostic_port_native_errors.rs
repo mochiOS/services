@@ -117,18 +117,21 @@ mod util {{pub mod console {{
     let source = include_str!("../../../core/src/syscall/io.rs");
     program = program.replace(
         "@DIRECT@",
-        probe::between(
+        &probe::definition(
             include_str!("../../../core/src/util/console.rs"),
             "pub fn try_write_direct(",
-            "struct HypervisorConsole",
         ),
     );
     program.push_str(&source[source.find("fn caller_has_port_io_access(").unwrap()..]);
-    program.push_str(probe::between(
-        include_str!("../../../core/src/util/console.rs"),
+    let console = include_str!("../../../core/src/util/console.rs");
+    for declaration in [
         "struct HypervisorConsole",
-        "/// シリアル出力マクロ",
-    ));
+        "impl HypervisorConsole",
+        "impl fmt::Write for HypervisorConsole",
+    ] {
+        program.push_str(&probe::definition(console, declaration));
+        program.push('\n');
+    }
     program.push_str(r#"
 fn reset(input:&[u8]){
     ALLOWED.set(true);INPUT.with_borrow_mut(|value|*value=input.to_vec());
