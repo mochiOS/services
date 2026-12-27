@@ -2,16 +2,7 @@
 
 extern crate alloc;
 
-mod file {
-    use alloc::vec::Vec;
-
-    pub fn read_to_end_path(_path: &str) -> Result<Vec<u8>, ()> {
-        Err(())
-    }
-}
-
-#[path = "../../../user/crates/platform/src/package.rs"]
-mod package;
+use mochi_user_platform::package;
 
 const SERVICE_MANAGER_MANIFEST: &str = include_str!("../manifest.toml");
 const CAPABILITY_MANIFEST: &str = include_str!("../../capability/manifest.toml");
