@@ -408,10 +408,16 @@ fn append_filesystem_handle(
     }
 }
 
+pub(crate) enum LoginMode {
+    Boot,
+    AfterLogout,
+    Unlock(u32),
+}
+
 pub(crate) fn spawn_secure_ui(
     logger_endpoint: u64,
     target: platform::service_ready::Target,
-    lock_uid: Option<u32>,
+    mode: LoginMode,
     posix_endpoint: platform::handle::Handle,
 ) -> Result<NativeProcess, mochi_user_syscall::SysError> {
     let mut arguments = fixed_service_arguments(
@@ -422,8 +428,13 @@ pub(crate) fn spawn_secure_ui(
             token: target.token,
         }),
     );
-    if let Some(user) = lock_uid.and_then(|uid| session_user(uid)) {
-        arguments.push(alloc::format!("{LOCK_USER_ARG_PREFIX}{}", user.name));
+    match mode {
+        LoginMode::Boot => arguments.push(alloc::string::String::from("--initial-login")),
+        LoginMode::AfterLogout => {}
+        LoginMode::Unlock(uid) => {
+            let user = session_user(uid).ok_or_else(|| sys_error(mochi_user_syscall::EINVAL))?;
+            arguments.push(alloc::format!("{LOCK_USER_ARG_PREFIX}{}", user.name));
+        }
     }
     append_posix_handle(&mut arguments, Some(posix_endpoint));
     spawn_native(

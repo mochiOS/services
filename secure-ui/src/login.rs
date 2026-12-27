@@ -64,7 +64,9 @@ impl App for LoginApp {
             .unwrap_or_default();
         let password = TextFieldInteractionState::new();
         password.set_focused(!selected_username.is_empty());
-        let auto_login_user = if is_lock_screen {
+        // Automatic login is a boot preference. An explicit logout must
+        // leave the next session waiting for interactive authentication.
+        let auto_login_user = if is_lock_screen || !std::env::args().any(|arg| arg == "--initial-login") {
             None
         } else {
             configured_auto_login_user().filter(|name| users.iter().any(|user| user.name == *name))

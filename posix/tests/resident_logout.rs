@@ -174,3 +174,16 @@ fn unpublished_launches_are_recorded_before_readiness_and_reclaimed_without_new_
     assert!(resident.contains("runtime.schedule_failed_session_cleanup()"));
     assert!(resident.contains("runtime.retry_failed_session_cleanup()"));
 }
+
+#[test]
+fn only_the_initial_login_can_consume_the_auto_login_preference() {
+    let bootstrap = include_str!("../../service-manager/src/bootstrap.rs");
+    let launcher = include_str!("../../service-manager/src/service_launcher.rs");
+    let login = include_str!("../../secure-ui/src/login.rs");
+    assert_eq!(bootstrap.matches("LoginMode::Boot").count(), 1);
+    assert!(bootstrap.contains("self.authenticate_session(None)?"));
+    assert!(bootstrap.contains("service_launcher::LoginMode::AfterLogout"));
+    assert!(launcher.contains("LoginMode::AfterLogout => {}"));
+    assert!(launcher.contains(r#"LoginMode::Boot => arguments.push(alloc::string::String::from("--initial-login"))"#));
+    assert!(login.contains(r#"is_lock_screen || !std::env::args().any(|arg| arg == "--initial-login")"#));
+}

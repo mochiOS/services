@@ -413,7 +413,10 @@ impl Runtime {
         let process = match service_launcher::spawn_secure_ui(
             self.logger_endpoint,
             target,
-            lock_uid,
+            lock_uid.map_or(
+                service_launcher::LoginMode::AfterLogout,
+                service_launcher::LoginMode::Unlock,
+            ),
             self.posix_endpoint?,
         ) {
             Ok(process) => process,
@@ -452,7 +455,12 @@ impl BootstrapOperations for Runtime {
         }
         let target = self.ready.as_ref()?.target(ReadyService::SecureUi);
         boot_status!("service-manager.service: creating secure-ui.service native process");
-        match service_launcher::spawn_secure_ui(self.logger_endpoint, target, None, endpoint) {
+        match service_launcher::spawn_secure_ui(
+            self.logger_endpoint,
+            target,
+            service_launcher::LoginMode::Boot,
+            endpoint,
+        ) {
             Ok(process) => {
                 boot_status!("service-manager.service: secure-ui.service native process created");
                 Some(process)
