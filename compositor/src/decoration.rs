@@ -449,6 +449,8 @@ pub(crate) fn handle_request(
             windows[window_index].decorator = client;
             *needs_present = true;
             windows[window_index].decorator_endpoint = surfaces[decoration_index].event_endpoint;
+            windows[window_index].status_inset = read_u32(request, 40)
+                .unwrap_or(crate::window::NORMAL_WINDOW_TOP_INSET).min(display_height);
             windows[window_index].dock_inset = read_u32(request, 36).unwrap_or(0).min(display_height);
             windows[window_index].insets = insets;
             if windows[window_index].integrated {

@@ -1652,7 +1652,7 @@ fn snap_on_release(surfaces: &mut [Surface], windows: &mut [Window], grab: Optio
     let window = &mut windows[index];
     let Some(content) = content_surface_index_for_window(surfaces, window) else { return false };
     let i = window.insets;
-    let top = crate::window::NORMAL_WINDOW_TOP_INSET + i.top;
+    let top = window.status_inset.saturating_add(i.top);
     let area = Rect { x: left + i.left as i32, y: top as i32,
         width: span.saturating_sub(i.left + i.right),
         height: height.saturating_sub(top + i.bottom + window.dock_inset) };

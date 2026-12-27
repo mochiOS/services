@@ -40,6 +40,7 @@ pub(crate) struct Window {
     pub(crate) decorator_endpoint: u64,
     initial_placement_done: bool,
     pub(crate) dock_inset: u32,
+    pub(crate) status_inset: u32,
     pub(crate) insets: Insets,
     pub(crate) state: u32,
     state_before_minimize: u32,
@@ -184,6 +185,7 @@ impl Window {
             decorator_endpoint: 0,
             initial_placement_done: false,
             dock_inset: 0,
+            status_inset: NORMAL_WINDOW_TOP_INSET,
             insets: Insets {
                 left: 0,
                 top: 0,
