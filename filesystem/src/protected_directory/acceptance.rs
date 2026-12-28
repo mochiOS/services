@@ -53,6 +53,19 @@ pub(crate) fn check(device: &Device) -> bool {
     reuse.submit() == Outcome::Rejected(RESOURCE_LIMIT)
 }
 
+// どちらの試験も受付の上限は8件。版1への申請だけを変え、後続の正規操作を同じ順で検査する。
+fn denied_before_write(directory: &Directory<'_>, file: NonZeroU64, data: &[u8; 256]) -> bool {
+    let denied = Outcome::Rejected(DENIED);
+    if !cfg!(feature = "authority-acceptance") {
+        return directory.read_once(file, NonZeroU64::new(3).unwrap()) == Err(denied);
+    }
+
+    let Some(request) = super::Request::content(directory.epoch, 3, file.get(), true, super::READ) else {
+        return false;
+    };
+    request.exchange_content(directory.device, Some(data)) == (denied, None)
+}
+
 fn content(directory: &Directory<'_>, file: NonZeroU64) -> bool {
     let read = |serial| directory.read_once(file, NonZeroU64::new(serial).unwrap());
     let data = std::array::from_fn(|i| i as u8);
@@ -63,7 +76,7 @@ fn content(directory: &Directory<'_>, file: NonZeroU64) -> bool {
         return false;
     };
 
-    read(3) == Err(denied)
+    denied_before_write(directory, file, &data)
         && write(4) == Outcome::Committed
         && write(4) == Outcome::Committed
         && directory.write_once(file, NonZeroU64::new(4).unwrap(), &[0; 256]) == Outcome::Unknown
