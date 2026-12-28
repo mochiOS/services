@@ -4,6 +4,7 @@ use mochi_user_platform::block::{
     Device, DIRECTORY_FRAME_LIMIT, DIRECTORY_REFERENCE_REPLY_LIMIT, DIRECTORY_REPLY_LIMIT,
 };
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const HEADER: usize = 24;
 const SYSTEM: u64 = 1;
@@ -77,6 +78,13 @@ fn reference(out: &mut Vec<u8>, id: u64, generation: u64) {
     number(out, 0, generation);
 }
 
+// 同じ申請でも通信ごとに別の番号を使う。使い切った番号は再利用しない。
+fn next_sequence() -> Option<u64> {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let previous = LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+    Some(previous + 1)
+}
+
 fn header(kind: u8, size: usize, sequence: u64) -> [u8; HEADER] {
     let mut bytes = [0; HEADER];
     bytes[..4].copy_from_slice(b"EA01");
@@ -139,10 +147,9 @@ impl Pending<'_> {
 /// 同じ申請の再送には元の起動世代、通番、本文を再利用する。
 pub struct Request {
     epoch: u64,
-    serial: u64,
     identity_end: usize,
     creates_file: bool,
-    frame: Vec<u8>,
+    payload: Vec<u8>,
 }
 
 impl Request {
@@ -176,7 +183,7 @@ impl Request {
         if change == Change::Create {
             reference(&mut frame, SYSTEM, 1);
         }
-        let mut request = Self::finish(frame, epoch, serial, identity_end)?;
+        let mut request = Self::finish(frame, epoch, identity_end)?;
         request.creates_file = change == Change::Create;
         Some(request)
     }
@@ -188,7 +195,7 @@ impl Request {
         reference(&mut frame, 10, 2);
         number(&mut frame, 0, 0);
         number(&mut frame, 0, blocks);
-        Self::finish(frame, epoch, serial, identity_end)
+        Self::finish(frame, epoch, identity_end)
     }
 
     fn content(epoch: u64, serial: u64, file: FileRef, write: bool, authority: u64) -> Option<Self> {
@@ -199,31 +206,32 @@ impl Request {
         number(&mut frame, 0, 0);
         number(&mut frame, 0, if write { 512 } else { 256 });
         reference(&mut frame, if write { 4 } else { RECIPIENT }, 1);
-        Self::finish(frame, epoch, serial, identity_end)
+        Self::finish(frame, epoch, identity_end)
     }
 
     fn exchange_content(&self, device: &Device, input: Option<&[u8; 256]>) -> (Outcome, Option<[u8; 256]>) {
         let mut frame = [0; DIRECTORY_FRAME_LIMIT];
-        let end = 8 + self.frame.len();
+        let end = 8 + HEADER + self.payload.len();
         if end > 256 {
             return (Outcome::Unknown, None);
         }
         frame[..3].copy_from_slice(b"FIO");
         frame[3] = if input.is_some() { 1 } else { 2 };
-        frame[4..8].copy_from_slice(&(self.frame.len() as u32).to_le_bytes());
-        frame[8..end].copy_from_slice(&self.frame);
+        let Some(sequence) = next_sequence() else { return (Outcome::Unknown, None) };
+        frame[4..8].copy_from_slice(&((end - 8) as u32).to_le_bytes());
+        self.write_frame(&mut frame[8..end], sequence);
         if let Some(bytes) = input {
             frame[256..].copy_from_slice(bytes);
         }
         let Ok(size) = device.submit_file(self.epoch, &mut frame) else {
             return (Outcome::Unknown, None);
         };
-        self.content_reply(&frame[..size], input.is_none())
+        self.content_reply(sequence, &frame[..size], input.is_none())
     }
 
-    fn content_reply(&self, reply: &[u8], read: bool) -> (Outcome, Option<[u8; 256]>) {
+    fn content_reply(&self, sequence: u64, reply: &[u8], read: bool) -> (Outcome, Option<[u8; 256]>) {
         if reply.len() <= DIRECTORY_REPLY_LIMIT {
-            let result = self.outcome(reply);
+            let result = self.outcome(sequence, reply);
             if read && result == Outcome::Committed {
                 return (Outcome::ReceiptOnly, None);
             }
@@ -234,7 +242,7 @@ impl Request {
         if !read || reply.len() > DIRECTORY_REPLY_LIMIT + 256 {
             return (Outcome::Unknown, None);
         }
-        match self.result_fields(reply) {
+        match self.result_fields(sequence, reply) {
             Some([2, 1, 0, 0x59, 1, 0, bytes @ ..]) if bytes.len() == 256 => {
                 (Outcome::Committed, bytes.try_into().ok())
             }
@@ -244,7 +252,6 @@ impl Request {
 
     fn begin(scope: u64, epoch: u64, serial: u64, operation: &str, authority: u64, generation: u64) -> (Vec<u8>, usize) {
         let mut frame = Vec::with_capacity(DIRECTORY_FRAME_LIMIT);
-        frame.resize(HEADER, 0);
         frame.push(0x8a);
         reference(&mut frame, scope, epoch);
         number(&mut frame, 0, serial);
@@ -260,42 +267,46 @@ impl Request {
         (frame, identity_end)
     }
 
-    fn finish(mut frame: Vec<u8>, epoch: u64, serial: u64, identity_end: usize) -> Option<Self> {
-        let size = frame.len().checked_sub(HEADER)?;
-        if !(DIRECTORY_REPLY_LIMIT..=DIRECTORY_FRAME_LIMIT).contains(&frame.len()) {
+    fn finish(payload: Vec<u8>, epoch: u64, identity_end: usize) -> Option<Self> {
+        if !(DIRECTORY_REPLY_LIMIT..=DIRECTORY_FRAME_LIMIT).contains(&(HEADER + payload.len())) {
             return None;
         }
-        frame[..HEADER].copy_from_slice(&header(1, size, serial));
-        Some(Self { epoch, serial, identity_end, creates_file: false, frame })
+        Some(Self { epoch, identity_end, creates_file: false, payload })
+    }
+
+    fn write_frame(&self, frame: &mut [u8], sequence: u64) {
+        frame[..HEADER].copy_from_slice(&header(1, self.payload.len(), sequence));
+        frame[HEADER..].copy_from_slice(&self.payload);
     }
 
     pub fn submit(&self, device: &Device) -> Outcome {
+        let Some(sequence) = next_sequence() else { return Outcome::Unknown };
         let mut buffer = [0; DIRECTORY_FRAME_LIMIT];
-        let frame = &mut buffer[..self.frame.len()];
-        frame.copy_from_slice(&self.frame);
+        let frame = &mut buffer[..HEADER + self.payload.len()];
+        self.write_frame(frame, sequence);
         let Ok(size) = device.submit_directory(self.epoch, frame) else {
             return Outcome::Unknown;
         };
-        self.outcome(&frame[..size])
+        self.outcome(sequence, &frame[..size])
     }
 
-    fn result_fields<'a>(&self, reply: &'a [u8]) -> Option<&'a [u8]> {
+    fn result_fields<'a>(&self, sequence: u64, reply: &'a [u8]) -> Option<&'a [u8]> {
         let payload = reply.get(HEADER..)?;
-        if reply[..HEADER] != header(5, payload.len(), self.serial) {
+        if reply[..HEADER] != header(5, payload.len(), sequence) {
             return None;
         }
 
         // 先頭の配列長を除き、要求に記録した受付と通番の正準表現をそのまま照合する。
         let result = payload.strip_prefix(&[0x83, 0, 1, 0x86])?;
-        result.strip_prefix(&self.frame[HEADER + 1..self.identity_end])
+        result.strip_prefix(&self.payload[1..self.identity_end])
     }
 
-    fn outcome(&self, reply: &[u8]) -> Outcome {
+    fn outcome(&self, sequence: u64, reply: &[u8]) -> Outcome {
         let limit = if self.creates_file { DIRECTORY_REFERENCE_REPLY_LIMIT } else { DIRECTORY_REPLY_LIMIT };
         if reply.len() > limit {
             return Outcome::Unknown;
         }
-        match self.result_fields(reply) {
+        match self.result_fields(sequence, reply) {
             Some([2, 1, 0, 0xf6]) => Outcome::Committed,
             Some([2, 1, 0, value @ ..]) if self.creates_file => {
                 FileRef::decode(value, self.epoch).map_or(Outcome::Unknown, Outcome::Created)

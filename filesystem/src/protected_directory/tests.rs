@@ -28,10 +28,12 @@ fn system_port_full_epoch() {
     ];
 
     let request = Request::encode(0xfedc_ba98_7654_3210, Change::Create, 3, "a", 1).unwrap();
-    assert_eq!(request.frame, frame);
-    assert_eq!(request.outcome(&receipt), Outcome::Committed);
+    let mut encoded = vec![0; HEADER + request.payload.len()];
+    request.write_frame(&mut encoded, 1);
+    assert_eq!(encoded, frame);
+    assert_eq!(request.outcome(1, &receipt), Outcome::Committed);
     let old = Request::encode(0x10, Change::Create, 3, "a", 1).unwrap();
-    assert_eq!(old.outcome(&receipt), Outcome::Unknown);
+    assert_eq!(old.outcome(1, &receipt), Outcome::Unknown);
 }
 
 #[test]
@@ -51,32 +53,52 @@ fn create_and_unlink_match_the_system_port() {
         }
 
         let request = Request::encode(7, action, 3, "a", 1).unwrap();
-        assert_eq!(&request.frame[..12], &[69, 65, 48, 49, 1, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(&request.frame[12..16], &(body.len() as u32).to_le_bytes());
-        assert_eq!(&request.frame[16..24], &1u64.to_le_bytes());
-        assert_eq!(&request.frame[24..], body);
+        let mut encoded = vec![0; HEADER + request.payload.len()];
+        request.write_frame(&mut encoded, 1);
+        assert_eq!(&encoded[..12], &[69, 65, 48, 49, 1, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&encoded[12..16], &(body.len() as u32).to_le_bytes());
+        assert_eq!(&encoded[16..24], &1u64.to_le_bytes());
+        assert_eq!(&encoded[24..], body);
     }
+}
+
+#[test]
+fn a_retry_keeps_the_request_key_but_requires_its_own_reply() {
+    let request = Request::encode(7, Change::Create, 3, "a", 1).unwrap();
+    let mut first = vec![0; HEADER + request.payload.len()];
+    let mut retry = first.clone();
+    request.write_frame(&mut first, 1);
+    request.write_frame(&mut retry, 2);
+    assert_eq!(first[HEADER..], retry[HEADER..]);
+    assert_ne!(first[..HEADER], retry[..HEADER]);
+
+    let mut receipt = reply(&[0x83, 0, 1, 0x86, 0x82, 11, 7, 1, 2, 1, 0, 0xf6]);
+    assert_eq!(request.outcome(2, &receipt), Outcome::Unknown);
+    receipt[16..24].copy_from_slice(&2u64.to_le_bytes());
+    assert_eq!(request.outcome(2, &receipt), Outcome::Committed);
+    receipt[HEADER + 7] = 2;
+    assert_eq!(request.outcome(2, &receipt), Outcome::Unknown);
 }
 
 #[test]
 fn only_the_complete_matching_receipt_commits() {
     let request = Request::encode(7, Change::Create, 3, "a", 1).unwrap();
     let mut receipt = reply(&[0x83, 0, 1, 0x86, 0x82, 11, 7, 1, 2, 1, 0, 0xf6]);
-    assert_eq!(request.outcome(&receipt), Outcome::Committed);
+    assert_eq!(request.outcome(1, &receipt), Outcome::Committed);
     for i in 0..receipt.len() {
-        assert_eq!(request.outcome(&receipt[..i]), Outcome::Unknown);
+        assert_eq!(request.outcome(1, &receipt[..i]), Outcome::Unknown);
         receipt[i] ^= 1;
-        assert_ne!(request.outcome(&receipt), Outcome::Committed);
+        assert_ne!(request.outcome(1, &receipt), Outcome::Committed);
         receipt[i] ^= 1;
     }
 
     receipt[32..35].copy_from_slice(&[0, 2, 1]);
-    assert_eq!(request.outcome(&receipt), Outcome::Rejected(1));
+    assert_eq!(request.outcome(1, &receipt), Outcome::Rejected(1));
     receipt[32..35].copy_from_slice(&[2, 2, 6]);
-    assert_eq!(request.outcome(&receipt), Outcome::Failed(6));
+    assert_eq!(request.outcome(1, &receipt), Outcome::Failed(6));
     receipt[32..35].copy_from_slice(&[3, 0, 7]);
-    assert_eq!(request.outcome(&receipt), Outcome::Unknown);
-    assert_eq!(request.outcome(&reply(&[0x83, 1, 0, 0xf6])), Outcome::Unknown);
+    assert_eq!(request.outcome(1, &receipt), Outcome::Unknown);
+    assert_eq!(request.outcome(1, &reply(&[0x83, 1, 0, 0xf6])), Outcome::Unknown);
 }
 
 #[test]
@@ -84,19 +106,19 @@ fn a_read_receipt_does_not_replace_the_body() {
     let file = FileRef { id: 20, generation: 7 };
     let request = Request::content(7, 1, file, false, READ).unwrap();
     let mut frame = reply(&[0x83, 0, 1, 0x86, 0x82, 13, 7, 1, 2, 1, 0, 0xf6]);
-    assert_eq!(request.content_reply(&frame, true), (Outcome::ReceiptOnly, None));
-    assert_eq!(request.content_reply(&[], true), (Outcome::Unknown, None));
+    assert_eq!(request.content_reply(1, &frame, true), (Outcome::ReceiptOnly, None));
+    assert_eq!(request.content_reply(1, &[], true), (Outcome::Unknown, None));
 
     frame.extend_from_slice(&[42; 256]);
-    assert_eq!(request.content_reply(&frame, true), (Outcome::Unknown, None));
+    assert_eq!(request.content_reply(1, &frame, true), (Outcome::Unknown, None));
 
     let mut payload = vec![0x83, 0, 1, 0x86, 0x82, 13, 7, 1, 2, 1, 0, 0x59, 1, 0];
     payload.extend_from_slice(&[42; 256]);
     let mut frame = reply(&payload);
-    assert_eq!(request.content_reply(&frame, true), (Outcome::Committed, Some([42; 256])));
-    assert_eq!(request.content_reply(&frame, false), (Outcome::Unknown, None));
+    assert_eq!(request.content_reply(1, &frame, true), (Outcome::Committed, Some([42; 256])));
+    assert_eq!(request.content_reply(1, &frame, false), (Outcome::Unknown, None));
     frame.pop();
-    assert_eq!(request.content_reply(&frame, true), (Outcome::Unknown, None));
+    assert_eq!(request.content_reply(1, &frame, true), (Outcome::Unknown, None));
 }
 
 #[test]
@@ -110,10 +132,10 @@ fn only_creation_accepts_the_current_file_reference() {
     };
 
     let valid = receipt(&[0x82, 20, 7]);
-    assert_eq!(create.outcome(&valid), Outcome::Created(FileRef { id: 20, generation: 7 }));
-    assert_eq!(unlink.outcome(&valid), Outcome::Unknown);
+    assert_eq!(create.outcome(1, &valid), Outcome::Created(FileRef { id: 20, generation: 7 }));
+    assert_eq!(unlink.outcome(1, &valid), Outcome::Unknown);
     for value in [&[0x82, 20, 6][..], &[0x82, 0, 7], &[0x82, 24, 20, 7], &[0x82, 20, 7, 0]] {
-        assert_eq!(create.outcome(&receipt(value)), Outcome::Unknown);
+        assert_eq!(create.outcome(1, &receipt(value)), Outcome::Unknown);
     }
 }
 
@@ -128,9 +150,9 @@ fn file_reference_can_exceed_the_plain_reply_limit() {
 
     let mut frame = header(5, body.len(), u64::MAX).to_vec();
     frame.extend_from_slice(&body);
-    assert!(frame.len() > DIRECTORY_REPLY_LIMIT && frame.len() <= request.frame.len());
+    assert!(frame.len() > DIRECTORY_REPLY_LIMIT && frame.len() <= HEADER + request.payload.len());
     let file = FileRef { id: u64::from(u32::MAX), generation: u64::MAX };
-    assert_eq!(request.outcome(&frame), Outcome::Created(file));
+    assert_eq!(request.outcome(u64::MAX, &frame), Outcome::Created(file));
 }
 
 #[test]
@@ -139,8 +161,8 @@ fn name_limits_count_utf8_bytes_and_preserve_the_epoch() {
         assert!(Request::encode(1, Change::Create, 1, invalid, 1).is_none());
     }
     let request = Request::encode(u64::MAX, Change::Create, 256, &"名".repeat(85), 256).unwrap();
-    assert!(request.frame.len() <= DIRECTORY_FRAME_LIMIT);
-    assert_eq!(&request.frame[27..36], &[27, 255, 255, 255, 255, 255, 255, 255, 255]);
-    assert_eq!(&request.frame[36..39], &[25, 1, 0]);
-    assert!(request.frame.ends_with(&[0x82, 1, 1]));
+    assert!(HEADER + request.payload.len() <= DIRECTORY_FRAME_LIMIT);
+    assert_eq!(&request.payload[3..12], &[27, 255, 255, 255, 255, 255, 255, 255, 255]);
+    assert_eq!(&request.payload[12..15], &[25, 1, 0]);
+    assert!(request.payload.ends_with(&[0x82, 1, 1]));
 }
