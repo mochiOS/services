@@ -228,3 +228,63 @@ fn main() {
     );
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn nested_fault_preserves_the_first_context_without_nested_table_locks() {
+    let idt = include_str!("../../../core/src/interrupt/idt.rs");
+    let mut program = String::from(r#"
+use std::cell::Cell;
+thread_local! {
+    static LOCKED: Cell<bool> = const { Cell::new(false) };
+    static NESTED: Cell<bool> = const { Cell::new(false) };
+    static LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+macro_rules! error {
+    ($($arg:tt)*) => {{
+        assert!(!LOCKED.get());
+        LOG.with_borrow_mut(|log| log.push(format!($($arg)*)));
+    }}
+}
+struct Address(u64);
+impl Address { fn as_u64(&self) -> u64 { self.0 } }
+struct InterruptStackFrame { instruction_pointer: Address, stack_pointer: Address }
+mod task {
+    use super::*;
+    pub struct Thread;
+    pub struct Process;
+    pub struct Fault {pub vector:u32,pub cause:u32,pub address:u64,pub instruction:u64,pub stack_pointer:u64}
+    impl Thread {
+        pub fn process_id(&self) -> u64 { 3 }
+        pub fn pending_exception(&self) -> Option<Fault> {
+            NESTED.get().then_some(Fault {vector:14,cause:4,address:0x1234,instruction:0xaa,stack_pointer:0xbb})
+        }
+    }
+    impl Process { pub fn name_snapshot(&self) -> ([u8; 32],usize) { ([b'x';32],3) } }
+    pub fn current_thread_id() -> Option<u64> { Some(7) }
+    pub fn with_thread<T>(_:u64, f:impl FnOnce(&Thread)->T) -> Option<T> {
+        LOCKED.set(true);
+        let result = f(&Thread);
+        LOCKED.set(false);
+        Some(result)
+    }
+    pub fn with_process<T>(_:u64, f:impl FnOnce(&Process)->T) -> Option<T> {
+        assert!(!LOCKED.get());
+        Some(f(&Process))
+    }
+}
+fn main() {
+    let frame = InterruptStackFrame{instruction_pointer:Address(0xcc),stack_pointer:Address(0xdd)};
+    log_faulting_user(&frame);
+    NESTED.set(true);
+    log_faulting_user(&frame);
+    LOG.with_borrow(|log| {
+        assert_eq!(log.len(),3);
+        assert!(log[0].contains("process='xxx', rip=0xcc, rsp=0xdd"));
+        assert!(log[1].contains("vector=14, cause=4, address=0x1234, rip=0xaa, rsp=0xbb"));
+        assert_eq!(log[0],log[2]);
+    });
+}
+"#);
+    program.push_str(&probe::definition(idt, "fn log_faulting_user"));
+    probe::run(&program);
+}
