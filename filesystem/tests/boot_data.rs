@@ -31,7 +31,7 @@ impl SectorDevice for Volume {
 }
 
 #[test]
-fn data_mount_rejects_a_read_only_fallback_and_releases_the_device() {
+fn data_mount_rejects_failed_sync_but_retains_protected_access_for_offline_repair() {
     let path = std::env::temp_dir().join(format!("mochi-data-{}.img", std::process::id()));
     let file = fs::File::create_new(&path).unwrap();
     file.set_len(8 * 1024 * 1024).unwrap();
@@ -42,8 +42,28 @@ fn data_mount_rejects_a_read_only_fallback_and_releases_the_device() {
         .status()
         .unwrap();
     let image = Arc::new(fs::read(&path).unwrap());
-    fs::remove_file(&path).unwrap();
     assert!(status.success());
+    for (state, expected) in [
+        ("0", ext4plus::ReadOnlyReason::Unclean),
+        ("2", ext4plus::ReadOnlyReason::Errors),
+        ("4", ext4plus::ReadOnlyReason::Recovery),
+    ] {
+        let status = Command::new("debugfs")
+            .args(["-w", "-R", &format!("set_super_value state {state}")])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let damaged = Arc::new(fs::read(&path).unwrap());
+        let sectors = damaged.len() / SECTOR_BYTES;
+        let device = Volume { image: damaged.clone(), fail_sync: false };
+        let protected = mount_data(device, sectors as u64).unwrap();
+        assert!(protected.is_read_only());
+        assert_eq!(protected.read_only_reason(), Some(expected));
+        drop(protected);
+        assert_eq!(Arc::strong_count(&damaged), 1);
+    }
+    fs::remove_file(&path).unwrap();
     let sectors = (image.len() / SECTOR_BYTES) as u64;
     let device = |fail_sync| Volume {
         image: image.clone(),

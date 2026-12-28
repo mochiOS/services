@@ -7,8 +7,9 @@ use ext4plus::{Ext4Read, Ext4Write};
 
 use crate::storage::{PartitionIo, SectorDevice};
 
-/// Data must remain writable. An initial flush failure or a volume needing
-/// repair can leave an otherwise successful exclusive mount read-only.
+/// Boot normally with writable Data or offer protected access to a volume
+/// that requires offline repair. Never grant a writer to a degraded mount.
+/// Missing durability support and unsupported backends still fail startup.
 pub fn mount_data<D>(device: D, sectors: u64) -> Result<ext4plus::Ext4, String>
 where
     D: SectorDevice + Send + 'static,
@@ -19,7 +20,11 @@ where
     let fs = ext4plus::Ext4::mount_exclusive(Box::new(storage.clone()), Box::new(storage))
         .map_err(|error| error.to_string())?;
     if fs.is_read_only() {
-        return Err(format!("Data is read-only ({:?})", fs.read_only_reason()));
+        use ext4plus::ReadOnlyReason::{Errors, Recovery, Unclean};
+        match fs.read_only_reason() {
+            Some(Unclean | Errors | Recovery) => {}
+            reason => return Err(format!("Data is read-only ({reason:?})")),
+        }
     }
     Ok(fs)
 }
