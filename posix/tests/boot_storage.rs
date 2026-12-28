@@ -1,56 +1,26 @@
-//! Run the initial service's actual readiness policy against controlled
-//! discovery outcomes. Successful native reads must not require mDriver.
-#[path = "../../core/src/boot_storage.rs"]
-mod boot_storage;
-
-use mnu_abi::status::Error;
-use mochi_user_syscall::SysError;
-use std::cell::Cell;
+//! The initial process requires an inherited connection. No discovery or
+//! physical disk number may substitute for a missing connection.
+use mnu_abi::domain::{HEADER, Header, MAX_FRAME};
 
 #[test]
-fn ready_disk_does_not_require_discovery() {
+fn bounded_frame_roundtrip() {
+    let request = Header {
+        generation: 7,
+        request: 8,
+        operation: 2,
+        argument: u64::MAX,
+        status: 0,
+    };
+    let mut bytes = vec![0; MAX_FRAME];
+    request.write(&mut bytes).unwrap();
+    let read = Header::read(&bytes).unwrap();
     assert_eq!(
-        boot_storage::prepare(|| Ok(()), || panic!("unneeded discovery")),
-        Ok(())
+        (read.generation, read.request, read.operation, read.argument),
+        (7, 8, 2, u64::MAX)
     );
-}
-
-#[test]
-fn missing_device_uses_discovery_once_and_preserves_its_error() {
-    for status in [Error::NotReady.into_raw() as i64] {
-        let calls = Cell::new(0);
-        assert_eq!(
-            boot_storage::prepare(
-                || Err(SysError::from_raw(status)),
-                || {
-                    calls.set(calls.get() + 1);
-                    Ok(())
-                }
-            ),
-            Ok(())
-        );
-        assert_eq!(calls.get(), 1);
-        let failure = SysError::from_raw(Error::BackingFailure.into_raw() as i64);
-        assert_eq!(
-            boot_storage::prepare(|| Err(SysError::from_raw(status)), || Err(failure)),
-            Err(failure)
-        );
-    }
-}
-
-#[test]
-fn denied_or_failed_reads_are_not_retried_via_discovery() {
-    for status in [
-        Error::AccessDenied.into_raw() as i64,
-        Error::ResourceUnavailable.into_raw() as i64,
-        Error::BackingFailure.into_raw() as i64,
-        mochi_user_syscall::EACCES as i64,
-        mochi_user_syscall::EIO as i64,
-    ] {
-        let failure = SysError::from_raw(status);
-        assert_eq!(
-            boot_storage::prepare(|| Err(failure), || panic!("must preserve failure")),
-            Err(failure)
-        );
+    assert_eq!(MAX_FRAME - HEADER, 4096);
+    for end in 0..HEADER {
+        assert!(Header::read(&bytes[..end]).is_none());
+        assert!(request.write(&mut bytes[..end]).is_none());
     }
 }

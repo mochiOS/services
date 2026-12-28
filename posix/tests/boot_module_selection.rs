@@ -302,6 +302,9 @@ fn packer_snapshots_explicit_options_and_rejects_bad_options_before_replacement(
     );
 }
 
+#[path = "support/boot_transport.rs"]
+mod boot_transport;
+
 #[test]
 fn normal_initfs_builder_refreshes_selection_without_rebuilding_the_filesystem() {
     let fixture = Fixture::new();
@@ -313,6 +316,7 @@ fn normal_initfs_builder_refreshes_selection_without_rebuilding_the_filesystem()
     std::fs::create_dir(stage.join("config")).unwrap();
     let mut uuid = Vec::new();
     for length in [128, 512] {
+        let entry = boot_transport::stage(&fixture.0, &elf(length * 2));
         let payload = elf(length);
         std::fs::write(stage.join("init"), &payload).unwrap();
         let options = format!("ipc.mailbox_cap={length}\n");
@@ -325,6 +329,9 @@ fn normal_initfs_builder_refreshes_selection_without_rebuilding_the_filesystem()
             .arg(&config));
         let bytes = std::fs::read(&image).unwrap();
         let selected = module::decode(&bytes).unwrap();
+        let package = std::fs::read(&entry).unwrap();
+        assert!(selected.native_modules.ends_with(&package));
+        assert!(!selected.resources.windows(package.len()).any(|part| part == package));
         assert_eq!(selected.initial_image, payload);
         assert_eq!(selected.kernel_configuration, options.as_bytes());
         if uuid.is_empty() {

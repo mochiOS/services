@@ -14,7 +14,7 @@ fn table(payloads: &[(&[u8], bool)]) -> Vec<u8> {
         let offset = bytes.len() as u64;
         bytes[at..at + 8].copy_from_slice(&offset.to_le_bytes());
         bytes[at + 8..at + 16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        bytes[at + 16..at + 20].copy_from_slice(&index::ADAPTER_BLOCK.to_le_bytes());
+        bytes[at + 16..at + 20].copy_from_slice(&index::ABI.to_le_bytes());
         bytes[at + 20..at + 24].copy_from_slice(&u32::from(*required).to_le_bytes());
         bytes.extend_from_slice(payload);
     }
@@ -46,7 +46,7 @@ fn index_ranges_are_complete_disjoint_bounded_and_validated_before_iteration() {
         invalid[at..at + 8].copy_from_slice(&value.to_le_bytes());
         assert!(index::decode(&invalid).is_err(), "invalid range at {at}");
     }
-    for (at, value) in [(8, 2u32), (12, 23), (40, 0), (40, 2), (44, 2)] {
+    for (at, value) in [(8, 1u32), (12, 23), (40, 0), (40, 2), (44, 2)] {
         let mut invalid = valid.clone();
         invalid[at..at + 4].copy_from_slice(&value.to_le_bytes());
         assert!(index::decode(&invalid).is_err());
@@ -134,15 +134,20 @@ fn script(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn package(name: &str) -> Vec<u8> {
+fn package(name: &str, provides: u64, requires: &[u64]) -> Vec<u8> {
     let mut bytes = vec![0; 32];
-    bytes[..4].copy_from_slice(b"MCEX");
-    bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
+    bytes[..4].copy_from_slice(&mnu_abi::cext::PACKAGE_MAGIC);
+    bytes[4..6].copy_from_slice(&mnu_abi::cext::ABI.to_le_bytes());
     bytes[6..8].copy_from_slice(&1u16.to_le_bytes());
     bytes[8..10].copy_from_slice(&(name.len() as u16).to_le_bytes());
-    bytes[12..16].copy_from_slice(&(32u32 + name.len() as u32).to_le_bytes());
+    bytes[10..12].copy_from_slice(&1u16.to_le_bytes());
+    bytes[12..14].copy_from_slice(&(requires.len() as u16).to_le_bytes());
     bytes[16..24].copy_from_slice(&72u64.to_le_bytes());
     bytes.extend_from_slice(name.as_bytes());
+    bytes.extend_from_slice(&provides.to_le_bytes());
+    for interface in requires {
+        bytes.extend_from_slice(&interface.to_le_bytes());
+    }
     let mut elf = vec![0; 72];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     elf[64..].copy_from_slice(b"selected");
@@ -151,19 +156,24 @@ fn package(name: &str) -> Vec<u8> {
 }
 
 #[test]
-fn real_builder_resolves_manifests_and_packer_preserves_atomic_replacement() {
+fn v1_builder_packs_only_the_new_format() {
     let temporary = Temporary::new();
     let stage = temporary.0.join("arbitrary resources");
     std::fs::create_dir(&stage).unwrap();
     let bundle = stage.join("renamed.cext");
     std::fs::create_dir(&bundle).unwrap();
-    let manifest = "[cext]\nid='custom.bundle'\nname='opaque # name'\nversion=1\nabi=4\nentry='code with spaces'\n[load]\nstage='boot'\nrequired=true\n[provides]\ninterfaces=['block.device']\n[requires]\ninterfaces=[]\n";
+    let (manifest, code, interface, builder) = {
+        let manifest = "[cext]\nid='custom.bundle'\nname='opaque # name'\nversion=1\nabi=1\nentry='code with spaces'\n[load]\nstage='boot'\nrequired=true\n[provides]\ninterfaces=['org.example.timer.v1']\n[requires]\ninterfaces=[]\n";
+
+        let code = package("opaque # name", 0xf3e5f58e411a8da5, &[]);
+
+        (manifest, code, "org.example.timer.v1", "pack-cext-v1.py")
+    };
     std::fs::write(bundle.join("manifest.toml"), manifest).unwrap();
-    let code = package("opaque # name");
     std::fs::write(bundle.join("code with spaces"), &code).unwrap();
     let select = || {
         Command::new("python3")
-            .arg(script("pack-boot-extensions.py"))
+            .arg(script(builder))
             .arg(&stage)
             .output()
             .unwrap()
@@ -222,7 +232,8 @@ fn real_builder_resolves_manifests_and_packer_preserves_atomic_replacement() {
         selected.stdout
     );
     for invalid in [
-        manifest.replace("block.device", "filesystem.ext4"),
+        manifest.replace("abi=1", "abi=4"),
+        manifest.replace(interface, "filesystem.ext4"),
         manifest.replace("required=true", "required=1"),
         manifest.replace("version=1", "version=2"),
         manifest.replace("code with spaces", "../../outside"),
@@ -234,61 +245,90 @@ fn real_builder_resolves_manifests_and_packer_preserves_atomic_replacement() {
     }
 }
 
-#[allow(dead_code)]
-#[path = "support/native_error_probe.rs"]
-mod probe;
+#[test]
+fn dependencies_are_checked_before_loading_any_image() {
+    let first = package("clock", 11, &[]);
+    let second = package("timer", 22, &[11]);
+    let third = package("other", 11, &[]);
+    let cyclic = package("clock", 11, &[22]);
+    let validate = |a: &[u8], b: &[u8]| {
+        let data = table(&[(a, true), (b, false)]);
+        index::decode(&data).unwrap().validate()
+    };
+    assert_eq!(validate(&first, &second), Ok(()));
+    assert_eq!(
+        validate(&second, &first),
+        Err(index::Error::MissingDependency)
+    );
+    assert_eq!(
+        validate(&cyclic, &second),
+        Err(index::Error::MissingDependency)
+    );
+    assert_eq!(
+        validate(&first, &third),
+        Err(index::Error::DuplicateProvider)
+    );
+    for end in 1..second.len() {
+        assert_eq!(
+            validate(&first, &second[..end]),
+            Err(index::Error::InvalidPackage)
+        );
+    }
+    let mut old = first.clone();
+    old[..4].copy_from_slice(b"MCEX");
+    assert_eq!(validate(&old, &second), Err(index::Error::InvalidPackage));
+    old[4..6].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(validate(&old, &second), Err(index::Error::InvalidPackage));
+}
 
 #[test]
-fn kernel_loads_only_selected_bytes_and_rejects_the_whole_bad_index_before_code_execution() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap();
-    let source = include_str!("../../../core/src/cext/mod.rs");
-    let valid = module(&table(&[(&package("opaque"), true)]));
-    let invalid_required = module(&table(&[(b"bad", true), (&package("opaque"), true)]));
-    let optional = module(&table(&[(b"bad", false), (&package("opaque"), true)]));
-    let mut invalid_range = table(&[(&package("opaque"), true), (&package("opaque"), true)]);
-    invalid_range[48..56].copy_from_slice(&0u64.to_le_bytes());
-    let invalid_range = module(&invalid_range);
-    let mut program = format!(
-        r#"
-#![allow(dead_code)]
-extern crate self as mnu_abi;
-extern crate alloc;
-#[path={:?}]mod abi;pub use abi::*;
-#[path={:?}]mod package;use package::parse_cext;
-#[path={:?}]mod provider;use provider::{{CextKind,provider_kind}};
-const MCX_CEXT_ABI:u16=4;
-#[macro_export]macro_rules! warn{{($($x:tt)*)=>{{}}}}
-#[macro_export]macro_rules! info{{($($x:tt)*)=>{{}}}}
-mod util{{pub mod log{{pub fn release_boot_marker(_:std::fmt::Arguments){{}}}}}}
-mod init{{pub mod boot_data{{pub static BYTES:std::sync::Mutex<&'static[u8]>=std::sync::Mutex::new(&[]);pub fn boot_module_bytes()->&'static[u8]{{*BYTES.lock().unwrap()}}}}}}
-use std::sync::atomic::{{AtomicU32,Ordering}};
-static CALLS:AtomicU32=AtomicU32::new(0);static KEPT:AtomicU32=AtomicU32::new(0);
-struct LoadedSymbol{{address:u64}}
-impl LoadedSymbol{{fn keep_mapped(&mut self){{KEPT.fetch_add(1,Ordering::Relaxed);}}}}
-fn load_elf_symbol(bytes:&[u8],symbol:&str)->Option<LoadedSymbol>{{assert_eq!(symbol,"mnu_module_init");assert_eq!(&bytes[64..],b"selected");CALLS.fetch_add(1,Ordering::Relaxed);Some(LoadedSymbol{{address:37}})}}
-fn register_provider(kind:CextKind,address:u64,version:u16)->bool{{assert_eq!(kind,CextKind::BlockDevice);assert_eq!(address,37);assert_eq!(version,1);true}}
-fn load_cext(name:&str,kind:CextKind,pid:Option<u64>){{assert_eq!(name,"opaque");assert_eq!(kind,CextKind::BlockDevice);assert!(pid.is_none());}}
-"#,
-        root.join("core/crates/abi/src/lib.rs"),
-        root.join("core/src/cext/package.rs"),
-        root.join("core/src/cext/provider.rs")
-    );
-    program.push_str(probe::between(
-        source,
-        "fn load_boot_modules()",
-        "struct LoadedElf {",
-    ));
-    program.push_str(&format!(r#"
-fn main(){{
- for (bytes,expected,calls) in [(vec!{:?},true,1),(vec!{:?},false,0),(vec!{:?},true,1),(vec!{:?},false,0)]{{
-  CALLS.store(0,Ordering::Relaxed);KEPT.store(0,Ordering::Relaxed);
-  *init::boot_data::BYTES.lock().unwrap()=Box::leak(bytes.into_boxed_slice());
-  assert_eq!(load_boot_modules(),expected);assert_eq!(CALLS.load(Ordering::Relaxed),calls);assert_eq!(KEPT.load(Ordering::Relaxed),calls);
- }}
-}}
-"#, valid, invalid_required, optional, invalid_range));
-    probe::run(&program);
+fn builder_orders_dependencies_and_rejects_cycles() {
+    let stage = Temporary::new();
+    let build = || {
+        Command::new("python3")
+            .arg(script("pack-cext-v1.py"))
+            .arg(&stage.0)
+            .output()
+            .unwrap()
+    };
+    let bundle = |name: &str, requires: &str| {
+        let path = stage.0.join(format!("{name}.cext"));
+        std::fs::create_dir_all(&path).unwrap();
+        let manifest = format!(
+            r#"
+[cext]
+name = "{name}"
+version = 1
+abi = 1
+entry = "entry"
+[load]
+stage = "boot"
+required = true
+[provides]
+interfaces = ["{name}.v1"]
+[requires]
+interfaces = [{requires}]
+"#
+        );
+        std::fs::write(path.join("manifest.toml"), manifest).unwrap();
+        std::fs::write(path.join("module.elf"), b"\x7fELF\x02\x01\x01example").unwrap();
+        let result = Command::new("python3")
+            .arg(script("pack-cext-v1.py"))
+            .args(["package", "manifest.toml", "module.elf", "entry"])
+            .current_dir(&path)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+    };
+    bundle("consumer", "'provider.v1'");
+    assert!(!build().status.success());
+    bundle("provider", "");
+    let data = build();
+    assert!(data.status.success(), "{:?}", data.stderr);
+    let parsed = index::decode(&data.stdout).unwrap();
+    parsed.validate().unwrap();
+    assert_eq!(parsed.package(0).unwrap().name, "provider");
+    assert_eq!(parsed.package(1).unwrap().name, "consumer");
+    bundle("provider", "'consumer.v1'");
+    assert!(!build().status.success());
 }

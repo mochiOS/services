@@ -464,6 +464,7 @@ dependencies = [
  "mnu-abi",
  "mochi-user-platform",
  "mochi-user-syscall",
+ "mochios-boot-selection",
  "mochios-filesystem-protocol",
  "mochios-posix-client",
  "mochios-signature-protocol",

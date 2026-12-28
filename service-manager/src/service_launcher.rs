@@ -65,6 +65,16 @@ pub(crate) fn spawn_drivers(
 ) -> Result<NativeProcess, mochi_user_syscall::SysError> {
     let mut arguments = driver_arguments(logger_endpoint, manager.endpoint, manager.token);
     append_posix_handle(&mut arguments, Some(posix_endpoint));
+    // These references belong to the supervisor. Replacement processes
+    // receive fresh SEND grants after termination of the previous owner.
+    let key = platform::block::REGISTRATION;
+    let registration = platform::handle::inherited(key)?;
+    let send = platform::handle::HANDLE_RIGHT_SEND;
+    arguments.push(alloc::format!("{INHERITED_HANDLE_PREFIX}{key}:{registration}:{send}"));
+    for (key, endpoint) in platform::plugkit::inherited() {
+        let rights = send | platform::handle::HANDLE_RIGHT_TRANSFER;
+        arguments.push(alloc::format!("{INHERITED_HANDLE_PREFIX}{key}:{endpoint}:{rights}"));
+    }
     spawn_native(DRIVERS, "drivers.service", &arguments, posix_endpoint)
 }
 
@@ -85,6 +95,11 @@ pub(crate) fn spawn_fixed_service(
         token: target.token,
     });
     let mut arguments = fixed_service_arguments(service, logger_endpoint, ready_target);
+    if service == FixedService::Filesystem {
+        let volumes = platform::block::Relay::receive(&[platform::block::SYSTEM, platform::block::DATA, platform::storage::CATALOG])?;
+        volumes.append(&mut arguments, INHERITED_HANDLE_PREFIX, false);
+        return spawn(fixed_service_spec(service), &arguments);
+    }
     if service == FixedService::Posix {
         append_filesystem_handle(&mut arguments, filesystem_endpoint);
         let own_endpoint = platform::ipc::create()?;
@@ -194,6 +209,8 @@ pub(crate) fn spawn_update_service(
     posix_endpoint: platform::handle::Handle,
 ) -> Result<NativeProcess, mochi_user_syscall::SysError> {
     let mut arguments = fixed_service_arguments(FixedService::Update, logger_endpoint, None);
+    let update = platform::block::Relay::receive(&[platform::storage::UPDATE])?;
+    update.append(&mut arguments, INHERITED_HANDLE_PREFIX, false);
     append_posix_handle(&mut arguments, Some(posix_endpoint));
     spawn_native(
         fixed_service_spec(FixedService::Update),

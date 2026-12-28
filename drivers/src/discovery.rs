@@ -20,6 +20,10 @@ fn maybe_spawn_bundle(
         return;
     };
 
+    // 既存の機器探索はv1専用。Domainの接続資源は版の照合後に別途渡す。
+    if binary.api_version != Some(1) {
+        return;
+    }
     platform::logln!(
         "drivers.service: bundle {} {} api={} class={} match={}/{}",
         manifest.package_id,
@@ -89,6 +93,7 @@ pub(crate) fn run(
     started_drivers: &mut driver_registry::StartedDrivers,
     mut progress: impl FnMut(),
 ) -> DiscoveryResult {
+    crate::domain_driver::discover(posix_endpoint, started_drivers);
     for &root in driver_discovery::roots() {
         driver_discovery::visit_bundles(root, |bundle_root| {
             started_drivers.retry_failed(posix_endpoint);

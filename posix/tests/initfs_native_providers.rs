@@ -45,20 +45,12 @@ impl Drop for Fixture {
 fn real_stager_needs_only_the_native_provider_and_discards_stale_filesystems() {
     let fixture = Fixture::new();
     fixture.write(
-        "inputs with spaces/out/rust-std/target/x86_64-unknown-mochios/release/core",
+        "mmake with spaces/image/mdp-initfs/init",
         b"core-image",
     );
     fixture.write(
-        "inputs with spaces/boot/config/kernel.conf",
+        "mmake with spaces/image/mdp-initfs/config/kernel.conf",
         b"kernel-config",
-    );
-    fixture.write(
-        "mmake with spaces/cexts/disk.cext/entry",
-        b"native-block-image",
-    );
-    fixture.write(
-        "mmake with spaces/cexts/disk.cext/manifest.toml",
-        b"native-block-manifest",
     );
     fixture.write("mmake with spaces/image/rootfs.img", b"signed-system-image");
     let stage = fixture.0.join("mmake with spaces/image/initfs");
@@ -89,14 +81,7 @@ fn real_stager_needs_only_the_native_provider_and_discards_stale_filesystems() {
             fs::read(stage.join("config/kernel.conf")).unwrap(),
             b"kernel-config"
         );
-        assert_eq!(
-            fs::read(stage.join("disk.cext/entry")).unwrap(),
-            b"native-block-image"
-        );
-        assert_eq!(
-            fs::read(stage.join("disk.cext/manifest.toml")).unwrap(),
-            b"native-block-manifest"
-        );
+        assert!(!stage.join("disk.cext").exists());
         assert_eq!(
             fs::read(stage.join("install/rootfs.sha256")).unwrap(),
             Sha256::digest(b"signed-system-image").as_slice()
@@ -110,11 +95,6 @@ fn real_stager_needs_only_the_native_provider_and_discards_stale_filesystems() {
                 .exists()
         );
     }
-    fs::remove_file(fixture.0.join("mmake with spaces/cexts/disk.cext/entry")).unwrap();
-    assert!(
-        !fixture.stage().status.success(),
-        "required block provider must not be optional"
-    );
 }
 
 #[test]
@@ -123,12 +103,12 @@ fn normal_build_and_boot_gates_do_not_depend_on_a_kernel_filesystem() {
     let watch = include_str!("../../../build/mmake/inputs.mk");
     assert!(!build.contains("ext2.cext"));
     assert!(!build.contains("mochi-ext2-cext"));
-    assert!(build.contains("-p mochi-disk-cext"));
-    assert!(watch.contains("@watch cexts/modules/disk/**"));
+    assert!(!build.contains("-p mochi-disk-cext"));
+    assert!(!watch.contains("@watch cexts/modules/disk/**"));
     assert!(!watch.contains("@watch cexts/ext2.cext/**"));
     let filesystem = include_str!("../../filesystem/src/main.rs");
     let marker = filesystem
-        .find("eprintln!(\"filesystem.service: native System mounted at LBA")
+        .find("filesystem.service: native System mounted at LBA")
         .unwrap();
     assert!(filesystem.find(".map(|_| first_lba)").unwrap() < marker);
     assert!(
@@ -148,60 +128,9 @@ fn normal_build_and_boot_gates_do_not_depend_on_a_kernel_filesystem() {
 #[test]
 fn readiness_reports_the_mounted_system_partition_not_the_data_partition() {
     let source = include_str!("../../filesystem/src/main.rs");
-    let pipeline = source
-        .split("let system = find_system_partition(0)")
-        .nth(1)
-        .unwrap()
-        .split("let system_first_lba =")
-        .next()
-        .unwrap();
-    let fixture = Fixture::new();
-    let code = format!(
-        r#"
-use std::sync::Arc;
-struct MochiDisk;
-impl MochiDisk {{ fn new(_: u32) -> Self {{ Self }} }}
-struct PartitionIo {{ first: u64 }}
-impl PartitionIo {{ fn new(_: MochiDisk, first: u64, _: u64) -> Self {{ Self {{ first }} }} }}
-struct ImmutableExt4Storage(Arc<PartitionIo>);
-impl ImmutableExt4Storage {{ fn new(partition: Arc<PartitionIo>) -> Self {{ Self(partition) }} }}
-struct Ext4(u64);
-impl Ext4 {{ fn load(storage: Box<ImmutableExt4Storage>) -> Result<Self, &'static str> {{ Ok(Self(storage.0.first)) }} }}
-struct Service;
-impl Service {{ fn mount_named_volume(&mut self, root: &[u8], name: &[u8], system: Ext4, path: &[u8]) -> Result<(), i32> {{
-    assert_eq!((root, name, path), (&b"/"[..], &b"system"[..], &b"/system"[..]));
-    assert_eq!(system.0, 202); Ok(())
-}} }}
-fn find_system_partition(_: u32) -> Result<(u64, u64), &'static str> {{ Ok((202, 303)) }}
-fn main() {{
-    let first_lba = 999; // Data: must never become the System readiness identity.
-    let mut service = Service;
-    let system = find_system_partition(0){pipeline}
-    assert_eq!(system.unwrap(), 202);
-    assert_eq!(first_lba, 999);
-}}
-"#
-    );
-    let input = fixture.0.join("system_partition.rs");
-    let binary = fixture.0.join("system_partition");
-    fs::write(&input, code).unwrap();
-    let built = Command::new("rustc")
-        .args(["--edition=2024", "-o"])
-        .arg(&binary)
-        .arg(input)
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let result = Command::new(binary).output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    assert!(source.contains("let first_lba = system.origin();"));
+    assert!(source.contains("let first_lba = data.origin();"));
+    assert!(source.contains("PartitionIo::new(system, 0, sector_count)"));
 }
 
 #[test]

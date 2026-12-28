@@ -111,6 +111,8 @@ thread_local! {
 }
 use task::{ObjectHandle,HandleRights,ObjectHandleEntry,KernelObject};
 mod syscall {
+    pub(crate) use crate::{SysError, EINVAL};
+    pub type SysResult<T> = Result<T, SysError>;
     pub mod security {pub fn current_process_id()->Option<u64> {crate::CONTEXT.get()}}
     pub mod handle {use crate::task::{ObjectHandle,HandleRights,KernelObject,ObjectHandleEntry};const SUCCESS:u64=0;
 "#,
@@ -359,8 +361,118 @@ fn main() {
     PROCESS.with_borrow_mut(|p|{p.table.retain(|_|false);});
     assert_eq!(Arc::strong_count(&original),1);assert_eq!(Arc::strong_count(&replacement),1);assert_eq!(Arc::strong_count(&private),1);
     retention_cases();
+    boot_inheritance();
 }
 "#,
     );
+    append_boot_launchers(&mut program);
     probe::run(&program);
+}
+
+// Compile the services' grant construction in the kernel table fixture.
+// Keep each relay live across a controlled spawn boundary.
+fn append_boot_launchers(program: &mut String) {
+    let block = include_str!("../../../user/crates/platform/src/block.rs");
+    let storage = include_str!("../../../user/crates/platform/src/storage.rs");
+    let core = include_str!("../../core/src/boot_media.rs");
+    let capability = include_str!("../../capability/src/service_bootstrap.rs");
+    let manager = include_str!("../../service-manager/src/service_launcher.rs");
+    let arguments = include_str!("../../../user/crates/posix-client/src/launch_arguments.rs");
+    program.push_str(include_str!("support/boot_inheritance.rs"));
+    program.push_str("mod launch_arguments {");
+    probe::constants(program, arguments, &["INHERITED_HANDLE_PREFIX"]);
+    program.push_str("} mod storage {");
+    probe::constants(program, storage, &["CATALOG", "UPDATE"]);
+    program.push_str("} mod block {");
+    program.push_str(probe::between(
+        block,
+        "pub const SYSTEM:",
+        "pub const ORIGIN:",
+    ));
+    program.push_str(&block[block.find("pub struct Relay(").unwrap()..]);
+    program.push_str("}");
+    program.push_str(&probe::definition(core, "fn append("));
+    probe::constants(
+        program,
+        capability,
+        &[
+            "SERVICE_MANAGER_PACKAGE_ID",
+            "PACKAGE_PACKAGE_ID",
+            "SIGNATURE_PACKAGE_ID",
+        ],
+    );
+    let filesystem = include_str!("../../filesystem/src/main.rs");
+    let volumes = probe::between(filesystem, "let volumes = ||", "let Some((system, data))");
+    program.push_str(&format!(
+        "fn open_volumes() -> Option<(MountedRegion, MountedRegion)> {{ {volumes} volumes() }}"
+    ));
+    let package = probe::between(capability, "let relay = if package_id", "let catalog =");
+    let context = include_str!("../../../core/src/syscall/handle/context.rs");
+    program.push_str(&probe::definition(context, "fn launch_get("));
+    program.push_str("mod mochios_filesystem_protocol {");
+    probe::constants(
+        program,
+        include_str!("../../../user/crates/filesystem-protocol/src/lib.rs"),
+        &["CONTROL_HANDLE_KEY"],
+    );
+    program.push_str("} mod mochios_posix_protocol {");
+    probe::constants(
+        program,
+        include_str!("../../../user/crates/posix-protocol/src/lib.rs"),
+        &["BOOTSTRAP_PROCESS_HANDLE_KEY"],
+    );
+    program.push_str("}");
+    program.push_str(probe::between(
+        manager,
+        "const POSIX_CHILD_HANDLE_RIGHTS:",
+        "#[derive(",
+    ));
+    program.push_str(&probe::definition(manager, "fn append_filesystem_handle("));
+    let namespace = probe::between(
+        manager,
+        "if service == FixedService::Filesystem",
+        "append_posix_handle(&mut arguments, posix_endpoint)",
+    );
+    let drivers = probe::between(
+        manager,
+        "let key = platform::block::REGISTRATION",
+        "spawn_native(DRIVERS",
+    );
+    let update = probe::between(
+        manager,
+        "let update = platform::block::Relay",
+        "append_posix_handle(",
+    );
+    program.push_str(&format!(r#"
+fn forward_package(package_id: &str, mut args: Vec<String>, run: impl FnOnce(&[String]) -> Result<(), SysError>) -> Result<(), SysError> {{
+    {package}
+    run(&args)
+}}
+
+fn namespace(service: FixedService, fault: Fault) -> Result<(), SysError> {{
+    let mut arguments = vec![];
+    let filesystem_endpoint = Some(55);
+    let spawn = |child: FixedService, args: &Vec<String>| match child {{
+        FixedService::Filesystem => spawn(args, Stage::Filesystem, fault),
+        FixedService::Posix => check_posix(args),
+    }};
+    {namespace}
+    panic!("missing namespace launch")
+}}
+
+fn launch(stage: Stage, fault: Fault) -> Result<(), SysError> {{
+    let mut arguments = vec![];
+    match stage {{
+        Stage::Capability => append(&mut arguments),
+        Stage::Manager => return forward_package(SERVICE_MANAGER_PACKAGE_ID, arguments, |args| spawn(args, stage, fault)),
+        Stage::Filesystem => return namespace(FixedService::Filesystem, fault),
+        Stage::Drivers => {{ {drivers} }}
+        Stage::Update => {{
+            {update}
+            return spawn(&arguments, stage, fault);
+        }}
+    }}
+    spawn(&arguments, stage, fault)
+}}
+"#));
 }

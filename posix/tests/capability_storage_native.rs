@@ -94,25 +94,22 @@ pub mod capability {pub use crate::abi::capability::*;pub use crate::{Capability
         r#"
 fn clear(){FAIL_AFTER.set(None);REGISTRY.with_borrow_mut(|r|r.names=Vec::new());}
 fn main(){
+    assert!(Capability::from_str("device.storage").is_none());
     {
         let scoped=Capability::try_intern("device.storage.scoped").unwrap();
         let writable=Capability::try_intern("device.storage.scoped.write").unwrap();
-        assert!(!capability_implies(writable,Capability::DeviceStorage));
         assert!(!capability_implies(scoped,writable));
         let mut granted=CapabilitySet::empty();
         granted.try_insert(scoped).unwrap();
         granted.try_insert(Capability::try_intern("fs.read.all").unwrap()).unwrap();
         granted.try_insert(Capability::try_intern("fs.write.all").unwrap()).unwrap();
         assert!(granted.contains(scoped));
-        assert!(!granted.contains(Capability::DeviceStorage));
-        assert!(!capability_implies(scoped,Capability::DeviceStorage));
         let metadata=capability::metadata("device.storage.scoped").unwrap();
         assert_eq!(metadata.classification,capability::CapabilityClassification::Privileged);
         assert!(!metadata.delegable);
         assert!(!metadata.user_grantable);
         let (requested,authorities)=parse_requested_exec_grants(&["device.storage.scoped".into()]).unwrap();
         assert!(requested.contains(scoped));
-        assert!(!requested.contains(Capability::DeviceStorage));
         assert!(authorities.is_empty());
     }
     for invalid in ["","Bad.Name","bad..name","trailing."] {

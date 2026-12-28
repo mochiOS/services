@@ -18,6 +18,7 @@ const STATE_COPY_SECTORS: [u64; 2] = [0, 8];
 
 pub trait BlockDevice {
     type Error;
+    fn unknown(_: &Self::Error) -> bool { false }
     fn read(&mut self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error>;
     fn write(&mut self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error>;
     fn flush(&mut self) -> Result<(), Self::Error>;
@@ -115,6 +116,7 @@ pub fn install<D: BlockDevice, S: RangeSource>(
         state.disk.write(partition.first_lba + partition_offset / SECTOR_BYTES as u64, &chunk)
             .map_err(InstallError::Disk)?;
         offset += length as u64;
+        if offset == boot_bytes { state.disk.flush().map_err(InstallError::Disk)?; }
     }
     state.disk.flush().map_err(InstallError::Disk)?;
     if !constant_time_eq(&artifact_digest.finalize(), offer.sha256()) {
@@ -238,47 +240,45 @@ struct StateRecords<'a, D> {
 
 #[cfg(target_os = "mochios")]
 pub struct SystemDisk {
-    disk_id: u32,
+    session: Option<mochi_user_platform::storage::Session>,
+    state: u64,
 }
 
 #[cfg(target_os = "mochios")]
 impl SystemDisk {
-    pub const fn boot_disk() -> Self { Self { disk_id: 0 } }
+    pub const fn boot_disk() -> Self { Self { session: None, state: 0 } }
+
+    fn session(&self) -> Result<&mochi_user_platform::storage::Session, mochi_user_platform::syscall::SysError> {
+        self.session.as_ref().ok_or_else(|| mochi_user_platform::syscall::SysError::from_raw(-5))
+    }
+
+    fn copy_index(&self, lba: u64) -> Option<u64> {
+        let offset = lba.checked_sub(self.state)?;
+        STATE_COPY_SECTORS.iter().position(|&sector| sector == offset).map(|i| i as u64)
+    }
 }
 
 #[cfg(target_os = "mochios")]
 impl BlockDevice for SystemDisk {
     type Error = mochi_user_platform::syscall::SysError;
+    fn unknown(error: &Self::Error) -> bool { mochi_user_platform::storage::outcome_unknown(*error) }
 
     fn read(&mut self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
-        for (index, chunk) in bytes.chunks_mut(256 * 1024).enumerate() {
-            mochi_user_platform::storage::block_read(
-                self.disk_id, lba + (index * 256 * 1024 / SECTOR_BYTES) as u64, chunk,
-            )?;
+        if let Some(index) = self.copy_index(lba) {
+            return self.session()?.update(mochi_user_platform::storage::STATE_READ, index, bytes);
         }
-        Ok(())
+        self.session()?.read(lba, bytes)
     }
 
     fn write(&mut self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error> {
-        for (index, chunk) in bytes.chunks(256 * 1024).enumerate() {
-            mochi_user_platform::storage::block_write(
-                self.disk_id, lba + (index * 256 * 1024 / SECTOR_BYTES) as u64, chunk,
-            )?;
+        if let Some(index) = self.copy_index(lba) {
+            return self.session()?.update(mochi_user_platform::storage::STATE_WRITE, index, &mut bytes.to_vec());
         }
-        Ok(())
+        self.session()?.write(lba, bytes)
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        mochi_user_platform::storage::block_flush(self.disk_id).map(|_| ())
-    }
-}
-
-#[cfg(target_os = "mochios")]
-impl mochios_boot_selection::gpt_identity::SectorReader for SystemDisk {
-    type Error = mochi_user_platform::syscall::SysError;
-
-    fn read_sector(&mut self, lba: u64, sector: &mut [u8; SECTOR_BYTES]) -> Result<(), Self::Error> {
-        self.read(lba, sector)
+        self.session()?.flush()
     }
 }
 
@@ -292,21 +292,20 @@ pub enum DiscoveryError {
 
 #[cfg(target_os = "mochios")]
 pub fn discover_layout(disk: &mut SystemDisk) -> Result<UpdateLayout, DiscoveryError> {
+    use mochi_user_platform::storage::Session;
+    disk.session = None;
     let guid = mochi_user_platform::boot::esp_guid().map_err(DiscoveryError::Io)?;
-    let mut header = [0u8; SECTOR_BYTES];
-    disk.read(1, &mut header).map_err(DiscoveryError::Io)?;
-    if &header[..8] != b"EFI PART" { return Err(DiscoveryError::InvalidGpt); }
-    let last_lba = u64::from_le_bytes(header[32..40].try_into().unwrap());
-    let sectors = last_lba.checked_add(1).ok_or(DiscoveryError::InvalidGpt)?;
-    mochios_boot_selection::gpt_identity::find_update_layout(disk, sectors, guid)
-        .map_err(|error| match error {
-            mochios_boot_selection::gpt_identity::MatchError::Read(error) => DiscoveryError::Io(error),
-            _ => DiscoveryError::InvalidGpt,
-        })?
-        .ok_or(DiscoveryError::WrongDisk)
+    let mut bytes = [0; UpdateLayout::DESCRIPTION_BYTES];
+    let session = Session::reserve_update(&mut bytes).map_err(DiscoveryError::Io)?;
+    if bytes[..16] != guid { return Err(DiscoveryError::WrongDisk); }
+    let layout = UpdateLayout::from_description(&bytes, guid).ok_or(DiscoveryError::InvalidGpt)?;
+    disk.state = layout.state.first_lba;
+    disk.session = Some(session);
+    Ok(layout)
 }
 
 impl<D: BlockDevice> RecordIo for StateRecords<'_, D> {
+    fn outcome_unknown(error: &Self::Error) -> bool { D::unknown(error) }
     type Error = D::Error;
 
     fn read_copy(&mut self, index: usize) -> Result<[u8; RECORD_LEN], Self::Error> {
@@ -411,6 +410,61 @@ mod tests {
             disk.bytes[start..start + RECORD_LEN].copy_from_slice(&initial);
         }
         (disk, layout, payload, offer, signing.verifying_key().to_bytes())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        Read(u64),
+        Write(u64),
+        Flush(u32),
+    }
+
+    struct FaultDisk {
+        disk: MemoryDisk,
+        fault: Fault,
+        flushes: u32,
+    }
+
+    impl BlockDevice for FaultDisk {
+        type Error = &'static str;
+
+        fn read(&mut self, lba: u64, output: &mut [u8]) -> Result<(), Self::Error> {
+            if self.fault == Fault::Read(lba) { return Err("injected"); }
+            self.disk.read(lba, output)
+        }
+
+        fn write(&mut self, lba: u64, input: &[u8]) -> Result<(), Self::Error> {
+            if self.fault == Fault::Write(lba) { return Err("injected"); }
+            self.disk.write(lba, input)
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushes += 1;
+            if self.fault == Fault::Flush(self.flushes) { return Err("injected"); }
+            self.disk.flush()
+        }
+    }
+
+    #[test]
+    fn every_inactive_image_failure_leaves_both_state_records_untouched() {
+        let (disk, layout, payload, offer, key) = fixture();
+        let boot = layout.boot[1].first_lba;
+        let system = layout.system[1].first_lba;
+        let state = layout.state.first_lba as usize * SECTOR_BYTES;
+        for fault in [
+            Fault::Write(boot), Fault::Flush(1),
+            Fault::Write(system), Fault::Flush(2),
+            Fault::Read(boot), Fault::Read(system), Fault::Flush(3),
+        ] {
+            let mut target = FaultDisk {
+                disk: MemoryDisk { bytes: disk.bytes.clone(), fail_write: false },
+                fault,
+                flushes: 0,
+            };
+            let result = install(&mut target, &mut Bytes(payload.clone()), layout, Slot::A, 1, &offer, &[key]);
+            assert_eq!(result, Err(InstallError::Disk("injected")), "{fault:?}");
+            assert_eq!(&target.disk.bytes[state..], &disk.bytes[state..], "{fault:?}");
+        }
     }
 
     #[test]

@@ -4,10 +4,8 @@ fn main() {
 
     use ext4plus::Ext4;
     use filesystem_service::clock::realtime_timestamp;
-    use filesystem_service::ext4::{Ext4Storage, ImmutableExt4Storage};
-    use filesystem_service::platform_storage::{
-        MochiDisk, find_data_partition, find_system_partition,
-    };
+    use filesystem_service::ext4::{ImmutableExt4Storage, mount_data};
+    use filesystem_service::platform_storage::MountedRegion;
     use filesystem_service::service::FilesystemService;
     use filesystem_service::storage::PartitionIo;
     use mochi_user_platform as platform;
@@ -22,21 +20,23 @@ fn main() {
     // The manager creates its ready endpoint on the same thread that
     // performs the final sync. IPC supplies its generation-checked handle.
     let supervisor = ready_target.endpoint;
-    let (first_lba, sector_count) = match find_data_partition(0) {
-        Ok(range) => range,
-        Err(error) => {
-            platform::logln!("filesystem.service: Data partition discovery failed: {error}");
-            let _ = platform::service_ready::notify(ready_target, -1);
-            platform::process::exit(1);
-        }
+    let volumes = || {
+        let system = platform::handle::inherited(platform::block::SYSTEM).ok()?;
+        let data = platform::handle::inherited(platform::block::DATA).ok()?;
+        if system == data { return None; }
+        let system = MountedRegion::open(system, true).ok()?;
+        let data = MountedRegion::open(data, false).ok()?;
+        (system.generation() == data.generation()).then_some((system, data))
     };
+    let Some((system, data)) = volumes() else {
+        let _ = platform::service_ready::notify(ready_target, -1);
+        platform::process::exit(1);
+    };
+    let sector_count = data.sectors();
+    let first_lba = data.origin();
     // Data is mounted once. Its ext4 reader, writer and flush path share
     // this instance, and mounted disks cannot be reserved for raw writes.
-    let partition = Arc::new(PartitionIo::for_exclusive_mount(
-        MochiDisk::new(0), first_lba, sector_count,
-    ));
-    let storage = Ext4Storage::new(partition);
-    let fs = match Ext4::mount_exclusive(Box::new(storage.clone()), Box::new(storage)) {
+    let fs = match mount_data(data, sector_count) {
         Ok(fs) => fs,
         Err(error) => {
             platform::logln!("filesystem.service: ext4 mount failed: {error}");
@@ -49,16 +49,16 @@ fn main() {
         let _ = platform::service_ready::notify(ready_target, -1);
         platform::process::exit(1);
     }
-    let system = find_system_partition(0)
-        .map_err(|error| error.to_string())
-        .and_then(|(first_lba, sector_count)| {
-            let partition = Arc::new(PartitionIo::new(MochiDisk::new(0), first_lba, sector_count));
+    let system = {
+            let first_lba = system.origin();
+            let sector_count = system.sectors();
+            let partition = Arc::new(PartitionIo::new(system, 0, sector_count));
             // The selected, verified System image is immutable. Do not give
             // its backend a writer, even for a POSIX uid-zero caller.
             Ext4::load(Box::new(ImmutableExt4Storage::new(partition)))
                 .map(|system| (system, first_lba, sector_count))
                 .map_err(|error| error.to_string())
-        })
+        }
         .and_then(|(system, first_lba, sector_count)| {
             let mounted = system.clone();
             service
@@ -169,7 +169,6 @@ fn main() {
         if request.starts_with(&protocol::storage_reservation::MAGIC) {
             let result = filesystem_service::storage_reservation::admit(request, &attached, || {
                 platform::capability::check_thread(sender, "device.storage.scoped") == Ok(1)
-                    || platform::capability::check_thread(sender, "device.storage") == Ok(1)
             })
             .and_then(|request| service.reserve_storage(request))
             .and_then(|object| {

@@ -1,7 +1,7 @@
 //! Root-Handle-only storage observations. Never accepts data I/O or mutations.
 use super::FilesystemService;
 use ext4plus::Ext4;
-use mnu_abi::{StorageControlResponse, provider};
+use mnu_abi::{DeviceControlResponse, provider};
 use mochios_filesystem_protocol::storage_inventory as wire;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -62,7 +62,7 @@ fn identity(kind: u8, bytes: &[u8]) -> u64 {
         })
         .max(1)
 }
-fn control_value(response: StorageControlResponse) -> Result<StorageControlResponse, i32> {
+fn control_value(response: DeviceControlResponse) -> Result<DeviceControlResponse, i32> {
     if response.status == mnu_abi::STORAGE_STATUS_OK {
         Ok(response)
     } else {
@@ -70,7 +70,7 @@ fn control_value(response: StorageControlResponse) -> Result<StorageControlRespo
     }
 }
 fn physical(
-    mut control: impl FnMut(u16, u32, [u64; 4]) -> Result<StorageControlResponse, i32>,
+    mut control: impl FnMut(u16, u32, [u64; 4]) -> Result<DeviceControlResponse, i32>,
 ) -> (
     Vec<Item>,
     BTreeMap<Backing, u64>,
@@ -276,7 +276,7 @@ fn outside(disk: &Item, start: u64, count: u64) -> Item {
 #[cfg(target_os = "mochios")]
 fn auxiliary_disks(items: &mut Vec<Item>) -> Result<(), i32> {
     for index in 0..=16 {
-        let response = mochi_user_platform::storage::control(mnu_abi::StorageControlRequest {
+        let response = mochi_user_platform::storage::control(mnu_abi::DeviceControlRequest {
             operation: mnu_abi::STORAGE_CONTROL_LIST_AUXILIARY,
             device_id: 0,
             arguments: [index, 0, 0, 0],
@@ -311,19 +311,41 @@ fn auxiliary_disks(items: &mut Vec<Item>) -> Result<(), i32> {
 
 #[cfg(target_os = "mochios")]
 fn mounted_disk(disk_id: u32) -> Result<(Vec<Item>, BTreeMap<Backing, u64>), i32> {
-    let table = crate::partition::inspect(&mut crate::platform_storage::MochiDisk::new(disk_id))
-        .map_err(|_| 5)?;
+    use mochi_user_platform::{block, handle};
+    use crate::platform_storage::MountedRegion;
+    let mut partitions = Vec::new();
+    let mut generation = None;
+    let mut end = 0;
+    for (key, name) in [(block::SYSTEM, "System"), (block::DATA, "Data")] {
+        let volume = MountedRegion::open(handle::inherited(key).map_err(|_| 5)?, key == block::SYSTEM)
+            .map_err(|_| 5)?;
+        if generation.replace(volume.generation()).is_some_and(|old| old != volume.generation()) { return Err(116); }
+        let first_lba = volume.origin();
+        let count = volume.sectors();
+        partitions.push(crate::partition::PartitionInfo {
+            guid: u128::from(key).to_le_bytes(),
+            range: crate::partition::PartitionRange { first_lba, sector_count: count },
+            name: name.into(),
+        });
+        end = end.max(first_lba + count);
+    }
+    partitions.sort_by_key(|part| part.range.first_lba);
+    let table = crate::partition::Table {
+        guid: u128::from(generation.ok_or(5)?).to_le_bytes(),
+        sectors: end,
+        partitions,
+    };
     let disk = Item {
         kind: wire::DISK,
         id: identity(wire::DISK, &table.guid),
         parent: 0,
         capacity: table.sectors * 512,
         used: 0,
-        flags: wire::CAPACITY_FROM_PARTITION_MAP,
+        flags: 0,
         start: 0,
         sector_bytes: 512,
         name: format!("Disk {disk_id}"),
-        format: "GPT".into(),
+        format: "Volume".into(),
         mount: String::new(),
     };
     let mut items = vec![disk.clone()];
@@ -423,7 +445,7 @@ impl FilesystemService {
         }
         #[cfg(target_os = "mochios")]
         {
-            let identity = mochi_user_platform::storage::control(mnu_abi::StorageControlRequest {
+            let identity = mochi_user_platform::storage::control(mnu_abi::DeviceControlRequest {
                 operation: mnu_abi::STORAGE_CONTROL_INSPECT,
                 device_id: selected.device,
                 arguments: [mnu_abi::STORAGE_QUERY_DEVICE_IDENTITY, 0, 0, 0],
@@ -511,7 +533,7 @@ impl FilesystemService {
         #[cfg(target_os = "mochios")]
         let (mut items, mut partitions, mut warning, observed) =
             physical(|operation, device_id, arguments| {
-                mochi_user_platform::storage::control(mnu_abi::StorageControlRequest {
+                mochi_user_platform::storage::control(mnu_abi::DeviceControlRequest {
                     operation,
                     device_id,
                     arguments,
@@ -767,8 +789,8 @@ impl FilesystemService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn response(device_id: u32, values: [u64; 4]) -> StorageControlResponse {
-        StorageControlResponse {
+    fn response(device_id: u32, values: [u64; 4]) -> DeviceControlResponse {
+        DeviceControlResponse {
             device_id,
             status: 0,
             values,
@@ -779,13 +801,13 @@ mod tests {
         let (items, parents, warning, _) = physical(|op, disk, args| {
             Ok(match (op, args[0], args[1]) {
                 (0, 0, _) => response(7, [1 << 9, 0, 0, 0]),
-                (0, _, _) => StorageControlResponse {
+                (0, _, _) => DeviceControlResponse {
                     status: 6,
                     ..Default::default()
                 },
                 (1, 0, _) => response(disk, [1, 2, 100, 512]),
                 (1, 1, 0) => response(disk, [0, 0, 3, 4]),
-                (1, 1, _) => StorageControlResponse {
+                (1, 1, _) => DeviceControlResponse {
                     status: 6,
                     ..Default::default()
                 },
@@ -813,13 +835,13 @@ mod tests {
         let (items, parents, warning, _) = physical(|op, disk, args| {
             Ok(match (op, args[0], args[1]) {
                 (0, 0, _) => response(7, [0; 4]),
-                (0, _, _) => StorageControlResponse {
+                (0, _, _) => DeviceControlResponse {
                     status: 6,
                     ..Default::default()
                 },
                 (1, 0, _) => response(disk, [1, 2, 100, 512]),
                 (1, 1, 0..=1) => response(disk, [0, 0, args[1] + 3, 4]),
-                (1, 1, _) => StorageControlResponse {
+                (1, 1, _) => DeviceControlResponse {
                     status: 6,
                     ..Default::default()
                 },

@@ -682,6 +682,31 @@ mod tests {
     }
 
     #[test]
+    fn namespace_failure_stops_before_any_dependent_child() {
+        let startup = [
+            Event::Spawn(FixedService::Filesystem),
+            Event::WaitFilesystem,
+            Event::Spawn(FixedService::Posix),
+            Event::WaitPosix,
+            Event::SpawnDrivers,
+            Event::WaitHello,
+        ];
+        for (index, (failure, reason)) in [
+            (Failure::Spawn(FixedService::Filesystem), StopReason::FilesystemSpawnFailed),
+            (Failure::FilesystemReady, StopReason::FilesystemReadyFailed),
+            (Failure::Spawn(FixedService::Posix), StopReason::PosixSpawnFailed),
+            (Failure::PosixReady, StopReason::PosixReadyFailed),
+            (Failure::SpawnDrivers, StopReason::DriversSpawnFailed),
+            (Failure::Hello, StopReason::DriverHelloFailed),
+        ].into_iter().enumerate() {
+            let mut operations = FakeOperations::new(failure);
+            let result = orchestrate(&mut operations);
+            assert_eq!(result.reason, reason);
+            assert_eq!(operations.events, &startup[..=index]);
+        }
+    }
+
+    #[test]
     fn driver_input_and_display_failures_stop_following_services() {
         let cases = [
             (Failure::SpawnDrivers, StopReason::DriversSpawnFailed),

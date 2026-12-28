@@ -100,17 +100,20 @@ struct Native(u32);
 #[cfg(target_os = "mochios")]
 impl Device for Native {
     fn read(&mut self, lba: u64, b: &mut [u8]) -> Result<(), i32> {
-        mochi_user_platform::storage::block_read(self.0, lba, b)
+        mochi_user_platform::storage::Session::open(mochi_user_platform::storage::CATALOG, self.0)
+            .and_then(|session| session.read(lba, b))
             .map(|_| ())
             .map_err(|_| 5)
     }
     fn write(&mut self, lba: u64, b: &[u8]) -> Result<(), i32> {
-        mochi_user_platform::storage::block_write(self.0, lba, b)
+        mochi_user_platform::storage::Session::open(mochi_user_platform::storage::CATALOG, self.0)
+            .and_then(|session| session.write(lba, b))
             .map(|_| ())
             .map_err(|_| 5)
     }
     fn flush(&mut self) -> Result<(), i32> {
-        mochi_user_platform::storage::block_flush(self.0)
+        mochi_user_platform::storage::Session::open(mochi_user_platform::storage::CATALOG, self.0)
+            .and_then(|session| session.flush())
             .map(|_| ())
             .map_err(|_| 5)
     }
@@ -123,8 +126,8 @@ impl Device for Native {
     }
 }
 #[cfg(target_os = "mochios")]
-fn control(op: u16, id: u32, args: [u64; 4]) -> Result<mnu_abi::StorageControlResponse, i32> {
-    mochi_user_platform::storage::control(mnu_abi::StorageControlRequest {
+fn control(op: u16, id: u32, args: [u64; 4]) -> Result<mnu_abi::DeviceControlResponse, i32> {
+    mochi_user_platform::storage::control(mnu_abi::DeviceControlRequest {
         operation: op,
         device_id: id,
         arguments: args,

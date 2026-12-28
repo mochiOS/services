@@ -111,7 +111,6 @@ def assemble(output, native_directory, overlay=None, system_libraries=False, inc
         shutil.copytree(overlay, stage, dirs_exist_ok=True)
     for name in ('BOOTX64.EFI', 'kernel.elf', 'kernel.meta'):
         install(tools / 'components' / name, output / 'components' / name)
-    shutil.copytree(tools / 'cexts/disk.cext', output / 'cexts/disk.cext')
     scripts = root / 'scripts/mmake'
     run('bash', scripts / 'make-ext2-image.sh', stage, output / 'image/rootfs.img',
         'rootfs', root / '.config')

@@ -69,7 +69,7 @@ mod task{{ pub use crate::syscall::security::current_process_id;
     let wire = probe::between(
         abi,
         "#[repr(C)]\n#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]\npub struct IpcObjectHandle {",
-        "/// `StorageControl`",
+        "/// `DeviceControl`",
     );
     // Insert real wire declarations at crate scope before the table module.
     program = program.replacen(

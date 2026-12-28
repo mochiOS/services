@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use filesystem_service::bootstrap_read::BootstrapReader;
-use filesystem_service::platform_storage::{MochiDisk, find_system_partition};
+use filesystem_service::platform_storage::MountedRegion;
 use filesystem_service::storage::PartitionIo;
 use mochi_user_platform as platform;
 use mochi_user_syscall::{EIO, SysError};
@@ -24,32 +24,10 @@ pub(super) fn read_image(path: &str) -> Result<Vec<u8>, SysError> {
 fn read_bounded(path: &str, maximum: usize) -> Result<Vec<u8>, SysError> {
     let mut reader = READER.lock().map_err(|_| SysError::from_raw(EIO as i64))?;
     if reader.is_none() {
-        // The native disk extension may already be ready. Otherwise discover
-        // it through the normal capability-checked control path; headless
-        // boots must not depend on a display request doing discovery first.
-        crate::boot_storage::prepare(
-            || platform::storage::block_read(0, 0, &mut [0; 512]).map(|_| ()),
-            || {
-                let devices =
-                    platform::storage::control(platform::storage::StorageControlRequest {
-                        operation: platform::storage::STORAGE_CONTROL_LIST_DEVICE,
-                        ..Default::default()
-                    })?;
-                if devices.status != platform::storage::STORAGE_STATUS_OK {
-                    return Err(SysError::from_raw(
-                        if devices.status == platform::storage::STORAGE_STATUS_END {
-                            -i64::from(mochios_posix_client::newlib_errno::ENODEV)
-                        } else {
-                            EIO as i64
-                        },
-                    ));
-                }
-                Ok(())
-            },
-        )?;
-        let (first_lba, sector_count) =
-            find_system_partition(0).map_err(|_| SysError::from_raw(EIO as i64))?;
-        let partition = Arc::new(PartitionIo::new(MochiDisk::new(0), first_lba, sector_count));
+        let endpoint = crate::boot_media::system().ok_or_else(|| SysError::from_raw(EIO as i64))?;
+        let volume = MountedRegion::open(endpoint, true).map_err(|_| SysError::from_raw(EIO as i64))?;
+        let sectors = volume.sectors();
+        let partition = Arc::new(PartitionIo::new(volume, 0, sectors));
         *reader =
             Some(BootstrapReader::load(partition).map_err(|_| SysError::from_raw(EIO as i64))?);
     }

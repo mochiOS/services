@@ -8,6 +8,11 @@ pub(crate) struct DriverProcess {
 }
 
 impl DriverProcess {
+    pub(crate) fn exited(&self) -> bool {
+        platform::process::handle_status(self.handle)
+            .is_ok_and(|status| status.state == mnu_abi::PROCESS_STATE_EXITED)
+    }
+
     pub(crate) fn retry_rollback(
         &self,
         endpoint: platform::handle::Handle,
@@ -44,30 +49,39 @@ fn client_error(error: ClientError<platform::syscall::SysError>) -> platform::sy
 }
 pub(crate) fn spawn(
     entry_path: &str,
-    args: Option<&[u8]>,
+    hello: Option<(u32, [u64; 2])>,
     logger_endpoint: u64,
     posix_endpoint: platform::handle::Handle,
     raw_input: platform::handle::Handle,
     rollback: impl FnOnce(DriverProcess),
 ) -> Result<DriverProcess, platform::syscall::SysError> {
     let mut arguments = Vec::new();
-    if let Some(args) = args {
-        let text = core::str::from_utf8(args).map_err(|_| sys_error(mochi_user_syscall::EINVAL))?;
-        for part in text.split('\0').filter(|part| !part.is_empty()) {
-            arguments.push(part.to_string());
+    if let Some((handle, challenge)) = hello {
+        for (key, value) in platform::plugkit::CHALLENGE.into_iter().zip(challenge) {
+            arguments.push(alloc::format!(
+                "{}{key}:{value}",
+                mochios_posix_client::launch_arguments::INHERITED_VALUE_PREFIX,
+            ));
         }
+        arguments.push(alloc::format!(
+            "{}{}:{handle}:{}",
+            mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX,
+            platform::plugkit::HELLO,
+            mnu_abi::HANDLE_RIGHT_SEND,
+        ));
+    } else {
+        if logger_endpoint != 0 {
+            arguments.push(logger_endpoint.to_string());
+        }
+        let rights = mnu_abi::HANDLE_RIGHT_SEND
+            | mnu_abi::HANDLE_RIGHT_DUPLICATE
+            | mnu_abi::HANDLE_RIGHT_TRANSFER;
+        arguments.push(alloc::format!(
+            "{}{}:{posix_endpoint}:{rights}",
+            mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX,
+            mochios_posix_protocol::CONTROL_HANDLE_KEY
+        ));
     }
-    if logger_endpoint != 0 {
-        arguments.push(logger_endpoint.to_string());
-    }
-    let rights = mnu_abi::HANDLE_RIGHT_SEND
-        | mnu_abi::HANDLE_RIGHT_DUPLICATE
-        | mnu_abi::HANDLE_RIGHT_TRANSFER;
-    arguments.push(alloc::format!(
-        "{}{}:{posix_endpoint}:{rights}",
-        mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX,
-        mochios_posix_protocol::CONTROL_HANDLE_KEY
-    ));
     let label = entry_path
         .rsplit('/')
         .find(|part| part.ends_with(".driver"))
@@ -79,9 +93,10 @@ pub(crate) fn spawn(
         // Keep the driver's unprivileged execution class. Authorization binds
         // the actual image digest; legacy identity strings never become argv.
         let capabilities = resolve_capabilities(entry_path)?;
-        if capabilities
-            .split(|byte| *byte == 0)
-            .any(|name| matches!(name, b"device.input" | b"input.keyboard" | b"input.pointer"))
+        if hello.is_none()
+            && capabilities
+                .split(|byte| *byte == 0)
+                .any(|name| matches!(name, b"device.input" | b"input.keyboard" | b"input.pointer"))
         {
             // Input authority follows the verified launch capabilities, never
             // an argv flag or a driver basename. Children cannot redelegate it.

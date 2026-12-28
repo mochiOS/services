@@ -43,6 +43,7 @@ thread_local! {
     static PROCESSES:Cell<usize>=const {Cell::new(0)};
     static CLOSES:Cell<usize>=const {Cell::new(0)};
     static FREES:Cell<usize>=const {Cell::new(0)};
+    static BOOT_ROLLBACKS:Cell<usize>=const {Cell::new(0)};
     static RELEASES:Cell<usize>=const {Cell::new(0)};
     static FAIL_NEXT:Cell<bool>=const {Cell::new(false)};
 }
@@ -150,7 +151,7 @@ mod task {
     ));
     program.push_str(
         r#"
-fn reset(stage:u8){STAGE.set(stage);DESTROYS.set(0);MAPS.set(0);PROCESSES.set(0);CLOSES.set(0);FREES.set(0);RELEASES.set(0);}
+fn reset(stage:u8){BOOT_ROLLBACKS.set(0);STAGE.set(stage);DESTROYS.set(0);MAPS.set(0);PROCESSES.set(0);CLOSES.set(0);FREES.set(0);RELEASES.set(0);}
 fn main(){
     for native in [false,true] {
         reset(15);
@@ -168,16 +169,25 @@ fn main(){
             assert_eq!(CLOSES.get(),usize::from(native&&matches!(stage,8|9|10)));
             assert_eq!(RELEASES.get(),usize::from(!native&&matches!(stage,8|9|10)));
             assert_eq!(FREES.get(),usize::from(stage==10));
+            assert_eq!(BOOT_ROLLBACKS.get(),usize::from(!native && matches!(stage,8|9|10|13)), "stage {stage}");
         }
         {reset(0);IMAGE_DIGEST.set([99;32]);let launch=if native{ImageLaunch::Created(&(),[7;32])}else{ImageLaunch::Bootstrap(None)};
             assert_eq!(exec_with_data(request(launch),&mut ExecMeasurement),if native{91}else{7});
             assert_eq!(DESTROYS.get(),0);assert_eq!(PROCESSES.get(),1);assert_eq!(CLOSES.get(),0);assert_eq!(RELEASES.get(),0);assert_eq!(FREES.get(),0);
+            assert_eq!(BOOT_ROLLBACKS.get(),0);
             assert_eq!(IMAGE_DIGEST.get(),if native{[7;32]}else{[0;32]});
             // Only the two stack mapping operations are implicit. User heaps
             // must be requested explicitly through native VM APIs.
             assert_eq!(MAPS.get(),2);
         }
     }
+    reset(16);
+    assert_eq!(exec_with_data(request(ImageLaunch::Bootstrap(None)), &mut ExecMeasurement), Error::NotReady.into_raw());
+    assert_eq!(DESTROYS.get(), 1);
+    assert_eq!(PROCESSES.get(), 0);
+    reset(16);
+    assert_eq!(exec_with_data(request(ImageLaunch::Created(&(),[7;32])), &mut ExecMeasurement), 91);
+    assert_eq!(PROCESSES.get(), 1);
     reset(6);assert_eq!(exec_with_data(request(ImageLaunch::Created(&(),[7;32])),&mut ExecMeasurement),Error::NotReady.into_raw());assert_eq!(DESTROYS.get(),1);assert_eq!(PROCESSES.get(),0);assert_eq!(CLOSES.get(),0);
     reset(7);assert_eq!(exec_with_data(request(ImageLaunch::Bootstrap(None)),&mut ExecMeasurement),Error::AlreadyExists.into_raw());assert_eq!(DESTROYS.get(),1);assert_eq!(PROCESSES.get(),0);assert_eq!(RELEASES.get(),0);
     reset(0);assert_eq!(exec_with_data(request(ImageLaunch::Bootstrap(Some(&()))),&mut ExecMeasurement),7);assert_eq!(PROCESSES.get(),1);assert_eq!(CLOSES.get(),0);
@@ -193,6 +203,18 @@ fn main(){
     pub fn approve_boot_pages(table: u64) -> bool {
         assert_eq!(table, 17);
         crate::STAGE.get() != 15
+    }
+    pub struct Pending(bool);
+    impl Pending {
+        pub fn commit(mut self) { self.0 = false; }
+    }
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            if self.0 { crate::BOOT_ROLLBACKS.set(crate::BOOT_ROLLBACKS.get() + 1); }
+        }
+    }
+    pub fn install_boot_connections(_: &mut crate::task::Process) -> Result<Pending,crate::status::Error> {
+        if crate::STAGE.get() == 16 { Err(crate::status::Error::NotReady) } else { Ok(Pending(true)) }
     }
     pub fn approve_image_pages(table: u64, digest: [u8; 32]) -> bool {
         assert_eq!(digest, [7; 32]);

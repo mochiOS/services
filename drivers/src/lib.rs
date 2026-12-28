@@ -15,6 +15,7 @@ mod control_state;
 mod control_authorization;
 mod control_worker;
 mod discovery;
+mod domain_driver;
 mod driver_discovery;
 mod driver_manifest;
 mod driver_matcher;

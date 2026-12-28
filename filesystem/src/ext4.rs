@@ -7,6 +7,23 @@ use ext4plus::{Ext4Read, Ext4Write};
 
 use crate::storage::{PartitionIo, SectorDevice};
 
+/// Data must remain writable. An initial flush failure or a volume needing
+/// repair can leave an otherwise successful exclusive mount read-only.
+pub fn mount_data<D>(device: D, sectors: u64) -> Result<ext4plus::Ext4, String>
+where
+    D: SectorDevice + Send + 'static,
+    D::Error: Error + Send + Sync + 'static,
+{
+    let partition = Arc::new(PartitionIo::for_exclusive_mount(device, 0, sectors));
+    let storage = Ext4Storage::new(partition);
+    let fs = ext4plus::Ext4::mount_exclusive(Box::new(storage.clone()), Box::new(storage))
+        .map_err(|error| error.to_string())?;
+    if fs.is_read_only() {
+        return Err(format!("Data is read-only ({:?})", fs.read_only_reason()));
+    }
+    Ok(fs)
+}
+
 pub struct Ext4Storage<D> {
     partition: Arc<PartitionIo<D>>,
 }

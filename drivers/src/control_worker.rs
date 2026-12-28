@@ -7,7 +7,7 @@ use crate::control_state::{ControlAction, DiscoveryController, driver_hello};
 use crate::discovery;
 use crate::startup_args::DriverManagerConfig;
 
-const CONTROL_BUFFER_LEN: usize = DRIVER_HELLO_LEN;
+const CONTROL_BUFFER_LEN: usize = platform::storage::management::LENGTH;
 
 pub(crate) fn run(config: DriverManagerConfig) -> ! {
     platform::logln!("drivers.service: start");
@@ -29,6 +29,11 @@ pub(crate) fn run(config: DriverManagerConfig) -> ! {
             idle()
         }
     };
+    let mut started_drivers = crate::driver_registry::StartedDrivers::new();
+    if started_drivers.adopt_boot().is_err() {
+        platform::logln!("drivers.service: boot registration failed");
+        platform::process::exit(1);
+    }
     let request_id = match platform::service_ready::generate_token() {
         Ok(request_id) => request_id,
         Err(err) => {
@@ -57,7 +62,6 @@ pub(crate) fn run(config: DriverManagerConfig) -> ! {
                 idle()
             }
         };
-    let mut started_drivers = crate::driver_registry::StartedDrivers::new();
     let mut buffer = [0u8; CONTROL_BUFFER_LEN];
     loop {
         started_drivers.retry_failed(posix_endpoint);
@@ -81,6 +85,23 @@ pub(crate) fn run(config: DriverManagerConfig) -> ! {
         let Some(bytes) = buffer.get(..len) else {
             continue;
         };
+        if bytes.starts_with(platform::storage::management::MAGIC) {
+            let sender = message >> 32;
+            let status = if sender == config.endpoint && attached.0.count == 0 {
+                match platform::storage::management::decode(bytes, config.token) {
+                    Some(request) => match platform::storage::control(request) {
+                        Ok(reply) if reply.status == platform::storage::STORAGE_STATUS_OK => 0,
+                        Ok(_) => mochi_user_syscall::EIO,
+                        Err(error) => error.raw() as u64,
+                    },
+                    None => mochi_user_syscall::EINVAL,
+                }
+            } else {
+                mochi_user_syscall::EACCES
+            };
+            let _ = platform::ipc::reply(sender, &status.to_le_bytes());
+            continue;
+        }
         match controller.handle_message(bytes) {
             ControlAction::Ignore => {}
             ControlAction::Reply {
@@ -160,9 +181,7 @@ fn drain_running_requests(controller: &mut DiscoveryController) {
         let mut attached = ReceivedHandles(platform::ipc::IpcObjectHandles::default());
         let message = match platform::ipc::try_wait_object_handles(&mut buffer, &mut attached.0) {
             Ok(message) => message,
-            Err(err)
-                if err.native_error() == Some(mochi_user_syscall::NativeError::NotReady) =>
-            {
+            Err(err) if err.native_error() == Some(mochi_user_syscall::NativeError::NotReady) => {
                 return;
             }
             Err(_) => return,

@@ -129,6 +129,7 @@ impl DriverSession {
 pub(crate) struct DriverController {
     manager_endpoint: u64,
     response_endpoint: Option<u64>,
+    management: Option<u64>,
     session: DriverSession,
 }
 
@@ -142,6 +143,7 @@ impl DriverController {
         Ok(Self {
             manager_endpoint,
             response_endpoint: None,
+            management: None,
             session: DriverSession::new(token),
         })
     }
@@ -207,7 +209,16 @@ impl DriverController {
                     _ => DriverControlError::UnexpectedMessage,
                 }
             })?;
-        self.session.accept_complete(&message.bytes)
+        let endpoint = self.session.control_endpoint()?;
+        self.session.accept_complete(&message.bytes)?;
+        self.management = Some(endpoint);
+        Ok(())
+    }
+
+    pub(crate) fn manage(&self, request: &mnu_abi::DeviceControlRequest) -> Result<(), u64> {
+        let endpoint = self.management.ok_or(mochi_user_syscall::EAGAIN)?;
+        platform::storage::management::call(endpoint, self.session.token, request)
+            .map_err(|error| error.raw() as u64)
     }
 }
 

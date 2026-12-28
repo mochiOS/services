@@ -74,7 +74,19 @@ mod task{
   }
  }
 }
+static IPC_CLIENT:AtomicBool=AtomicBool::new(false);
+mod capability { pub enum Capability { IpcClient } }
+mod cext { pub mod worker {
+ pub fn owns(endpoint:crate::IpcEndpoint)->bool{
+  endpoint.thread_id==7 && endpoint.slot==0 && endpoint.generation==73
+ }
+}}
 mod syscall{
+ pub mod security {
+  pub fn caller_has_any_capability(_: &[crate::capability::Capability])->bool{
+   crate::IPC_CLIENT.load(crate::Ordering::SeqCst)
+  }
+ }
  pub fn copy_from_user_native(input:u64,output:&mut[u8])->Result<(),crate::Error>{
   assert!(crate::MAILBOXES.0.try_lock().is_ok(),"user copy ran under mailbox lock");
   match crate::COPY_ERROR.swap(0,crate::Ordering::SeqCst){
@@ -106,6 +118,10 @@ fn retire_endpoint_records(_:IpcEndpoint){assert!(MAILBOXES.0.try_lock().is_ok()
         0,
         &format!("extern crate self as mnu_abi;\n#[path={status:?}] mod status;\n"),
     );
+    program.push_str(&format!(
+        "const IPC_DELIVERY_ENDPOINT_HANDLE:u32={};\n",
+        mnu_abi::IPC_DELIVERY_ENDPOINT_HANDLE
+    ));
     program.push_str(&source[types..mailbox]);
     program.push_str(&source[mailbox..constructor_end]);
     program.push_str(&source[slots..slots_end]);
@@ -292,6 +308,30 @@ fn main(){
  let messages=drain(0);assert_eq!(messages.iter().map(|m|m.call_id).collect::<Vec<_>>(),[801,803]);
  for message in messages{release_message(message);}
  assert!(new_resource.upgrade().is_none());
+
+ // A CEXT worker only accepts a request through its delegated handle.
+ let worker=IpcEndpoint{generation:73,..current};
+ OWNERS.lock().unwrap().insert(7,(0,73));
+ let send=|reply,expects,attachments|send_to_endpoint_with_attachments(worker,99,804,0,0,reply,expects,attachments);
+ let via_handle=|| {
+   let mut objects=ObjectHandleAttachments::empty();
+   objects.delivery_flags=IPC_DELIVERY_ENDPOINT_HANDLE;
+   objects
+ };
+ let denied=Error::AccessDenied.into_raw();
+ assert_eq!(send(false,true,via_handle()),denied);
+ IPC_CLIENT.store(true,Ordering::SeqCst);
+ assert_eq!(send(false,true,ObjectHandleAttachments::empty()),denied);
+ assert_eq!(send(true,true,via_handle()),denied);
+ assert_eq!(send(false,false,via_handle()),denied);
+ let(mut attached,resource)=make_message(7,73,0,804);
+ attached.object_handles.delivery_flags=IPC_DELIVERY_ENDPOINT_HANDLE;
+ assert_eq!(send(false,true,attached.object_handles),denied);
+ assert!(resource.upgrade().is_none());
+ assert_eq!(MAILBOXES.lock()[0].count,0);
+ assert_eq!(send(false,true,via_handle()),0);
+ retire_endpoint(worker);
+ assert_eq!(MAILBOXES.lock()[0].count,0);
 }
 "#);
     let directory = std::env::temp_dir().join(format!(

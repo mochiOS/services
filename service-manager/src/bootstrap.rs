@@ -1478,6 +1478,22 @@ fn resident(
         let Some(message) = request_bytes.get(..length) else {
             continue;
         };
+        if message.starts_with(platform::storage::management::MAGIC) {
+            let result = match (runtime.as_mut(), active_session, pending_logout.is_none()) {
+                (Some(runtime), Some(session), true) => crate::portal::manage_storage(
+                    message,
+                    sender,
+                    session,
+                    runtime.logger_endpoint,
+                    &mut runtime.permission_prompt,
+                    &runtime.driver_controller,
+                ),
+                _ => Err(mochi_user_syscall::EACCES),
+            };
+            let status = result.err().unwrap_or(0);
+            let _ = platform::ipc::reply(sender, &status.to_le_bytes());
+            continue;
+        }
         if message.starts_with(&mochios_linux_portal_protocol::MAGIC.to_le_bytes()) {
             let available_session = if pending_logout.is_none() {
                 active_session

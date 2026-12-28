@@ -63,7 +63,16 @@ fn spawn_service_by_package(
         caps.len()
     );
     let logger_endpoint = platform::logger::endpoint().unwrap_or(0);
-    let args = alloc::vec![logger_endpoint.to_string()];
+    let mut args = alloc::vec![logger_endpoint.to_string()];
+    let relay = if package_id == SERVICE_MANAGER_PACKAGE_ID {
+        let relay = platform::block::Relay::receive(&platform::block::BOOT_KEYS)?;
+        relay.append(&mut args, mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX, true);
+        let devices = platform::plugkit::forward(&mut args, mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX);
+        Some((relay, devices))
+    } else {
+        None
+    };
+    let _relay = relay;
     let catalog = crate::image_catalog::Catalog::bootstrap_service(verified.clone(), service_path)?;
     crate::native_bootstrap::spawn(service_path, &args, &catalog, trusted_images, |image| {
         authorize_spawn_image(

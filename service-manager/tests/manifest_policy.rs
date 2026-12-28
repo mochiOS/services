@@ -102,7 +102,6 @@ fn service_manifests_match_policy() {
         FILESYSTEM_MANIFEST,
         "/system/services/filesystem.service",
         &[
-            "device.storage",
             "ipc.client",
             "ipc.server",
             "system.time.read",
@@ -189,7 +188,6 @@ fn service_manifests_match_policy() {
         &[
             "fs.read.all",
             "fs.write.all",
-            "device.storage",
             "ipc.client",
             "ipc.server",
             "net.http.request",

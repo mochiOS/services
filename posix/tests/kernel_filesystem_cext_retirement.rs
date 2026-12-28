@@ -1,17 +1,12 @@
 extern crate alloc;
 
-#[path = "../../../core/src/cext/provider.rs"]
-mod actual;
-
 #[test]
-fn only_the_explicit_numeric_block_adapter_selects_a_kernel_abi() {
-    use actual::{CextKind, provider_kind};
-    assert_eq!(
-        provider_kind(mnu_abi::boot_extensions::ADAPTER_BLOCK),
-        Some(CextKind::BlockDevice)
-    );
-    for rejected in [0, 2, u32::MAX] {
-        assert_eq!(provider_kind(rejected), None);
+fn boot_loader_has_no_device_dispatch() {
+    let provider = include_str!("../../../core/src/cext/provider.rs");
+    assert!(provider.contains("entries.validate()"));
+    assert!(provider.contains("cext::ENTRY_SYMBOL"));
+    for removed in ["ADAPTER_BLOCK", "CextKind", "mnu_module_init", "McxDiskOps"] {
+        assert!(!provider.contains(removed));
     }
 }
 
@@ -19,8 +14,12 @@ fn only_the_explicit_numeric_block_adapter_selects_a_kernel_abi() {
 fn filesystem_code_cannot_register_or_mount_inside_the_kernel() {
     let cext = include_str!("../../../core/src/cext/mod.rs");
     let init = include_str!("../../../core/src/init/mod.rs");
-    let disk = include_str!("../../../core/src/cext/disk.rs");
-    for source in [cext, init, disk] {
+    assert!(
+        !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../core/src/cext/disk.rs")
+            .exists()
+    );
+    for source in [cext, init] {
         for retired in [
             "McxFsOps",
             "McxPath",
@@ -50,7 +49,7 @@ fn filesystem_code_cannot_register_or_mount_inside_the_kernel() {
         loader
             .find("boot_extensions::decode(module.native_modules)")
             .unwrap()
-            < loader.find("load_elf_symbol(&meta.elf").unwrap()
+            < loader.find("provider::activate(entries)").unwrap()
     );
     for removed in [
         "manifest.toml",
@@ -65,25 +64,70 @@ fn filesystem_code_cannot_register_or_mount_inside_the_kernel() {
             "kernel retains userspace bundle policy: {removed}"
         );
     }
-    assert!(loader.contains("register_provider(kind, module.address, meta.module_version)"));
-    // Native block operations still serialize access to the surviving provider.
-    assert!(disk.contains("let _guard = DISK_IO_LOCK.lock();"));
 }
 
 #[test]
 fn userspace_filesystem_requires_a_real_backend_before_reporting_ready() {
     let source = include_str!("../../filesystem/src/main.rs");
-    let discovery = source
-        .split("match find_data_partition(0)")
-        .nth(1)
-        .unwrap()
-        .split("let partition =")
-        .next()
-        .unwrap();
-    assert!(!discovery.contains("notify(ready_target, 0)"));
-    assert!(discovery.contains("notify(ready_target, -1)"));
-    assert!(discovery.contains("process::exit(1)"));
+    assert!(source.contains("MountedRegion::open"));
+    assert!(source.contains("notify(ready_target, -1)"));
     assert!(!source.contains("retaining CExt root"));
-    assert!(source.contains("Ext4::load_with_writer"));
+    let mount = source.find("mount_data(data, sector_count)").unwrap();
+    let ready = source.find("notify_handle(ready_target, 0").unwrap();
+    assert!(mount < ready);
+    let ext4 = include_str!("../../filesystem/src/ext4.rs");
+    assert!(ext4.contains("Ext4::mount_exclusive"));
+    assert!(ext4.contains("fs.is_read_only()"));
     assert!(source.contains("Ext4::load(Box::new(ImmutableExt4Storage"));
+}
+
+#[test]
+fn retired_storage_numbers_are_not_reassigned() {
+    let abi = include_str!("../../../core/crates/abi/src/lib.rs");
+    let numbers = abi
+        .split_once("enum SyscallNumber {")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    let mut control = false;
+    for line in numbers.lines() {
+        let Some((name, number)) = line.trim().split_once(" = ") else {
+            continue;
+        };
+        let Ok(value) = number.trim_end_matches(',').parse::<u64>() else {
+            continue;
+        };
+        assert!(
+            !matches!(value, 555 | 556 | 611 | 619),
+            "{name} reused {value}"
+        );
+        if value == 615 {
+            assert_eq!(name, "DeviceControl");
+            control = true;
+        }
+    }
+    assert!(control);
+}
+
+#[test]
+fn native_virtqueue_is_a_required_boot_package() {
+    for source in [
+        include_str!("../../../core/src/entry.rs"),
+        include_str!("../../../core/build.rs"),
+    ] {
+        assert!(!source.contains("virtio-common/"));
+        assert!(!source.contains("modules/virtqueue"));
+    }
+    let manifest: toml::Table = include_str!("../../../cexts/modules/virtqueue/manifest.toml")
+        .parse()
+        .unwrap();
+    assert_eq!(manifest["cext"]["abi"].as_integer(), Some(1));
+    assert_eq!(manifest["load"]["stage"].as_str(), Some("boot"));
+    assert_eq!(manifest["load"]["required"].as_bool(), Some(true));
+    assert_eq!(
+        manifest["provides"]["interfaces"][0].as_str(),
+        Some("org.mochios.transport.boot.v1"),
+    );
 }

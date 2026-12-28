@@ -100,12 +100,72 @@ fn authorize_storage(
     if request.session_id != session.id || request.bundle_id != "org.mochios.installer" {
         return Err(mochios_posix_protocol::STATUS_EPERM as i64 as u64);
     }
-    if sender_process(sender).is_none()
-        || platform::capability::check_thread(sender, "device.storage") != Ok(1)
+    let caller = platform::ipc::endpoint_execution_identity(sender)
+        .map_err(|_| mochi_user_syscall::EACCES)?;
+    let context = platform::process::thread_security_context(caller.thread_id)
+        .map_err(|_| mochi_user_syscall::EACCES)?;
+    if caller.process_id != context.process_id
+        || context.provenance != 1
+        || context.package_id.get(..context.package_id_len as usize)
+            != Some(request.bundle_id.as_bytes())
     {
         return Err(mochi_user_syscall::EACCES);
     }
     Ok(())
+}
+
+#[cfg(not(test))]
+pub(crate) fn manage_storage(
+    bytes: &[u8],
+    sender: u64,
+    session: ActiveSession,
+    logger: u64,
+    prompts: &mut PermissionPrompts,
+    controller: &crate::driver_controller::DriverController,
+) -> Result<(), u64> {
+    use platform::storage::*;
+    let request = management::decode(bytes, session.id).ok_or(mochi_user_syscall::EINVAL)?;
+    let [a, b, c, d] = request.arguments;
+    let disk = request.device_id;
+    let (action, target) = match request.operation {
+        STORAGE_CONTROL_CREATE_PARTITION => (
+            PortalStorageAction::Create,
+            alloc::format!("disk {disk}, sectors {a}..{}, type {c:016x}{d:016x}", a + b),
+        ),
+        STORAGE_CONTROL_DELETE_PARTITION => (
+            PortalStorageAction::Delete,
+            alloc::format!("disk {disk}, partition {a}, ID {b:016x}{c:016x}"),
+        ),
+        STORAGE_CONTROL_INSTALL_PARTITION => (
+            PortalStorageAction::Use,
+            alloc::format!("install on disk {disk}, partition {a}, ID {b:016x}{c:016x}"),
+        ),
+        _ => return Err(mochi_user_syscall::EINVAL),
+    };
+    let consent = AuthorizeStorageRequest {
+        request_id: 1,
+        session_id: session.id,
+        bundle_id: "org.mochios.installer",
+        action,
+        target: &target,
+    };
+    authorize_storage(sender, session, &consent)?;
+    run_prompt(
+        logger,
+        prompts,
+        PromptRequest::Storage {
+            token: 1,
+            application: "Installer.app",
+            action: match action {
+                PortalStorageAction::Create => StorageAction::Create,
+                PortalStorageAction::Delete => StorageAction::Delete,
+                PortalStorageAction::Use => StorageAction::Use,
+            },
+            target: &target,
+        },
+    )?;
+    authorize_storage(sender, session, &consent)?;
+    controller.manage(&request)
 }
 
 fn handle_directory(
@@ -299,7 +359,9 @@ fn run_prompt(
         .presenter
         .take_ready(crate::presenter::Kind::Permission, logger_endpoint)
         .map_err(|error| {
-            platform::logln!("service-manager.service: permission presenter unavailable: {error:?}");
+            platform::logln!(
+                "service-manager.service: permission presenter unavailable: {error:?}"
+            );
             mochi_user_syscall::EIO
         })?;
     let request = match request {

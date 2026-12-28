@@ -123,6 +123,9 @@ fn script(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[path = "support/boot_transport.rs"]
+mod boot_transport;
+
 #[test]
 fn real_image_pipeline_selects_install_metadata_and_failed_repacking_is_atomic() {
     let temporary = Temporary::new();
@@ -132,6 +135,7 @@ fn real_image_pipeline_selects_install_metadata_and_failed_repacking_is_atomic()
     let mut elf = vec![0; 72];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     std::fs::write(stage.join("init"), &elf).unwrap();
+    boot_transport::stage(&temporary.0, &elf);
     let config = temporary.0.join("config");
     std::fs::write(&config, "IMAGE_INITFS_SIZE_MB=4\n").unwrap();
     let image = temporary.0.join("module.img");

@@ -1,6 +1,7 @@
 extern crate alloc;
 mod boot_files;
-mod boot_storage;
+mod boot_media;
+mod media;
 mod bootstrap_plan;
 mod native_bootstrap;
 
@@ -318,10 +319,30 @@ fn spawn_capability_service(bootstrap: u32) -> Result<u64, mochi_user_syscall::S
         bootstrap,
         platform::handle::HANDLE_RIGHT_SEND
     ));
+    boot_media::append(&mut args);
+    let _devices = platform::plugkit::forward(&mut args, mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX);
     native_bootstrap::spawn(CAPABILITY_SERVICE_PATH, &identity, &caps, &args)
 }
 
 fn main() {
+    if boot_media::start().is_err() { platform::process::exit(1); }
+    #[cfg(all(feature = "cext-acceptance", not(feature = "system-only-test")))]
+    {
+        use platform::domain::Connection;
+        let endpoint = platform::handle::inherited(mnu_abi::domain::DEVICE_BASE).unwrap();
+        let echo = Connection::connect(endpoint).unwrap();
+        boot_media::check_handoff();
+        let mut payload = *b"transport";
+        assert_eq!(echo.exchange(77, 42, &mut payload), Ok(42));
+        assert_eq!(&payload, b"tropsnart");
+        assert!(!boot_files::read(LOGGER_PACKAGE_MANIFEST_PATH).unwrap().is_empty());
+        let _ = mochi_user_syscall::debug_output::write_all(2, b"CEXT block + echo PASS\n");
+    }
+    if cfg!(feature = "system-only-test") {
+        if boot_files::read(LOGGER_PACKAGE_MANIFEST_PATH).is_err() { platform::process::exit(1); }
+        platform::logln!("core.service: System read verified");
+        loop { platform::thread::yield_now(); }
+    }
     let _logger_pid = match spawn_logger_service() {
         Ok(pid) => pid,
         Err(err) => {
