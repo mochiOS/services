@@ -55,10 +55,41 @@ fn header(kind: u8, size: usize, sequence: u64) -> [u8; HEADER] {
     bytes
 }
 
+/// 親と接続を固定する。起動世代が変わっても古い申請を新しい世代へ移さない。
+pub struct Directory<'a> {
+    device: &'a Device,
+    parent: NonZeroU64,
+    epoch: u64,
+}
+
+impl<'a> Directory<'a> {
+    pub fn open(device: &'a Device, parent: NonZeroU64) -> Option<Self> {
+        let epoch = device.directory_epoch().ok()?;
+        Some(Self { device, parent, epoch })
+    }
+
+    pub fn prepare(&self, change: Change, name: &str, serial: NonZeroU64) -> Option<Pending<'a>> {
+        let request = Request::encode(self.epoch, change, self.parent.get(), name, serial.get())?;
+        Some(Pending { device: self.device, request })
+    }
+}
+
+pub struct Pending<'a> {
+    device: &'a Device,
+    request: Request,
+}
+
+impl Pending<'_> {
+    pub fn submit(&self) -> Outcome {
+        self.request.submit(self.device)
+    }
+}
+
 /// 同じ申請の再送には元の起動世代、通番、本文を再利用する。
 pub struct Request {
     epoch: u64,
     serial: u64,
+    identity_end: usize,
     frame: Vec<u8>,
 }
 
@@ -91,6 +122,7 @@ impl Request {
         frame.push(0x8a);
         reference(&mut frame, SCOPE, epoch);
         number(&mut frame, 0, serial);
+        let identity_end = frame.len();
         frame.push(0);
         text(&mut frame, operation);
         frame.push(1);
@@ -110,12 +142,14 @@ impl Request {
             return None;
         }
         frame[..HEADER].copy_from_slice(&header(1, size, serial));
-        Some(Self { epoch, serial, frame })
+        Some(Self { epoch, serial, identity_end, frame })
     }
 
     pub fn submit(&self, device: &Device) -> Outcome {
-        let mut frame = self.frame.clone();
-        let Ok(size) = device.submit_directory(self.epoch, &mut frame) else {
+        let mut buffer = [0; DIRECTORY_FRAME_LIMIT];
+        let frame = &mut buffer[..self.frame.len()];
+        frame.copy_from_slice(&self.frame);
+        let Ok(size) = device.submit_directory(self.epoch, frame) else {
             return Outcome::Unknown;
         };
         self.outcome(&frame[..size])
@@ -129,10 +163,12 @@ impl Request {
         }
 
         // 受付と要求の組が一致しても、未確定の応答で名前を公開しない。
-        let mut prefix = vec![0x83, 0, 1, 0x86];
-        reference(&mut prefix, SCOPE, self.epoch);
-        number(&mut prefix, 0, self.serial);
-        match reply[HEADER..].strip_prefix(prefix.as_slice()) {
+        let Some(result) = reply[HEADER..].strip_prefix(&[0x83, 0, 1, 0x86]) else {
+            return Outcome::Unknown;
+        };
+        // 先頭の配列長を除き、要求に記録した受付と通番の正準表現をそのまま照合する。
+        let identity = &self.frame[HEADER + 1..self.identity_end];
+        match result.strip_prefix(identity) {
             Some([2, 1, 0, 0xf6]) => Outcome::Committed,
             Some([0, 2, reason @ 1..=12, 0xf6]) => Outcome::Rejected(*reason),
             _ => Outcome::Unknown,

@@ -1,6 +1,6 @@
 //! 使い捨ての Data 媒体で、署名した親 3 の名前 a だけを作成・削除する。
 
-use super::{Change, Device, NonZeroU64, Outcome, Request};
+use super::{Change, Device, Directory, NonZeroU64, Outcome};
 
 // EA01 の拒否理由を区別する。形式不正や期限切れを認可拒否として数えない。
 const DENIED: u8 = 1;
@@ -14,25 +14,26 @@ pub(crate) fn check(device: &Device) -> bool {
     }
 
     let Some(parent) = NonZeroU64::new(3) else { return false };
+    let Some(directory) = Directory::open(device, parent) else { return false };
     let prepare = |serial, action, name| {
-        Request::prepare(device, action, parent, name, NonZeroU64::new(serial)?)
+        directory.prepare(action, name, NonZeroU64::new(serial)?)
     };
 
     let Some(other) = prepare(1, Change::Create, "b") else { return false };
-    if other.submit(device) != Outcome::Rejected(DENIED) {
+    if other.submit() != Outcome::Rejected(DENIED) {
         return false;
     }
 
     let Some(create) = prepare(2, Change::Create, "a") else { return false };
-    if create.submit(device) != Outcome::Committed || create.submit(device) != Outcome::Committed {
+    if create.submit() != Outcome::Committed || create.submit() != Outcome::Committed {
         return false;
     }
 
     let Some(unlink) = prepare(3, Change::Unlink, "a") else { return false };
-    if unlink.submit(device) != Outcome::Committed {
+    if unlink.submit() != Outcome::Committed {
         return false;
     }
 
     let Some(reuse) = prepare(4, Change::Create, "a") else { return false };
-    reuse.submit(device) == Outcome::Rejected(RESOURCE_LIMIT)
+    reuse.submit() == Outcome::Rejected(RESOURCE_LIMIT)
 }
