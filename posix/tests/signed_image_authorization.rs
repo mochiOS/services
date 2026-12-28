@@ -395,6 +395,36 @@ fn install_code(
 }
 
 #[test]
+fn large_images_requiring_retained_bytes_skip_the_streaming_pass() {
+    let mut code = fixture::unsigned();
+    code.resize(512 * 1024, 5);
+    let digest = Sha256::digest(&code).into();
+    for installed in [false, true] {
+        let mut state = empty_state();
+        let (_, mut attached) = setup(code.clone());
+        if installed {
+            install_code(&mut state, "org.mochios.fixture", "/system/bin/fixture", &code,
+                "application", &["fs.read.all"]);
+            state.app_prompt_policy.interactive.insert("fs.read.all".into());
+        }
+        attached.handles[0].rights = handle::HANDLE_RIGHT_READ;
+        let mut request = [0; 300];
+        let n = mochios_capability_protocol::encode_authorize_exec_object_request(
+            "opaque:signed", &digest, &mut request,
+        ).unwrap();
+        let src = object_image::prepare(77, &request[..n], &attached).unwrap();
+        assert!(!src.authorize_installed(&state).unwrap());
+        STATE.with_borrow(|s| assert_eq!(s.reads, 0));
+        if installed {
+            let capture = src.captured(&state).unwrap();
+            assert_eq!(capture.source, code);
+            assert!(capture.selection.needs_consent(&state.app_prompt_policy));
+        }
+        no_issue();
+    }
+}
+
+#[test]
 fn large_installed_image_measures_short_reads_and_checks_the_entire_extent() {
     let mut code = fixture::unsigned();
     code.resize(512 * 1024 + 7, 42);

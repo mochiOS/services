@@ -110,6 +110,18 @@ pub(crate) fn authorize_installed(
     if length <= CHUNK as u64 {
         return Ok(false);
     }
+    // Use the caller's hint only to choose storage. Unknown images and
+    // interactive requests need an owned snapshot from their first read.
+    // Never issue a permit from the hint or the cached manifest.
+    if !state.package_index.by_binary.iter().any(|(path, record)| {
+        crate::image_catalog::declared_root_binding(&record.manifest, path)
+            .is_ok_and(|binding| binding.digest == *expected && binding.size == length)
+            && record.manifest.binary_requires(path).is_some_and(|names| {
+                !names.iter().any(|name| crate::policy::needs_app_prompt(&state.app_prompt_policy, name))
+            })
+    }) {
+        return Ok(false);
+    }
     let mut hash = Sha256::new();
     read_chunks(handle, length, |part| {
         hash.update(part);
