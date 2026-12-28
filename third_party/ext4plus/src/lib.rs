@@ -245,7 +245,17 @@ impl Ext4 {
         writer: Box<dyn Ext4Write>,
     ) -> Result<Self, Ext4Error> {
         let mut fs = Self::load_with_writer(reader, Some(writer))?;
-        if fs.0.writer.is_some() && !fs.allocation_consistent()? {
+        let damaged = match fs.read_only_reason() {
+            None => !fs.allocation_consistent()?,
+            // An interrupted write may also have damaged allocation metadata.
+            // Never promote this mount to writable or lose read access if the
+            // optional scan fails. Recovery and unsupported formats stay untouched.
+            Some(ReadOnlyReason::Unclean) if fs.0.superblock.supports_allocation_check() => {
+                matches!(fs.allocation_consistent(), Ok(false))
+            }
+            Some(_) => false,
+        };
+        if damaged {
             let inner = PtrPrimitive::get_mut(&mut fs.0).unwrap();
             inner.writer = None;
             inner.read_only_reason = Some(ReadOnlyReason::Errors);

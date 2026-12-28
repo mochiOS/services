@@ -269,6 +269,10 @@ impl Superblock {
         })
     }
 
+    pub(crate) fn supports_allocation_check(&self) -> bool {
+        check_read_only_compat_features(self.read_only_compatible_features().bits())
+    }
+
     pub(crate) fn read_only_reason(&self) -> Option<crate::ReadOnlyReason> {
         use crate::ReadOnlyReason::*;
         const VALID: u16 = 1;
@@ -288,7 +292,7 @@ impl Superblock {
             Some(Unclean)
         } else if features.contains(ReadOnlyCompatibleFeatures::READ_ONLY) {
             Some(Policy)
-        } else if state != VALID || !check_read_only_compat_features(features.bits()) {
+        } else if state != VALID || !self.supports_allocation_check() {
             Some(Unsupported)
         } else {
             None

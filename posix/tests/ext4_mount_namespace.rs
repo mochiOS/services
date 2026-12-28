@@ -4649,6 +4649,12 @@ fn volume_access_requires_a_clean_filesystem_even_with_a_writer() {
         check_volume_access(before, name != "clean", name);
 
         if name == "unclean" {
+            let dirty = fs::read(&path).unwrap();
+            let image = Image(Arc::new(Mutex::new(dirty.clone())));
+            let mount = Ext4::mount_exclusive(Box::new(image.clone()), Box::new(image.clone())).unwrap();
+            assert!(mount.is_read_only());
+            check_mount_reason(mount, mochios_filesystem_protocol::storage_inventory::ReadOnlyReason::Unclean);
+            assert!(*image.0.lock().unwrap() == dirty);
             // Only the disposable, unmounted fixture is checked and repaired.
             let repair = Command::new("e2fsck").arg("-fp").arg(&path).output().unwrap();
             // Status 1 means errors were corrected. Require a clean second pass.
@@ -4895,6 +4901,63 @@ fn volume_access_checks_allocation_before_writing() {
         let mount = Ext4::mount_exclusive(Box::new(image.clone()), Box::new(image)).unwrap();
         // The intact volume reaches the durability probe.
         check_mount_reason(mount, ReadOnlyReason::SyncUnavailable);
+    }
+}
+
+#[test]
+fn volume_access_diagnoses_damage_after_an_interrupted_write() {
+    use mochios_filesystem_protocol::storage_inventory::ReadOnlyReason::{Errors, Unclean};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FaultReader {
+        image: Image,
+        bitmap: u64,
+        attempted: Arc<AtomicBool>,
+    }
+    impl Ext4Read for FaultReader {
+        fn read(&self, offset: u64, output: &mut [u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+            if (offset..offset + output.len() as u64).contains(&self.bitmap) {
+                self.attempted.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("bitmap unavailable").into());
+            }
+            self.image.read(offset, output)
+        }
+    }
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("interrupted");
+    let output = Command::new("mke2fs")
+        .args(["-q", "-t", "ext4", "-F", "-O", "^has_journal,^metadata_csum", "-b", "4096"])
+        .arg(&path).arg("8192k").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[1082..1084].fill(0);
+    let bitmap = u32::from_le_bytes(bytes[4096..4100].try_into().unwrap()) as usize * 4096;
+    bytes[bitmap + 32] ^= 1;
+    let flags = u32::from_le_bytes(bytes[1124..1128].try_into().unwrap());
+    for (extra, fault, expected) in [
+        (0, false, Errors),
+        (0, true, Unclean),
+        (0x1000, true, Unclean), // read-only policy
+        (0x8000_0000, true, Unclean), // unknown feature
+    ] {
+        bytes[1124..1128].copy_from_slice(&(flags | extra).to_le_bytes());
+        let image = Image(Arc::new(Mutex::new(bytes.clone())));
+        let attempted = Arc::new(AtomicBool::new(false));
+        let reader: Box<dyn Ext4Read> = if fault {
+            Box::new(FaultReader {
+                image: image.clone(),
+                bitmap: bitmap as u64,
+                attempted: attempted.clone(),
+            })
+        } else {
+            Box::new(image.clone())
+        };
+        let mount = Ext4::mount_exclusive(reader, Box::new(image.clone())).unwrap();
+        assert!(mount.is_read_only());
+        assert_eq!(attempted.load(Ordering::Relaxed), fault && extra == 0);
+        check_mount_reason(mount, expected);
+        assert!(*image.0.lock().unwrap() == bytes);
     }
 }
 
