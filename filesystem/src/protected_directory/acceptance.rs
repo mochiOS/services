@@ -127,7 +127,9 @@ fn content(directory: &Directory<'_>, file: FileRef) -> bool {
             let failed = Err(Outcome::Failed(DEVICE_FAILURE));
             read(7) == failed && read(7) == failed
         } else {
-            read(7) == Ok(data) && read(7) == Err(Outcome::Unknown)
+            // 初回の応答が失われても、再送からは同じ通番の成功記録だけを得る。
+            let first = if cfg!(feature = "loss-acceptance") { Err(Outcome::Unknown) } else { Ok(data) };
+            read(7) == first && read(7) == Err(Outcome::ReceiptOnly)
         }
         && read(8) == Err(denied)
 }

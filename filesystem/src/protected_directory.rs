@@ -22,6 +22,8 @@ pub enum Change {
 pub enum Outcome {
     Created(FileRef),
     Committed,
+    /// 読み取りの成功記録だけを受信した。本文の受領は証明しない。
+    ReceiptOnly,
     Rejected(u8),
     // 発行後の失敗では、媒体に変更が残っている可能性がある。
     Failed(u8),
@@ -216,18 +218,28 @@ impl Request {
         let Ok(size) = device.submit_file(self.epoch, &mut frame) else {
             return (Outcome::Unknown, None);
         };
-        if size <= DIRECTORY_REPLY_LIMIT {
-            let result = self.outcome(&frame[..size]);
-            // 再送時の成功記録だけでは内容を取得できない。
-            if input.is_none() && result == Outcome::Committed {
-                return (Outcome::Unknown, None);
+        self.content_reply(&frame[..size], input.is_none())
+    }
+
+    fn content_reply(&self, reply: &[u8], read: bool) -> (Outcome, Option<[u8; 256]>) {
+        if reply.len() <= DIRECTORY_REPLY_LIMIT {
+            let result = self.outcome(reply);
+            if read && result == Outcome::Committed {
+                return (Outcome::ReceiptOnly, None);
             }
             return (result, None);
         }
-        if input.is_some() || size < HEADER + 256 || self.outcome(&frame[..size - 256]) != Outcome::Committed {
+
+        // 成功結果の値だけを読む。長さ256の最短表現は 59 01 00。
+        if !read || reply.len() > DIRECTORY_REPLY_LIMIT + 256 {
             return (Outcome::Unknown, None);
         }
-        (Outcome::Committed, frame[size - 256..size].try_into().ok())
+        match self.result_fields(reply) {
+            Some([2, 1, 0, 0x59, 1, 0, bytes @ ..]) if bytes.len() == 256 => {
+                (Outcome::Committed, bytes.try_into().ok())
+            }
+            _ => (Outcome::Unknown, None),
+        }
     }
 
     fn begin(scope: u64, epoch: u64, serial: u64, operation: &str, authority: u64, generation: u64) -> (Vec<u8>, usize) {
@@ -267,21 +279,23 @@ impl Request {
         self.outcome(&frame[..size])
     }
 
-    fn outcome(&self, reply: &[u8]) -> Outcome {
-        let limit = if self.creates_file { DIRECTORY_REFERENCE_REPLY_LIMIT } else { DIRECTORY_REPLY_LIMIT };
-        if !(HEADER..=limit).contains(&reply.len())
-            || reply[..HEADER] != header(5, reply.len() - HEADER, self.serial)
-        {
-            return Outcome::Unknown;
+    fn result_fields<'a>(&self, reply: &'a [u8]) -> Option<&'a [u8]> {
+        let payload = reply.get(HEADER..)?;
+        if reply[..HEADER] != header(5, payload.len(), self.serial) {
+            return None;
         }
 
-        // 受付と要求の組が一致しても、未確定の応答で名前を公開しない。
-        let Some(result) = reply[HEADER..].strip_prefix(&[0x83, 0, 1, 0x86]) else {
-            return Outcome::Unknown;
-        };
         // 先頭の配列長を除き、要求に記録した受付と通番の正準表現をそのまま照合する。
-        let identity = &self.frame[HEADER + 1..self.identity_end];
-        match result.strip_prefix(identity) {
+        let result = payload.strip_prefix(&[0x83, 0, 1, 0x86])?;
+        result.strip_prefix(&self.frame[HEADER + 1..self.identity_end])
+    }
+
+    fn outcome(&self, reply: &[u8]) -> Outcome {
+        let limit = if self.creates_file { DIRECTORY_REFERENCE_REPLY_LIMIT } else { DIRECTORY_REPLY_LIMIT };
+        if reply.len() > limit {
+            return Outcome::Unknown;
+        }
+        match self.result_fields(reply) {
             Some([2, 1, 0, 0xf6]) => Outcome::Committed,
             Some([2, 1, 0, value @ ..]) if self.creates_file => {
                 FileRef::decode(value, self.epoch).map_or(Outcome::Unknown, Outcome::Created)

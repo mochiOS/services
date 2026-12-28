@@ -80,6 +80,26 @@ fn only_the_complete_matching_receipt_commits() {
 }
 
 #[test]
+fn a_read_receipt_does_not_replace_the_body() {
+    let file = FileRef { id: 20, generation: 7 };
+    let request = Request::content(7, 1, file, false, READ).unwrap();
+    let mut frame = reply(&[0x83, 0, 1, 0x86, 0x82, 13, 7, 1, 2, 1, 0, 0xf6]);
+    assert_eq!(request.content_reply(&frame, true), (Outcome::ReceiptOnly, None));
+    assert_eq!(request.content_reply(&[], true), (Outcome::Unknown, None));
+
+    frame.extend_from_slice(&[42; 256]);
+    assert_eq!(request.content_reply(&frame, true), (Outcome::Unknown, None));
+
+    let mut payload = vec![0x83, 0, 1, 0x86, 0x82, 13, 7, 1, 2, 1, 0, 0x59, 1, 0];
+    payload.extend_from_slice(&[42; 256]);
+    let mut frame = reply(&payload);
+    assert_eq!(request.content_reply(&frame, true), (Outcome::Committed, Some([42; 256])));
+    assert_eq!(request.content_reply(&frame, false), (Outcome::Unknown, None));
+    frame.pop();
+    assert_eq!(request.content_reply(&frame, true), (Outcome::Unknown, None));
+}
+
+#[test]
 fn only_creation_accepts_the_current_file_reference() {
     let create = Request::encode(7, Change::Create, 3, "a", 1).unwrap();
     let unlink = Request::encode(7, Change::Unlink, 3, "a", 1).unwrap();
