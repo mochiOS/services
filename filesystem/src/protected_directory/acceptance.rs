@@ -58,12 +58,18 @@ fn content(directory: &Directory<'_>, file: NonZeroU64) -> bool {
     let data = std::array::from_fn(|i| i as u8);
     let write = |serial| directory.write_once(file, NonZeroU64::new(serial).unwrap(), &data);
     let denied = Outcome::Rejected(DENIED);
+    // 確定済みの同じ版を対象に、書き込み権限では開示されないことを確かめる。
+    let Some(wrong) = super::Request::content(directory.epoch, 6, file.get(), false, super::WRITE) else {
+        return false;
+    };
+
     read(3) == Err(denied)
         && write(4) == Outcome::Committed
         && write(4) == Outcome::Committed
         && directory.write_once(file, NonZeroU64::new(4).unwrap(), &[0; 256]) == Outcome::Unknown
         && write(5) == denied
-        && read(6) == Ok(data)
-        && read(6) == Err(Outcome::Unknown)
-        && read(7) == Err(denied)
+        && wrong.exchange_content(directory.device, None) == (denied, None)
+        && read(7) == Ok(data)
+        && read(7) == Err(Outcome::Unknown)
+        && read(8) == Err(denied)
 }

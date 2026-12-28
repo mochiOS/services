@@ -7,6 +7,8 @@ const HEADER: usize = 24;
 const SYSTEM: u64 = 1;
 const SCOPE: u64 = 11;
 const RECIPIENT: u64 = 17;
+const READ: u64 = 7;
+const WRITE: u64 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Change {
@@ -75,14 +77,14 @@ impl<'a> Directory<'a> {
     }
 
     pub fn write_once(&self, file: NonZeroU64, serial: NonZeroU64, data: &[u8; 256]) -> Outcome {
-        let Some(request) = Request::content(self.epoch, serial.get(), file.get(), true) else {
+        let Some(request) = Request::content(self.epoch, serial.get(), file.get(), true, WRITE) else {
             return Outcome::Unknown;
         };
         request.exchange_content(self.device, Some(data)).0
     }
 
     pub fn read_once(&self, file: NonZeroU64, serial: NonZeroU64) -> Result<[u8; 256], Outcome> {
-        let request = Request::content(self.epoch, serial.get(), file.get(), false).ok_or(Outcome::Unknown)?;
+        let request = Request::content(self.epoch, serial.get(), file.get(), false, READ).ok_or(Outcome::Unknown)?;
         let (outcome, bytes) = request.exchange_content(self.device, None);
         bytes.ok_or(outcome)
     }
@@ -156,12 +158,8 @@ impl Request {
         Self::finish(frame, epoch, serial, identity_end)
     }
 
-    fn content(epoch: u64, serial: u64, file: u64, write: bool) -> Option<Self> {
-        let (operation, authority) = if write {
-            ("::ea::core::file_write", 8)
-        } else {
-            ("::ea::core::file_read", 7)
-        };
+    fn content(epoch: u64, serial: u64, file: u64, write: bool, authority: u64) -> Option<Self> {
+        let operation = if write { "::ea::core::file_write" } else { "::ea::core::file_read" };
         let (mut frame, identity_end) = Self::begin(13, epoch, serial, operation, authority, 1);
         frame.push(0x84);
         reference(&mut frame, file, 1);
