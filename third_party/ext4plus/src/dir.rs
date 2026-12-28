@@ -291,14 +291,56 @@ pub(crate) async fn add_dir_entry(
     Ok(())
 }
 
-/// Remove an item from a directory
+/// Replace only the inode number of an existing regular file. Both inodes
+/// remain pinned until the directory block has reached stable storage.
+struct Replacement<'a> {
+    retained: &'a mut Inode,
+    source: &'a mut Inode,
+}
+
+impl Replacement<'_> {
+    #[maybe_async::maybe_async]
+    async fn publish(
+        self,
+        block: DirBlock<'_>,
+        buf: &mut [u8],
+        off: usize,
+    ) -> Result<(), Ext4Error> {
+        let fs = block.fs;
+        if read_u32le(buf, off) != self.retained.index.get() {
+            return Err(Ext4Error::NotFound);
+        }
+        write_u32le(buf, off, self.source.index.get());
+        block.update_checksum(buf)?;
+        let count = self.source.links_count().checked_add(1)
+            .ok_or(Ext4Error::Readonly)?;
+        self.source.set_links_count(count);
+        self.source.write(fs).await?;
+        order_mount(fs)?;
+        fs.write_to_block(block.block_index, 0, buf).await?;
+        order_mount(fs)?;
+        self.retained.set_links_count(self.retained.links_count() - 1);
+        self.retained.write(fs).await
+    }
+}
+
+fn order_mount(fs: &Ext4) -> Result<(), Ext4Error> {
+    #[cfg(feature = "sync")]
+    if let Some(mount) = &fs.0.mount {
+        mount.barrier(false).map_err(Ext4Error::Io)?;
+    }
+    Ok(())
+}
+
+/// Remove or replace an item in a directory
 ///
 /// This edits directory entry bytes in-place.
 #[maybe_async::maybe_async]
-pub(crate) async fn remove_dir_entry(
+async fn update_dir_entry(
     fs: &Ext4,
     dir_inode: &mut Inode,
     name: DirEntryName<'_>,
+    replacement: Option<Replacement<'_>>,
 ) -> Result<(), Ext4Error> {
     assert!(dir_inode.file_type().is_dir());
 
@@ -306,7 +348,7 @@ pub(crate) async fn remove_dir_entry(
         return Err(Ext4Error::Encrypted);
     }
     if dir_inode.flags().contains(InodeFlags::DIRECTORY_HTREE) {
-        return remove_dir_entry_htree(fs, dir_inode, name).await;
+        return update_dir_entry_htree(fs, dir_inode, name, replacement).await;
     }
 
     let block_size = fs.0.superblock.block_size();
@@ -319,7 +361,16 @@ pub(crate) async fn remove_dir_entry(
 
     while let Some(block_index_res) = file_blocks.next().await {
         let block_index = block_index_res?;
-        fs.read_from_block(block_index, 0, &mut block_buf).await?;
+        let block = DirBlock {
+            fs,
+            block_index,
+            is_first,
+            dir_inode: dir_inode.index,
+            has_htree: false,
+            checksum_base: dir_inode.checksum_base().clone(),
+        };
+        block.read(&mut block_buf).await?;
+
 
         let mut off = 0usize;
         let mut prev_off: Option<usize> = None;
@@ -353,6 +404,9 @@ pub(crate) async fn remove_dir_entry(
                         return Err(Ext4Error::Readonly);
                     }
 
+                    if let Some(change) = replacement {
+                        return change.publish(block, &mut block_buf, off).await;
+                    }
                     if let Some(poff) = prev_off {
                         // Merge into previous record by extending its rec_len.
                         let prev_rec_len_offset =
@@ -427,15 +481,7 @@ pub(crate) async fn remove_dir_entry(
                     }
 
                     // If metadata checksums are enabled, update the directory block checksum tail.
-                    DirBlock {
-                        fs,
-                        block_index,
-                        is_first,
-                        dir_inode: dir_inode.index,
-                        has_htree: false,
-                        checksum_base: dir_inode.checksum_base().clone(),
-                    }
-                    .update_checksum(&mut block_buf)?;
+                    block.update_checksum(&mut block_buf)?;
 
                     fs.write_to_block(block_index, 0, &block_buf).await?;
                     return Ok(());
@@ -788,6 +834,32 @@ impl Dir {
         Ok(())
     }
 
+    /// Switch a regular file entry in place. The caller must retain an
+    /// additional link to the previous file until publication succeeds.
+    #[cfg(feature = "sync")]
+    pub fn replace_regular_link(
+        &mut self,
+        name: DirEntryName<'_>,
+        retained: &mut Inode,
+        source: &mut Inode,
+    ) -> Result<(), Ext4Error> {
+        if !retained.file_type().is_regular_file()
+            || !source.file_type().is_regular_file()
+            || retained.links_count() < 2
+            || source.links_count() == 0
+            || retained.index == source.index
+        {
+            return Err(Ext4Error::Readonly);
+        }
+        update_dir_entry(
+            &self.fs,
+            &mut self.inode,
+            name,
+            Some(Replacement { retained, source }),
+        )?;
+        self.inode.write(&self.fs)
+    }
+
     /// Remove a directory entry at `path`.
     ///
     /// This is similar to `unlink(2)` for non-directories.
@@ -839,7 +911,7 @@ impl Dir {
         let old = inode.links_count();
         inode.set_links_count(old.saturating_sub(1));
         inode.write(&self.fs).await?;
-        remove_dir_entry(&self.fs, &mut self.inode, name).await?;
+        update_dir_entry(&self.fs, &mut self.inode, name, None).await?;
         Ok(inode)
     }
 
@@ -1208,12 +1280,13 @@ pub(crate) async fn add_dir_entry_htree(
     Ok(())
 }
 
-/// Remove an item from a directory with an htree.
+/// Remove or replace an item in a directory with an htree.
 #[maybe_async::maybe_async]
-pub(crate) async fn remove_dir_entry_htree(
+async fn update_dir_entry_htree(
     fs: &Ext4,
     dir_inode: &mut Inode,
     name: DirEntryName<'_>,
+    replacement: Option<Replacement<'_>>,
 ) -> Result<(), Ext4Error> {
     assert!(dir_inode.file_type().is_dir());
 
@@ -1236,6 +1309,15 @@ pub(crate) async fn remove_dir_entry_htree(
 
     loop {
         let leaf_absolute_block = leaf_lookup.leaf_absolute_block;
+        let block = DirBlock {
+            fs,
+            block_index: leaf_absolute_block,
+            is_first: false,
+            dir_inode: dir_inode.index,
+            has_htree: true,
+            checksum_base: dir_inode.checksum_base().clone(),
+        };
+
         let mut off = 0usize;
         let mut prev_off: Option<usize> = None;
 
@@ -1263,6 +1345,9 @@ pub(crate) async fn remove_dir_entry_htree(
                 }
 
                 if block_buf[name_start..name_end] == *name.as_ref() {
+                    if let Some(change) = replacement {
+                        return change.publish(block, &mut block_buf, off).await;
+                    }
                     if let Some(poff) = prev_off {
                         let prev_rec_len_offset =
                             checked_add_usize(poff, 4, dir_inode.index)?;
@@ -1285,15 +1370,7 @@ pub(crate) async fn remove_dir_entry_htree(
                         write_u32le(&mut block_buf, off, 0);
                     }
 
-                    DirBlock {
-                        fs,
-                        block_index: leaf_absolute_block,
-                        is_first: false,
-                        dir_inode: dir_inode.index,
-                        has_htree: true,
-                        checksum_base: dir_inode.checksum_base().clone(),
-                    }
-                    .update_checksum(&mut block_buf)?;
+                    block.update_checksum(&mut block_buf)?;
 
                     fs.write_to_block(leaf_absolute_block, 0, &block_buf)
                         .await?;

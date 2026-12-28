@@ -5258,3 +5258,148 @@ fn volume_access_guarded_rename_checks_both_files_before_publication() {
     let reply = publish(&mut service, new_file, b"/new").unwrap();
     assert_eq!(protocol::decode_node_status(&reply.payload).unwrap().node_id, fresh.node_id);
 }
+
+#[test]
+fn volume_access_replacement_keeps_name_across_every_write() {
+    #[derive(Clone)]
+    struct Trace {
+        image: Image,
+        fail_after: Option<usize>,
+        fail_read: Option<usize>,
+        reads_after: Arc<Mutex<Vec<usize>>>,
+        writes: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+        barriers: Arc<Mutex<Vec<usize>>>,
+    }
+    impl Ext4Read for Trace {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+            let count = self.writes.lock().unwrap().len();
+            self.reads_after.lock().unwrap().push(count);
+            if self.fail_read == Some(count) {
+                return Err(io::Error::other("read interrupted during replacement").into());
+            }
+            self.image.read(offset, out)
+        }
+    }
+
+    impl Ext4Write for Trace {
+        fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+            self.image.write(offset, bytes)?;
+            self.writes.lock().unwrap().push((offset, bytes.to_vec()));
+            Ok(())
+        }
+
+        fn flush(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+            let count = self.writes.lock().unwrap().len();
+            if self.fail_after == Some(count) {
+                return Err(io::Error::other("publication barrier failed").into());
+            }
+            self.barriers.lock().unwrap().push(count);
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let root = fixture.0.join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("saved"), b"old").unwrap();
+    fs::write(root.join("stage"), b"replacement").unwrap();
+    for (size, legacy) in [("1024", false), ("4096", true)] {
+        if legacy {
+            for i in 0..300 {
+                fs::write(root.join(format!("other-{i}")), []).unwrap();
+            }
+        }
+        let path = fixture.0.join(size);
+        let output = Command::new("mke2fs")
+            .args(["-q", "-t", "ext4", "-F", "-O", "^has_journal", "-b", size, "-d"])
+            .arg(&root).arg(&path).arg("8192k").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if legacy {
+            let index = Command::new("e2fsck").arg("-fyD").arg(&path).output().unwrap();
+            assert!(matches!(index.status.code(), Some(0 | 1)), "{index:?}");
+        }
+        let initial = fs::read(&path).unwrap();
+        let recorder = |fail_after| Trace {
+            fail_after,
+            fail_read: None,
+            reads_after: Default::default(),
+            image: Image(Arc::new(Mutex::new(initial.clone()))),
+            writes: Default::default(),
+            barriers: Default::default(),
+        };
+        let trace = recorder(None);
+        let volume = Ext4::mount_exclusive(
+            Box::new(trace.clone()), Box::new(trace.clone()),
+        ).unwrap();
+        let indexed = volume.read_root_inode().unwrap().flags()
+            .contains(ext4plus::inode::InodeFlags::DIRECTORY_HTREE);
+        assert_eq!(indexed, legacy);
+        let replace = |disk: &Ext4| {
+            let mut service = FilesystemService::new(disk.clone());
+            if legacy {
+                let response = service.handle(
+                    protocol::Header { opcode: protocol::OP_RENAME, offset: 6, ..Default::default() },
+                    b"/stage/saved",
+                );
+                response.header.status == 0
+            } else {
+                service.rename_at(
+                    protocol::Header { mode: 6, ..Default::default() },
+                    b"/stage/saved", RenameAnchors::default(), root_credentials(),
+                ).is_ok()
+            }
+        };
+        assert!(replace(&volume));
+        let replay = Image(Arc::new(Mutex::new(initial.clone())));
+        let mut pivot = None;
+        for (i, (offset, bytes)) in trace.writes.lock().unwrap().iter().enumerate() {
+            replay.write(*offset, bytes).unwrap();
+            let fs = Ext4::load(Box::new(replay.clone())).unwrap();
+            match fs.read("/saved").as_deref() {
+                Ok(b"old") if pivot.is_none() => {}
+                Ok(b"replacement") => { pivot.get_or_insert(i); }
+                other => panic!("block size {size}, write {i}: {other:?}"),
+            }
+        }
+        let i = pivot.expect("replacement never published");
+        let barriers = trace.barriers.lock().unwrap().clone();
+        assert!(barriers.contains(&i) && barriers.contains(&(i + 1)), "{i}: {barriers:?}");
+
+        // Repeat at each distinct write boundary followed by a metadata read.
+        let mut reads = trace.reads_after.lock().unwrap().clone();
+        reads.dedup();
+        assert!(reads.iter().any(|&n| n > 0 && n < i));
+        assert!(reads.iter().any(|&n| n > i));
+        for cut in reads.into_iter().filter(|&count| count > 0) {
+            let failed = Trace { fail_read: Some(cut), ..recorder(None) };
+            let mount = Ext4::mount_exclusive(
+                Box::new(failed.clone()), Box::new(failed.clone()),
+            ).unwrap();
+            assert!(!replace(&mount) && mount.is_read_only(), "read after write {cut}");
+            assert!(mount.flush().is_err());
+            assert_eq!(failed.writes.lock().unwrap().len(), cut);
+            let reopened = Ext4::load(Box::new(failed.image.clone())).unwrap();
+            let expected = if cut <= i { b"old".as_slice() } else { b"replacement".as_slice() };
+            assert_eq!(reopened.read("/saved").unwrap(), expected);
+        }
+
+        volume.flush().unwrap();
+        fs::write(&path, &*trace.image.0.lock().unwrap()).unwrap();
+        let check = Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{check:?}");
+
+        for (cut, expected) in [(i, b"old".as_slice()), (i + 1, b"replacement".as_slice())] {
+            let failed = recorder(Some(cut));
+            let mount = Ext4::mount_exclusive(
+                Box::new(failed.image.clone()), Box::new(failed.clone()),
+            ).unwrap();
+            assert!(!replace(&mount));
+            assert!(mount.is_read_only());
+            assert!(mount.flush().is_err());
+            assert_eq!(failed.writes.lock().unwrap().len(), cut);
+            let reopened = Ext4::load(Box::new(failed.image.clone())).unwrap();
+            assert_eq!(reopened.read("/saved").unwrap(), expected);
+            assert_eq!(failed.image.0.lock().unwrap()[1024 + 0x3a], 0);
+        }
+    }
+}

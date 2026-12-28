@@ -2851,11 +2851,14 @@ impl FilesystemService {
             &mut source_inode,
             &mut destination,
         )?;
-        let destination = self.stage_rename_destination(
+        let replace = source_inode.file_type().is_regular_file()
+            && destination.as_ref().is_some_and(|(_, file)| file.file_type().is_regular_file());
+        let mut destination = self.stage_rename_destination(
             &filesystem,
             &mut new_parent,
             new_name,
             destination,
+            replace,
         )?;
         if source_is_directory {
             if let Err(error) = self.move_directory(
@@ -2890,37 +2893,10 @@ impl FilesystemService {
             self.finish_rename_times(&filesystem, &old_parent, &new_parent, now)?;
             return Ok(self.success(request));
         }
-        if let Err(error) = new_parent.link(
-            DirEntryName::try_from(new_name).map_err(|_| EINVAL)?,
-            &mut source_inode,
-        ) {
-            self.restore_rename_destination(
-                &filesystem,
-                &mut new_parent,
-                new_name,
-                destination,
-            );
-            return Err(errno(error));
-        }
-        if same_parent {
-            old_parent = Dir::open_inode(&filesystem, new_parent.inode().clone()).map_err(errno)?;
-        }
-        if let Err(error) = old_parent.unlink(
-            DirEntryName::try_from(old_name).map_err(|_| EINVAL)?,
-            source_inode.clone(),
-        ) {
-            let _ = new_parent.unlink(
-                DirEntryName::try_from(new_name).map_err(|_| EINVAL)?,
-                source_inode,
-            );
-            self.restore_rename_destination(
-                &filesystem,
-                &mut new_parent,
-                new_name,
-                destination,
-            );
-            return Err(errno(error));
-        }
+        self.move_file(
+            &filesystem, &mut old_parent, &mut new_parent, same_parent,
+            old_name.as_bytes(), new_name.as_bytes(), source_inode, &mut destination, replace,
+        )?;
 
         if same_parent {
             new_parent = Dir::open_inode(&filesystem, old_parent.inode().clone()).map_err(errno)?;
@@ -3151,11 +3127,14 @@ impl FilesystemService {
             &mut source_inode,
             &mut destination,
         )?;
-        let destination = self.stage_rename_destination(
+        let replace = source_inode.file_type().is_regular_file()
+            && destination.as_ref().is_some_and(|(_, file)| file.file_type().is_regular_file());
+        let mut destination = self.stage_rename_destination(
             &filesystem,
             &mut new_parent,
             new_name,
             destination,
+            replace,
         )?;
         if source_is_directory {
             if let Err(error) = self.move_directory(
@@ -3189,37 +3168,10 @@ impl FilesystemService {
             self.finish_rename_times(&filesystem, &old_parent, &new_parent, now)?;
             return Ok(self.success(request));
         }
-        if let Err(error) = new_parent.link(
-            DirEntryName::try_from(new_name).map_err(|_| EINVAL)?,
-            &mut source_inode,
-        ) {
-            self.restore_rename_destination(
-                &filesystem,
-                &mut new_parent,
-                new_name,
-                destination,
-            );
-            return Err(errno(error));
-        }
-        if same_parent {
-            old_parent = Dir::open_inode(&filesystem, new_parent.inode().clone()).map_err(errno)?;
-        }
-        if let Err(error) = old_parent.unlink(
-            DirEntryName::try_from(old_name).map_err(|_| EINVAL)?,
-            source_inode.clone(),
-        ) {
-            let _ = new_parent.unlink(
-                DirEntryName::try_from(new_name).map_err(|_| EINVAL)?,
-                source_inode,
-            );
-            self.restore_rename_destination(
-                &filesystem,
-                &mut new_parent,
-                new_name,
-                destination,
-            );
-            return Err(errno(error));
-        }
+        self.move_file(
+            &filesystem, &mut old_parent, &mut new_parent, same_parent,
+            old_name, new_name, source_inode.clone(), &mut destination, replace,
+        )?;
         if same_parent {
             new_parent = Dir::open_inode(&filesystem, old_parent.inode().clone()).map_err(errno)?;
         }
@@ -3400,12 +3352,63 @@ impl FilesystemService {
         }
     }
 
+    fn move_file(
+        &self,
+        filesystem: &Ext4,
+        old_parent: &mut Dir,
+        new_parent: &mut Dir,
+        same_parent: bool,
+        old_name: &[u8],
+        new_name: &[u8],
+        mut source: Inode,
+        destination: &mut Option<(u64, Inode, Orphan)>,
+        replace: bool,
+    ) -> Result<(), i32> {
+        let old = DirEntryName::try_from(old_name).map_err(|_| EINVAL)?;
+        let new = DirEntryName::try_from(new_name).map_err(|_| EINVAL)?;
+        if replace {
+            let (_, retained, backup) = destination.as_mut().ok_or(EIO)?;
+            let private = DirEntryName::try_from(backup.name.as_str()).map_err(|_| EIO)?;
+            if let Err(error) = new_parent.replace_regular_link(new, retained, &mut source) {
+                // An I/O failure may have published the new entry. Preserve
+                // both links for offline recovery on a failed mount.
+                if !filesystem.is_read_only() && !matches!(error, Ext4Error::Io(_)) {
+                    new_parent.unlink(private, retained.clone()).map_err(errno)?;
+                }
+                return Err(errno(error));
+            }
+        } else if let Err(error) = new_parent.link(new, &mut source) {
+            self.restore_rename_destination(filesystem, new_parent, new_name, destination.take());
+            return Err(errno(error));
+        }
+        if same_parent {
+            *old_parent = Dir::open_inode(filesystem, new_parent.inode().clone()).map_err(errno)?;
+        }
+        if let Err(error) = old_parent.unlink(old, source.clone()) {
+            if filesystem.is_read_only() || matches!(error, Ext4Error::Io(_)) {
+                return Err(errno(error));
+            }
+            if replace {
+                let (_, retained, backup) = destination.as_mut().ok_or(EIO)?;
+                new_parent.replace_regular_link(new, &mut source, retained).map_err(errno)?;
+                let private = DirEntryName::try_from(backup.name.as_str()).map_err(|_| EIO)?;
+                new_parent.unlink(private, retained.clone()).map_err(errno)?;
+            } else {
+                let _ = new_parent.unlink(new, source);
+                self.restore_rename_destination(filesystem, new_parent, new_name, destination.take());
+            }
+            return Err(errno(error));
+        }
+        Ok(())
+    }
+
     fn stage_rename_destination(
         &self,
         filesystem: &Ext4,
         parent: &mut Dir,
         name: impl AsRef<[u8]>,
         destination: Option<(u64, Inode)>,
+        replace: bool,
     ) -> Result<Option<(u64, Inode, Orphan)>, i32> {
         let Some((node_id, original_inode)) = destination else {
             return Ok(None);
@@ -3421,6 +3424,9 @@ impl FilesystemService {
             &mut inode,
             &format!(".mochios-orphan-rename-{node_id}"),
         )?;
+        if replace {
+            return Ok(Some((node_id, inode, backup)));
+        }
         let backup_name = DirEntryName::try_from(backup.name.as_str()).map_err(|_| EIO)?;
         if let Err(error) = parent.unlink(
             DirEntryName::try_from(name.as_ref()).map_err(|_| EINVAL)?,

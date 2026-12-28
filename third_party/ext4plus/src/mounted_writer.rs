@@ -79,6 +79,21 @@ impl Ext4Write for MountedWriter {
     }
 
     fn flush(&self) -> Result<(), BoxedError> {
+        self.barrier(true)
+    }
+}
+
+impl MountedWriter {
+    /// An interrupted metadata read can leave a multi-write mutation
+    /// unfinished. A later checkpoint must not certify that state as clean.
+    pub(crate) fn read_failed(&self) {
+        let mut state = self.state.lock();
+        if state.dirty {
+            state.failed = true;
+        }
+    }
+
+    pub(crate) fn barrier(&self, checkpoint: bool) -> Result<(), BoxedError> {
         let mut state = self.state.lock();
         if state.failed || self.device.writes_disabled() {
             state.failed = true;
@@ -87,7 +102,7 @@ impl Ext4Write for MountedWriter {
         // A failed barrier can mean lost writes, even if a retry succeeds.
         state.failed = true;
         self.device.flush()?;
-        if state.dirty {
+        if checkpoint && state.dirty {
             // Only publish clean after the preceding writes are durable.
             self.device.write(START, &state.clean)?;
             self.device.flush()?;

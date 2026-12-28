@@ -205,6 +205,8 @@ struct Ext4Inner {
     reader: Box<dyn Ext4Read>,
     /// Optional writer providing write access to the underlying storage.
     writer: Option<Box<dyn Ext4Write>>,
+    #[cfg(feature = "sync")]
+    mount: Option<PtrPrimitive<mounted_writer::MountedWriter>>,
     read_only_reason: Option<ReadOnlyReason>,
 }
 
@@ -264,9 +266,11 @@ impl Ext4 {
         let inner = PtrPrimitive::get_mut(&mut fs.0).unwrap();
         if let Some(writer) = inner.writer.take() {
             if !writer.writes_disabled() && writer.flush().is_ok() {
-                inner.writer = Some(Box::new(mounted_writer::MountedWriter::new(
+                let mount = PtrPrimitive::new(mounted_writer::MountedWriter::new(
                     writer, &inner.superblock,
-                )));
+                ));
+                inner.writer = Some(Box::new(mount.clone()));
+                inner.mount = Some(mount);
             } else {
                 inner.read_only_reason = Some(ReadOnlyReason::SyncUnavailable);
             }
@@ -307,6 +311,8 @@ impl Ext4 {
             .await?,
             reader,
             writer,
+            #[cfg(feature = "sync")]
+            mount: None,
             read_only_reason,
             superblock,
             // Initialize with an empty journal, because loading the
@@ -543,7 +549,13 @@ impl Ext4 {
                 dst,
             )
             .await
-            .map_err(Ext4Error::Io)?;
+            .map_err(|error| {
+                #[cfg(feature = "sync")]
+                if let Some(mount) = &self.0.mount {
+                    mount.read_failed();
+                }
+                Ext4Error::Io(error)
+            })?;
         Ok(())
     }
 
