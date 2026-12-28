@@ -3,7 +3,7 @@ extern crate alloc;
 extern crate mochi_user_platform as platform_real;
 extern crate self as mochi_user_platform;
 use mochios_signature_protocol::{InstallProvenance, InstallRecord, VerifiedResponse};
-pub use platform_real::{logln, package};
+pub use platform_real::{block, logln, package};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
