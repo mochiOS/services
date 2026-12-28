@@ -1111,6 +1111,14 @@ impl FilesystemService {
             return Err(EACCES);
         }
         check_sticky_removal(&parent, &inode, uid)?;
+        if request.flags & protocol::UNLINK_AT_MATCH_NODE != 0 {
+            if request.flags & protocol::UNLINK_AT_REMOVE_DIRECTORY != 0 || request.node_id as u32 == 0 {
+                return Err(EINVAL);
+            }
+            if scoped_node_id(volume, &inode) != request.node_id || !inode.file_type().is_regular_file() {
+                return Err(116); // ESTALE: the name no longer identifies the retained file.
+            }
+        }
         self.unlink_entry(
             &filesystem,
             volume,
@@ -2984,6 +2992,12 @@ impl FilesystemService {
         {
             return Err(EINVAL);
         }
+        let (guard, payload) = if request.flags & protocol::RENAME_AT_GUARDED != 0 {
+            let (guard, paths) = protocol::rename_guard::RenameGuard::split(payload).ok_or(EINVAL)?;
+            (Some(guard), paths)
+        } else {
+            (None, payload)
+        };
         let split = request.mode as usize;
         let (old_path, new_path) = payload.split_at_checked(split).ok_or(EINVAL)?;
         if old_path.is_empty()
@@ -3083,7 +3097,7 @@ impl FilesystemService {
         let old_name = old_name.as_slice();
         let new_name = new_name.as_slice();
         let same_parent = old_parent_inode.index == new_parent_inode.index;
-        if same_parent && old_name == new_name {
+        if guard.is_none() && same_parent && old_name == new_name {
             return Ok(self.success(request));
         }
         for parent in [&old_parent_inode, &new_parent_inode] {
@@ -3101,6 +3115,30 @@ impl FilesystemService {
                 return Err(EACCES);
             }
         }
+        // Both lookups and publication belong to this serialized mutation.
+        // Never fall back to an unconditional rename on a stale observation.
+        if let Some(guard) = guard {
+            let revision = |inode: &Inode| -> Result<protocol::rename_guard::Revision, i32> {
+                if !inode.file_type().is_regular_file() {
+                    return Err(11);
+                }
+                let metadata = inode.metadata();
+                Ok(protocol::rename_guard::Revision {
+                    node_id: scoped_node_id(source_volume, inode),
+                    size: metadata.len(),
+                    modified: inode_time::decode(metadata.mtime).ok_or(EIO)?,
+                    changed: inode_time::decode(metadata.ctime).ok_or(EIO)?,
+                })
+            };
+            if revision(&source_inode)? != guard.source
+                || destination_inode.as_ref().map(revision).transpose()? != guard.destination
+            {
+                return Err(11);
+            }
+        }
+        if same_parent && old_name == new_name {
+            return Err(EINVAL);
+        }
         let mut old_parent = Dir::open_inode(&filesystem, old_parent_inode).map_err(errno)?;
         let mut new_parent =
             Dir::open_inode(&filesystem, new_parent_inode.clone()).map_err(errno)?;
@@ -3110,6 +3148,9 @@ impl FilesystemService {
             .as_ref()
             .is_some_and(|inode| inode.index == source_inode.index)
         {
+            if guard.is_some() {
+                return Err(EINVAL);
+            }
             return Ok(self.success(request));
         }
         check_sticky_removal(old_parent.inode(), &source_inode, uid)?;
@@ -3256,6 +3297,11 @@ impl FilesystemService {
         }
         self.forget_node_paths(source_node_id);
         self.finish_rename_times(&filesystem, &old_parent, &new_parent, now)?;
+        if guard.is_some() {
+            // Return the published revision before another request can alter it.
+            let published = Inode::read(&filesystem, source_inode.index).map_err(errno)?;
+            return Ok(self.node_status_response(request, source_node_id, &published, &filesystem));
+        }
         Ok(self.success(request))
     }
 

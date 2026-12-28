@@ -184,6 +184,7 @@ pub struct PreparedNodeCreation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedUnlink {
+    pub expected_node: Option<u64>,
     pub base: protocol::OpenBase,
     pub flags: u32,
     pub path: Vec<u8>,
@@ -194,6 +195,7 @@ pub struct PreparedUnlink {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedRename {
+    pub guard: Option<mochios_filesystem_protocol::rename_guard::RenameGuard>,
     pub old_base: protocol::OpenBase,
     pub new_base: protocol::OpenBase,
     pub old_path: Vec<u8>,
@@ -536,7 +538,7 @@ pub trait FilesystemBackend<H: Copy> {
         &mut self,
         request: &PreparedRename,
         paths: RenamePathObjects<H>,
-    ) -> Result<(), i32>;
+    ) -> Result<Option<mochios_posix_protocol::FileStatus>, i32>;
 
     fn link_at(&mut self, request: &PreparedLink, paths: RenamePathObjects<H>) -> Result<(), i32>;
 
@@ -4526,13 +4528,27 @@ impl<H: Copy> PosixService<H> {
             .sessions
             .get(&peer.process_id)
             .ok_or(protocol::STATUS_ESRCH)?;
+        let (expected_node, payload) = if payload.starts_with(&protocol::UNLINK_NODE_TAG) {
+            let (prefix, rest) = payload.split_at_checked(protocol::UNLINK_NODE_LEN).ok_or(STATUS_EINVAL)?;
+            let node = u64::from_le_bytes(prefix[4..].try_into().map_err(|_| STATUS_EINVAL)?);
+            if node as u32 == 0 {
+                return Err(STATUS_EINVAL);
+            }
+            (Some(node), rest)
+        } else {
+            (None, payload)
+        };
         let request = protocol::decode_stat_at(payload).map_err(|_| STATUS_EINVAL)?;
         let expected_handles = usize::from(request.base == protocol::OpenBase::AttachedDirectory);
         if attached_handles != expected_handles || request.flags & !protocol::UNLINK_FLAGS_ALL != 0
         {
             return Err(STATUS_EINVAL);
         }
+        if expected_node.is_some() && request.flags != 0 {
+            return Err(STATUS_EINVAL);
+        }
         Ok(PreparedUnlink {
+            expected_node,
             base: request.base,
             flags: request.flags,
             path: request.path.to_owned(),
@@ -4556,6 +4572,13 @@ impl<H: Copy> PosixService<H> {
             .sessions
             .get(&peer.process_id)
             .ok_or(protocol::STATUS_ESRCH)?;
+        use mochios_filesystem_protocol::rename_guard::RenameGuard;
+        let (guard, payload) = if payload.first() == Some(&RenameGuard::TAG) {
+            let (guard, paths) = RenameGuard::split(payload).ok_or(STATUS_EINVAL)?;
+            (Some(guard), paths)
+        } else {
+            (None, payload)
+        };
         let request = protocol::decode_rename_at(payload).map_err(|_| STATUS_EINVAL)?;
         let expected_handles =
             usize::from(request.old_base == protocol::OpenBase::AttachedDirectory)
@@ -4564,6 +4587,7 @@ impl<H: Copy> PosixService<H> {
             return Err(STATUS_EINVAL);
         }
         Ok(PreparedRename {
+            guard,
             old_base: request.old_base,
             new_base: request.new_base,
             old_path: request.old_path.to_owned(),

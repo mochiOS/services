@@ -4655,6 +4655,9 @@ impl posix_service::FilesystemBackend<mochi_user_platform::handle::Handle> for R
         use mochios_posix_protocol as posix;
 
         let mut flags = filesystem::UNLINK_AT_ROOT_ATTACHED;
+        if request.expected_node.is_some() {
+            flags |= filesystem::UNLINK_AT_MATCH_NODE;
+        }
         if paths.base.is_some() {
             flags |= filesystem::UNLINK_AT_BASE_ATTACHED;
         }
@@ -4671,6 +4674,7 @@ impl posix_service::FilesystemBackend<mochi_user_platform::handle::Handle> for R
         self.empty_call(
             filesystem::Header {
                 opcode: filesystem::OP_UNLINK_AT,
+                node_id: request.expected_node.unwrap_or_default(),
                 request_id: 11,
                 length: payload.len() as u32,
                 flags,
@@ -4685,7 +4689,7 @@ impl posix_service::FilesystemBackend<mochi_user_platform::handle::Handle> for R
         &mut self,
         request: &posix_service::PreparedRename,
         paths: posix_service::RenamePathObjects<mochi_user_platform::handle::Handle>,
-    ) -> Result<(), i32> {
+    ) -> Result<Option<mochios_posix_protocol::FileStatus>, i32> {
         use mochios_filesystem_protocol as filesystem;
 
         let mut flags = filesystem::RENAME_AT_ROOT_ATTACHED;
@@ -4696,7 +4700,11 @@ impl posix_service::FilesystemBackend<mochi_user_platform::handle::Handle> for R
             flags |= filesystem::RENAME_AT_NEW_BASE_ATTACHED;
         }
         let old_length = u32::try_from(request.old_path.len()).map_err(|_| -22)?;
-        let mut operation = Vec::with_capacity(request.old_path.len() + request.new_path.len());
+        let mut operation = Vec::new();
+        if let Some(guard) = request.guard {
+            flags |= filesystem::RENAME_AT_GUARDED;
+            operation.extend_from_slice(&guard.encode());
+        }
         operation.extend_from_slice(&request.old_path);
         operation.extend_from_slice(&request.new_path);
         let payload = self.credential_payload(
@@ -4706,18 +4714,22 @@ impl posix_service::FilesystemBackend<mochi_user_platform::handle::Handle> for R
             Self::explicit_base_policy(request.old_base, paths.old_base) | (Self::explicit_base_policy(request.new_base, paths.new_base) << 1),
             &operation,
         )?;
-        self.empty_call(
-            filesystem::Header {
-                opcode: filesystem::OP_RENAME_AT,
-                request_id: 12,
-                length: payload.len() as u32,
-                flags,
-                mode: old_length,
-                ..filesystem::Header::default()
-            },
-            &payload,
-            Self::rename_path_handles(paths)?,
-        )
+        let header = filesystem::Header {
+            opcode: filesystem::OP_RENAME_AT,
+            request_id: 12,
+            length: payload.len() as u32,
+            flags,
+            mode: old_length,
+            ..filesystem::Header::default()
+        };
+        let handles = Self::rename_path_handles(paths)?;
+        if request.guard.is_some() {
+            let published = self.status_call(header, &payload, handles)?;
+            filesystem_status_to_posix(published).map(Some)
+        } else {
+            self.empty_call(header, &payload, handles)?;
+            Ok(None)
+        }
     }
 
     fn link_at(

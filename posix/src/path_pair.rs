@@ -82,10 +82,11 @@ fn run<H: Copy, F: FilesystemBackend<H>>(
 ) -> ObjectResponse<H> {
     let result = match pair {
         Pair::Rename(p) => filesystem.rename_at(p, paths),
-        Pair::Link(p) => filesystem.link_at(p, paths),
+        Pair::Link(p) => filesystem.link_at(p, paths).map(|()| None),
     };
     match result {
-        Ok(()) => object_error(request_id, protocol::STATUS_OK),
+        Ok(Some(status)) => object_status(request_id, status),
+        Ok(None) => object_error(request_id, protocol::STATUS_OK),
         Err(status) => object_error(request_id, status),
     }
 }

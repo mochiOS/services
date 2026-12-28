@@ -2031,13 +2031,13 @@ impl FilesystemBackend<u32> for RecordingFilesystem {
         &mut self,
         request: &posix_service::PreparedRename,
         paths: posix_service::RenamePathObjects<u32>,
-    ) -> Result<(), i32> {
+    ) -> Result<Option<mochios_posix_protocol::FileStatus>, i32> {
         if let Some(hook) = &mut self.mutation_hook {
             hook()?;
         }
         self.rename_request = Some(request.clone());
         self.rename_paths = Some(paths);
-        Ok(())
+        Ok(None)
     }
 
     fn link_at(
@@ -7886,6 +7886,51 @@ fn rename_wire_and_service_preserve_two_distinct_directory_handles() {
     assert_eq!(paths.old_base, Some(old_directory));
     assert_eq!(paths.new_base, Some(new_directory));
     assert_eq!(filesystem.roots_opened, 1);
+    assert_eq!(prepared.guard, None);
+
+    use mochios_posix_client::{FileRevision, RenameGuard};
+    let guard = RenameGuard {
+        source: FileRevision {
+            node_id: 0x100000042,
+            size: 12,
+            modified: (-1, 999_999_999),
+            changed: (42, 1),
+        },
+        destination: None,
+    };
+    let mut unlink = protocol::UNLINK_NODE_TAG.to_vec();
+    unlink.extend_from_slice(&guard.source.node_id.to_le_bytes());
+    let mut stat = [0; protocol::STAT_AT_HEADER_LEN + 5];
+    protocol::encode_stat_at(protocol::StatAtRequest {
+        base: protocol::OpenBase::AttachedDirectory,
+        flags: 0,
+        path: b"stage",
+    }, &mut stat).unwrap();
+    unlink.extend_from_slice(&stat);
+    assert!(protocol::decode_stat_at(&unlink).is_err());
+    assert!(service.prepare_unlink_at(peer, &unlink, 0).is_err());
+    let remove = service.prepare_unlink_at(peer, &unlink, 1).unwrap();
+    assert_eq!(remove.expected_node, Some(guard.source.node_id));
+    assert_eq!(remove.path, b"stage");
+    unlink[4..12].fill(0);
+    assert!(service.prepare_unlink_at(peer, &unlink, 1).is_err());
+
+    let mut guarded = guard.encode().to_vec();
+    guarded.extend_from_slice(&encoded[..length]);
+    assert!(protocol::decode_rename_at(&guarded).is_err());
+    let checked = service.prepare_rename_at(peer, &guarded, 2).unwrap();
+    assert_eq!(checked.guard, Some(guard));
+    assert_eq!(checked.old_path, prepared.old_path);
+    assert_eq!(checked.new_path, prepared.new_path);
+    assert!(service.prepare_rename_at(peer, &guarded, 1).is_err());
+    for len in 0..RenameGuard::LEN {
+        assert!(service.prepare_rename_at(peer, &guarded[..len], 2).is_err());
+    }
+    for (index, value) in [(1, 2), (2, 1), (3, 1), (31, 255), (44, 1)] {
+        let mut invalid = guarded.clone();
+        invalid[index] = value;
+        assert!(service.prepare_rename_at(peer, &invalid, 2).is_err());
+    }
 }
 
 #[test]
@@ -8769,3 +8814,67 @@ mod removed_flag_relay;
 
 #[path = "support/volume_status_protocol.rs"]
 mod volume_status_protocol;
+
+#[test]
+fn rename_wire_client_preserves_the_control_frame_limit_and_published_identity() {
+    use mochios_posix_client::{RenameGuard, StatAtBase, file_revision};
+
+    struct Publication;
+    impl Transport for Publication {
+        type Error = ();
+        fn call(&self, _: &[u8], _: &mut [u8]) -> Result<usize, ()> {
+            unreachable!()
+        }
+    }
+    impl ObjectTransport for Publication {
+        type Handle = u32;
+
+        fn close_received_handle(&self, _: u32) {
+            panic!("unexpected handle")
+        }
+
+        fn call_with_handles(
+            &self,
+            request: &[u8],
+            response: &mut [u8],
+            handles: &mut ObjectHandles<u32>,
+        ) -> Result<usize, ()> {
+            let (header, payload) = protocol::decode(request).unwrap();
+            assert!(handles.is_empty());
+            assert_eq!(header.opcode, protocol::OP_RENAME_AT);
+            assert_eq!(payload.len(), protocol::MAX_CONTROL_PAYLOAD_LEN);
+            let mut bytes = [0; protocol::FILE_STATUS_LEN];
+            let reply = if payload[0] == RenameGuard::TAG {
+                let (guard, paths) = RenameGuard::split(payload).unwrap();
+                let paths = protocol::decode_rename_at(paths).unwrap();
+                assert_eq!(paths.new_path.len(), protocol::MAX_PATH_LEN - RenameGuard::LEN);
+                assert_eq!(guard.source, file_revision(sample_status()).unwrap());
+                let mut status = sample_status();
+                status.change_time_seconds += 1;
+                protocol::encode_file_status(status, &mut bytes).unwrap();
+                bytes.as_slice()
+            } else {
+                assert_eq!(protocol::decode_rename_at(payload).unwrap().new_path.len(), protocol::MAX_PATH_LEN);
+                &[]
+            };
+            protocol::encode(protocol::Header {
+                opcode: protocol::OP_STATUS,
+                request_id: header.request_id,
+                payload_len: reply.len() as u32,
+                ..Default::default()
+            }, reply, response).map_err(|_| ())
+        }
+    }
+
+    let client = Client::new(Publication);
+    let path = vec![b'x'; protocol::MAX_PATH_LEN];
+    let base = StatAtBase::ProcessCwd;
+    client.rename_at(base, &path, base, &path).unwrap();
+    let source = file_revision(sample_status()).unwrap();
+    let guard = RenameGuard { source, destination: None };
+    let size = path.len() - RenameGuard::LEN;
+    let published = client.rename_at_checked(base, &path, base, &path[..size], Some(guard)).unwrap().unwrap();
+    assert_eq!(published.node_id, source.node_id);
+    assert_eq!(published.changed.0, source.changed.0 + 1);
+    assert!(client.rename_at_checked(base, &path, base, &path[..size + 1], Some(guard)).is_err());
+}

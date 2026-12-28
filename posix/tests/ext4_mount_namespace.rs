@@ -5076,3 +5076,95 @@ fn volume_access_materializes_lazy_groups_on_demand() {
     let mount = Ext4::mount_exclusive(Box::new(image.clone()), Box::new(image)).unwrap();
     check_mount_reason(mount, mochios_filesystem_protocol::storage_inventory::ReadOnlyReason::SyncUnavailable);
 }
+
+#[test]
+fn volume_access_guarded_rename_checks_both_files_before_publication() {
+    use protocol::rename_guard::{RenameGuard, Revision};
+
+    fn revision(service: &FilesystemService, handle: u64) -> Revision {
+        let reply = service.stat_handle(protocol::Header::default(), handle).unwrap();
+        let s = protocol::decode_node_status(&reply.payload).unwrap();
+        Revision {
+            node_id: s.node_id,
+            size: s.size,
+            modified: (s.modification_time_seconds, s.modification_time_nanoseconds),
+            changed: (s.change_time_seconds, s.change_time_nanoseconds),
+        }
+    }
+
+    let fixture = Fixture::new();
+    let mut service = FilesystemService::new(fixture.volume("guarded"));
+    service.configure_memory_updates(Box::new(unmapped_updates::UnmappedUpdates)).unwrap();
+    let access = protocol::OPEN_AT_READ | protocol::OPEN_AT_WRITE;
+    let source = open(&mut service, b"/nested/inside", access, PathAnchors::default());
+    let target = open(&mut service, b"/file", access, PathAnchors::default());
+    let original = RenameGuard {
+        source: revision(&service, source.open_id),
+        destination: Some(revision(&service, target.open_id)),
+    };
+    let publish = |service: &mut FilesystemService, guard: RenameGuard, name: &[u8]| {
+        let mut payload = guard.encode().to_vec();
+        let old = b"/nested/inside";
+        payload.extend_from_slice(old);
+        payload.extend_from_slice(name);
+        service.rename_at(
+            protocol::Header {
+                flags: protocol::RENAME_AT_GUARDED,
+                mode: old.len() as u32,
+                ..Default::default()
+            },
+            &payload,
+            RenameAnchors::default(),
+            root_credentials(),
+        )
+    };
+    let absent = RenameGuard { destination: None, ..original };
+    assert!(matches!(publish(&mut service, absent, b"/file"), Err(11)));
+    assert!(matches!(publish(&mut service, original, b"/missing"), Err(11)));
+    assert!(matches!(publish(&mut service, original, b"/absolute"), Err(11)));
+    service.provider_write_at(target.open_id, 0, b"external edit").unwrap();
+    assert!(matches!(publish(&mut service, original, b"/file"), Err(11)));
+    let current = revision(&service, target.open_id);
+    let mut guard = RenameGuard { destination: Some(current), ..original };
+    guard.source.node_id = current.node_id;
+    assert!(matches!(publish(&mut service, guard, b"/file"), Err(11)));
+    guard.source = original.source;
+    guard.destination.as_mut().unwrap().modified.1 ^= 1;
+    assert!(matches!(publish(&mut service, guard, b"/file"), Err(11)));
+    let retained = open(&mut service, b"/file", access, PathAnchors::default());
+    assert_eq!(revision(&service, retained.open_id), current);
+    guard.destination = Some(current);
+    let response = publish(&mut service, guard, b"/file").unwrap();
+    let returned = protocol::decode_node_status(&response.payload).unwrap();
+    let published = open(&mut service, b"/file", access, PathAnchors::default());
+    assert_eq!(published.node_id, source.node_id);
+    let status = service.stat_handle(protocol::Header::default(), published.open_id).unwrap();
+    assert_eq!(protocol::decode_node_status(&status.payload).unwrap(), returned);
+
+    // A second publisher recreates the stage name. Neither a retry nor an
+    // abort with the old handle may affect the replacement.
+    let other = open(&mut service, b"/nested/inside", access | protocol::OPEN_AT_CREATE, PathAnchors::default());
+    service.provider_write_at(other.open_id, 0, b"unrelated").unwrap();
+    assert!(matches!(publish(&mut service, absent, b"/new"), Err(11)));
+    let cleanup = |service: &mut FilesystemService, node_id| service.unlink_at(
+        protocol::Header {
+            flags: protocol::UNLINK_AT_MATCH_NODE,
+            node_id,
+            ..Default::default()
+        },
+        b"/nested/inside",
+        PathAnchors::default(),
+        root_credentials(),
+    );
+    assert!(matches!(cleanup(&mut service, source.node_id), Err(116)));
+    let still_there = open(&mut service, b"/nested/inside", access, PathAnchors::default());
+    assert_eq!(still_there.node_id, other.node_id);
+    assert_eq!(revision(&service, still_there.open_id).size, 9);
+    cleanup(&mut service, other.node_id).unwrap();
+    assert!(matches!(cleanup(&mut service, other.node_id), Err(2)));
+
+    let fresh = open(&mut service, b"/nested/inside", access | protocol::OPEN_AT_CREATE, PathAnchors::default());
+    let new_file = RenameGuard { source: revision(&service, fresh.open_id), destination: None };
+    let reply = publish(&mut service, new_file, b"/new").unwrap();
+    assert_eq!(protocol::decode_node_status(&reply.payload).unwrap().node_id, fresh.node_id);
+}
