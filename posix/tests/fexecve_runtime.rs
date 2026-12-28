@@ -37,6 +37,7 @@ struct State {
     source_reads: usize,
     mapped: usize,
     peak_mapped: usize,
+    discarded: usize,
     source_max_request: usize,
     opened: usize,
     path: Vec<u8>,
@@ -284,6 +285,16 @@ mod syscall {
     }
     pub fn raw_syscall2(n: SyscallNumber, p: u64, len: u64) -> Result<u64, i32> {
         match n {
+            SyscallNumber::MemoryDiscard => {
+                assert_eq!(p as usize % super::PAGE_SIZE, 0);
+                assert_eq!(len as usize, mnu_abi::provider::MAX_SHARED_READ_LEN);
+                super::STATE.with_borrow_mut(|s| {
+                    assert!(s.mapped >= len as usize);
+                    s.discarded += len as usize;
+                });
+                unsafe { std::ptr::write_bytes(p as *mut u8, 0, len as usize) };
+                Ok(0)
+            }
             SyscallNumber::MemoryUnmap => {
                 assert!(super::DEFER.get() > 0);
                 let layout = std::alloc::Layout::from_size_align(len as usize, super::PAGE_SIZE).unwrap();
@@ -2247,6 +2258,9 @@ fn static_fixed_image_preserves_exact_bytes_in_a_private_readonly_snapshot() {
         assert_eq!(s.entered, 1);
         assert_eq!(s.peak_mapped, large.len().next_multiple_of(PAGE_SIZE));
         assert_eq!(s.mapped, 0);
+        // 17-byte writes cross every transfer boundary. Poisoning the
+        // acknowledged prefix must not alter the image or its digest.
+        assert_eq!(s.discarded, 5 * 1024 * 1024);
         assert_eq!(s.prepared, large);
         assert!(s.library_paths.is_empty());
         // The broker compares SHA-256 of all source bytes, including the
