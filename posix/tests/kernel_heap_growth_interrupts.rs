@@ -16,6 +16,7 @@ thread_local! {
     static LOCKS:Cell<usize>=const{Cell::new(0)};
     static MODE:Cell<u8>=const{Cell::new(0)};
     static EXTENDED:Cell<usize>=const{Cell::new(0)};
+    static TAIL:Cell<usize>=const{Cell::new(0)};
     static ALLOCATED:Cell<usize>=const{Cell::new(0)};
     static FREED:Cell<usize>=const{Cell::new(0)};
 }
@@ -96,7 +97,12 @@ unsafe impl GlobalAlloc for Lock<Inner> {
     unsafe fn alloc(&self, layout:Layout)->*mut u8{
         assert_eq!(LOCKS.get(),0);
         let _guard=self.lock();
-        if MODE.get()==1 {ptr::null_mut()} else {HEAP_START as *mut u8}
+        // The competing CPU publishes the last free region immediately
+        // after this allocation attempt observes no matching hole.
+        if MODE.get()==9 {MODE.set(0);return ptr::null_mut()}
+        if MODE.get()==1 || (MODE.get()==8 && TAIL.get()+EXTENDED.get()<layout.size()) {
+            ptr::null_mut()
+        } else {HEAP_START as *mut u8}
     }
     unsafe fn dealloc(&self,ptr:*mut u8,_:Layout){
         assert_eq!(LOCKS.get(),0);
@@ -115,10 +121,12 @@ impl HardenedKernelHeap{
 "#,
     );
     program.push_str(probe::between(source, "    unsafe fn allocate_raw(", "    unsafe fn allocate_with_growth("));
+    program.push_str(probe::between(source, "    unsafe fn allocate_with_growth(", "    unsafe fn reclaim_or_grow("));
+    program.push_str("unsafe fn reclaim_or_grow(&self)->bool{self.grow()}\n");
     program.push_str(probe::between(source, "    unsafe fn allocate_slot(", "    fn release_block("));
     let growth = probe::between(
         source,
-        "    fn grow(&self,",
+        "    fn grow(&self)",
         "\n}\n\nunsafe impl GlobalAlloc",
     );
     let growth = growth
@@ -153,8 +161,12 @@ fn main(){
             assert_eq!(IRQ.get(),enabled);
             assert_eq!(LOCKS.get(),0);
         }
-        let requested=if mode==7{3*4096+1}else{1};
-        assert_eq!(heap.grow(requested),mode==0||mode==7);
+        assert_eq!(heap.grow(),mode==0||mode==7);
+        if mode==7 {
+            assert_eq!(EXTENDED.get(),HEAP_GROWTH_SIZE);
+            assert_eq!(IRQ.get(),enabled);
+            assert!(heap.grow());
+        }
         assert_eq!(IRQ.get(),enabled,"restore the caller's original interrupt state");
         assert_eq!(LOCKS.get(),0);
         let expected=if mode==0{2*4096}else if mode==7{4*4096}else{0};
@@ -162,6 +174,27 @@ fn main(){
         assert_eq!(heap.committed_bytes.load(Ordering::Relaxed),committed+expected);
         assert_eq!(FREED.get(),if mode==5||mode==6{1}else{0});
     }}
+    let full=HardenedKernelHeap{growth:Lock::new(()),committed_bytes:AtomicUsize::new(HEAP_SIZE),inner:Lock::new(Inner),slabs:Lock::new(reuse::Slabs::new())};
+    let large=Layout::from_size_align(4*4096,16).unwrap();
+    MODE.set(9);EXTENDED.set(0);
+    assert!(!unsafe{full.allocate_with_growth(large)}.is_null());
+    assert_eq!(EXTENDED.get(),0);
+    MODE.set(1);
+    assert!(unsafe{full.allocate_with_growth(large)}.is_null());
+    assert_eq!(LOCKS.get(),0);
+    // Simulate first-fit with a free tail. The request exceeds a single
+    // quantum, but a previous allocation may already supply most of it.
+    MODE.set(8);
+    for tail in [0, 4096, 6*4096, 8*4096] {
+        TAIL.set(tail);EXTENDED.set(0);IRQ.set(true);
+        let heap=HardenedKernelHeap{growth:Lock::new(()),committed_bytes:AtomicUsize::new(tail),inner:Lock::new(Inner),slabs:Lock::new(reuse::Slabs::new())};
+        let layout=Layout::from_size_align(7*4096+1,16).unwrap();
+        assert!(!unsafe{heap.allocate_with_growth(layout)}.is_null());
+        let missing=layout.size().saturating_sub(tail);
+        assert_eq!(EXTENDED.get(),missing.next_multiple_of(HEAP_GROWTH_SIZE));
+        assert!(IRQ.get());
+        assert_eq!(LOCKS.get(),0);
+    }
 }
 "#,
     );
