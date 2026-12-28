@@ -21,7 +21,11 @@ pub fn protect_settings() -> std::io::Result<()> {
             "untrusted account settings directory",
         ));
     }
-    fs::set_permissions(DIRECTORY, fs::Permissions::from_mode(0o755))?;
+    // chmod updates ctime even when the permissions already match. A
+    // correctly provisioned account directory must work on read-only Data.
+    if directory.mode() & 0o7777 != 0o755 {
+        fs::set_permissions(DIRECTORY, fs::Permissions::from_mode(0o755))?;
+    }
     match fs::symlink_metadata(SETTINGS) {
         Ok(metadata)
             if metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 =>
