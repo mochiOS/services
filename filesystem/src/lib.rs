@@ -11,6 +11,7 @@ pub mod partition;
 pub mod path_walk;
 #[cfg(target_os = "mochios")]
 pub mod platform_storage;
+pub mod protected_directory;
 pub mod provider_buffer;
 pub mod provider_flags;
 pub mod provider_limits;

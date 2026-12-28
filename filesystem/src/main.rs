@@ -32,6 +32,13 @@ fn main() {
         let _ = platform::service_ready::notify(ready_target, -1);
         platform::process::exit(1);
     };
+    #[cfg(feature = "directory-acceptance")]
+    if !data.check_directory() {
+        platform::logln!("filesystem.service: directory acceptance failed");
+        let _ = platform::service_ready::notify(ready_target, -1);
+        platform::process::exit(1);
+    }
+
     let sector_count = data.sectors();
     let first_lba = data.origin();
     // Data is mounted once. Its ext4 reader, writer and flush path share

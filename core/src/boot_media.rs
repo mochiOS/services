@@ -149,6 +149,7 @@ impl Backend {
             block::READ => 3,
             block::WRITE => 4,
             block::FLUSH => 5,
+            block::DIRECTORY_EPOCH | block::DIRECTORY_SUBMIT => op,
             _ => return Err(Failure::Invalid),
         };
         let _order = self.order.lock().map_err(|_| Failure::Unknown)?;

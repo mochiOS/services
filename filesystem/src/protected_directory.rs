@@ -1,0 +1,147 @@
+//! 専用領域の名前変更。通常の ext4 のパス解決やセクター操作には渡さない。
+
+use mochi_user_platform::block::{Device, DIRECTORY_FRAME_LIMIT, DIRECTORY_REPLY_LIMIT};
+use std::num::NonZeroU64;
+
+const HEADER: usize = 24;
+const SYSTEM: u64 = 1;
+const SCOPE: u64 = 11;
+const RECIPIENT: u64 = 17;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change {
+    Create,
+    Unlink,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Committed,
+    Rejected(u8),
+    Unknown,
+}
+
+// EA01 で使う非負整数と UTF-8 文字列長は、表現できる最短の幅で記録する。
+fn number(out: &mut Vec<u8>, major: u8, value: u64) {
+    let (tag, width) = match value {
+        0..=23 => return out.push(major | value as u8),
+        24..=255 => (24, 1),
+        256..=65535 => (25, 2),
+        65536..=0xffff_ffff => (26, 4),
+        _ => (27, 8),
+    };
+    out.push(major | tag);
+    out.extend_from_slice(&value.to_be_bytes()[8 - width..]);
+}
+
+fn text(out: &mut Vec<u8>, value: &str) {
+    number(out, 0x60, value.len() as u64);
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn reference(out: &mut Vec<u8>, id: u64, generation: u64) {
+    out.push(0x82);
+    number(out, 0, id);
+    number(out, 0, generation);
+}
+
+fn header(kind: u8, size: usize, sequence: u64) -> [u8; HEADER] {
+    let mut bytes = [0; HEADER];
+    bytes[..4].copy_from_slice(b"EA01");
+    bytes[4] = 1;
+    bytes[8] = kind;
+    bytes[12..16].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[16..].copy_from_slice(&sequence.to_le_bytes());
+    bytes
+}
+
+/// 同じ申請の再送には元の起動世代、通番、本文を再利用する。
+pub struct Request {
+    epoch: u64,
+    serial: u64,
+    frame: Vec<u8>,
+}
+
+impl Request {
+    pub fn prepare(
+        device: &Device,
+        change: Change,
+        parent: NonZeroU64,
+        name: &str,
+        serial: NonZeroU64,
+    ) -> Option<Self> {
+        let epoch = device.directory_epoch().ok()?;
+        Self::encode(epoch, change, parent.get(), name, serial.get())
+    }
+
+    fn encode(epoch: u64, change: Change, parent: u64, name: &str, serial: u64) -> Option<Self> {
+        if epoch == 0 || parent == 0 || serial == 0 || name.len() > 255
+            || matches!(name, "" | "." | "..") || name.contains(['/', char::from(0)])
+        {
+            return None;
+        }
+
+        let (operation, authority, arguments) = match change {
+            Change::Create => ("::ea::core::file_create", 8, 0x83),
+            Change::Unlink => ("::ea::core::file_unlink", 9, 0x82),
+        };
+
+        let mut frame = Vec::with_capacity(DIRECTORY_FRAME_LIMIT);
+        frame.resize(HEADER, 0);
+        frame.push(0x8a);
+        reference(&mut frame, SCOPE, epoch);
+        number(&mut frame, 0, serial);
+        frame.push(0);
+        text(&mut frame, operation);
+        frame.push(1);
+        reference(&mut frame, SYSTEM, 1);
+        reference(&mut frame, authority, epoch);
+        frame.push(0xf6);
+        reference(&mut frame, RECIPIENT, 1);
+
+        frame.push(arguments);
+        reference(&mut frame, parent, epoch);
+        text(&mut frame, name);
+        if change == Change::Create {
+            reference(&mut frame, SYSTEM, 1);
+        }
+        let size = frame.len().checked_sub(HEADER)?;
+        if !(DIRECTORY_REPLY_LIMIT..=DIRECTORY_FRAME_LIMIT).contains(&frame.len()) {
+            return None;
+        }
+        frame[..HEADER].copy_from_slice(&header(1, size, serial));
+        Some(Self { epoch, serial, frame })
+    }
+
+    pub fn submit(&self, device: &Device) -> Outcome {
+        let mut frame = self.frame.clone();
+        let Ok(size) = device.submit_directory(self.epoch, &mut frame) else {
+            return Outcome::Unknown;
+        };
+        self.outcome(&frame[..size])
+    }
+
+    fn outcome(&self, reply: &[u8]) -> Outcome {
+        if !(HEADER..=DIRECTORY_REPLY_LIMIT).contains(&reply.len())
+            || reply[..HEADER] != header(5, reply.len() - HEADER, self.serial)
+        {
+            return Outcome::Unknown;
+        }
+
+        // 受付と要求の組が一致しても、未確定の応答で名前を公開しない。
+        let mut prefix = vec![0x83, 0, 1, 0x86];
+        reference(&mut prefix, SCOPE, self.epoch);
+        number(&mut prefix, 0, self.serial);
+        match reply[HEADER..].strip_prefix(prefix.as_slice()) {
+            Some([2, 1, 0, 0xf6]) => Outcome::Committed,
+            Some([0, 2, reason @ 1..=12, 0xf6]) => Outcome::Rejected(*reason),
+            _ => Outcome::Unknown,
+        }
+    }
+}
+
+#[cfg(all(target_os = "mochios", feature = "directory-acceptance"))]
+pub(crate) mod acceptance;
+
+#[cfg(test)]
+mod tests;

@@ -29,6 +29,11 @@ impl MountedRegion {
             .map_err(|_| MochiStorageError(-5))
     }
 
+    #[cfg(feature = "directory-acceptance")]
+    pub fn check_directory(&self) -> bool {
+        crate::protected_directory::acceptance::check(&self.0)
+    }
+
     pub fn origin(&self) -> u64 {
         self.0.origin()
     }

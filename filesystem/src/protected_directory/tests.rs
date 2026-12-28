@@ -1,0 +1,90 @@
+use super::*;
+
+fn reply(payload: &[u8]) -> Vec<u8> {
+    let mut result = header(5, payload.len(), 1).to_vec();
+    result.extend_from_slice(payload);
+    result
+}
+
+// IPM の system_port_full_epoch と同じ要求と応答を使う。
+#[test]
+fn system_port_full_epoch() {
+    let frame = [
+        0x45, 0x41, 0x30, 0x31, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x4a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x8a, 0x82, 0x0b, 0x1b, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+        0x01, 0x00, 0x77, 0x3a, 0x3a, 0x65, 0x61, 0x3a, 0x3a, 0x63, 0x6f, 0x72,
+        0x65, 0x3a, 0x3a, 0x66, 0x69, 0x6c, 0x65, 0x5f, 0x63, 0x72, 0x65, 0x61,
+        0x74, 0x65, 0x01, 0x82, 0x01, 0x01, 0x82, 0x08, 0x1b, 0xfe, 0xdc, 0xba,
+        0x98, 0x76, 0x54, 0x32, 0x10, 0xf6, 0x82, 0x11, 0x01, 0x83, 0x82, 0x03,
+        0x1b, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x61, 0x61, 0x82,
+        0x01, 0x01,
+    ];
+    let receipt = [
+        0x45, 0x41, 0x30, 0x31, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+        0x14, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x83, 0x00, 0x01, 0x86, 0x82, 0x0b, 0x1b, 0xfe, 0xdc, 0xba, 0x98, 0x76,
+        0x54, 0x32, 0x10, 0x01, 0x02, 0x01, 0x00, 0xf6,
+    ];
+
+    let request = Request::encode(0xfedc_ba98_7654_3210, Change::Create, 3, "a", 1).unwrap();
+    assert_eq!(request.frame, frame);
+    assert_eq!(request.outcome(&receipt), Outcome::Committed);
+    let old = Request::encode(0x10, Change::Create, 3, "a", 1).unwrap();
+    assert_eq!(old.outcome(&receipt), Outcome::Unknown);
+}
+
+#[test]
+fn create_and_unlink_match_the_system_port() {
+    for (action, operation, right, args) in [
+        (Change::Create, "file_create", 8, 0x83),
+        (Change::Unlink, "file_unlink", 9, 0x82),
+    ] {
+        let mut body = vec![0x8a, 0x82, 11, 7, 1, 0, 0x77];
+        body.extend_from_slice(b"::ea::core::");
+        body.extend_from_slice(operation.as_bytes());
+        body.extend_from_slice(&[
+            1, 0x82, 1, 1, 0x82, right, 7, 0xf6, 0x82, 17, 1, args, 0x82, 3, 7, 0x61, b'a',
+        ]);
+        if action == Change::Create {
+            body.extend_from_slice(&[0x82, 1, 1]);
+        }
+
+        let request = Request::encode(7, action, 3, "a", 1).unwrap();
+        assert_eq!(&request.frame[..12], &[69, 65, 48, 49, 1, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&request.frame[12..16], &(body.len() as u32).to_le_bytes());
+        assert_eq!(&request.frame[16..24], &1u64.to_le_bytes());
+        assert_eq!(&request.frame[24..], body);
+    }
+}
+
+#[test]
+fn only_the_complete_matching_receipt_commits() {
+    let request = Request::encode(7, Change::Create, 3, "a", 1).unwrap();
+    let mut receipt = reply(&[0x83, 0, 1, 0x86, 0x82, 11, 7, 1, 2, 1, 0, 0xf6]);
+    assert_eq!(request.outcome(&receipt), Outcome::Committed);
+    for i in 0..receipt.len() {
+        assert_eq!(request.outcome(&receipt[..i]), Outcome::Unknown);
+        receipt[i] ^= 1;
+        assert_ne!(request.outcome(&receipt), Outcome::Committed);
+        receipt[i] ^= 1;
+    }
+
+    receipt[32..35].copy_from_slice(&[0, 2, 1]);
+    assert_eq!(request.outcome(&receipt), Outcome::Rejected(1));
+    receipt[32..35].copy_from_slice(&[3, 0, 7]);
+    assert_eq!(request.outcome(&receipt), Outcome::Unknown);
+    assert_eq!(request.outcome(&reply(&[0x83, 1, 0, 0xf6])), Outcome::Unknown);
+}
+
+#[test]
+fn name_limits_count_utf8_bytes_and_preserve_the_epoch() {
+    for invalid in ["", ".", "..", "a/b", "a\0b", &"名".repeat(86)] {
+        assert!(Request::encode(1, Change::Create, 1, invalid, 1).is_none());
+    }
+    let request = Request::encode(u64::MAX, Change::Create, 256, &"名".repeat(85), 256).unwrap();
+    assert!(request.frame.len() <= DIRECTORY_FRAME_LIMIT);
+    assert_eq!(&request.frame[27..36], &[27, 255, 255, 255, 255, 255, 255, 255, 255]);
+    assert_eq!(&request.frame[36..39], &[25, 1, 0]);
+    assert!(request.frame.ends_with(&[0x82, 1, 1]));
+}
