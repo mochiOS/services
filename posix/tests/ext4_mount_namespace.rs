@@ -4683,6 +4683,18 @@ fn check_volume_access(before: Vec<u8>, read_only: bool, label: &str) {
         result.unwrap();
     }
     assert_eq!(volume.is_read_only(), read_only);
+    if read_only {
+        use mochios_filesystem_protocol::storage_inventory::ReadOnlyReason::*;
+        let expected = match label {
+            "errors" | "clean-with-errors" => Errors,
+            "readonly" => Policy,
+            "unclean" => Unclean,
+            "orphan-recovery" | "orphan-list" | "orphan-file" => Recovery,
+            "unknown-state" => Unsupported,
+            _ => panic!("missing expected reason for {label}"),
+        };
+        check_mount_reason(volume.clone(), expected);
+    }
     assert_eq!(*image.0.lock().unwrap() == before, read_only);
 }
 
@@ -4727,6 +4739,7 @@ fn volume_access_tracks_durable_checkpoints() {
             Box::new(unsupported.clone()), Box::new(unsupported.clone()),
         ).unwrap();
         assert!(mount.is_read_only());
+        check_mount_reason(mount, mochios_filesystem_protocol::storage_inventory::ReadOnlyReason::SyncUnavailable);
         assert!(*unsupported.0.lock().unwrap() == initial);
 
         for fail in 0..=3 {
@@ -4773,4 +4786,46 @@ fn volume_access_tracks_durable_checkpoints() {
             }
         }
     }
+}
+
+fn check_mount_reason(
+    fs: Ext4,
+    expected: mochios_filesystem_protocol::storage_inventory::ReadOnlyReason,
+) {
+    use mnu_abi::provider;
+    use mochios_filesystem_protocol::storage_inventory as wire;
+    let mut service = FilesystemService::new(fs.clone());
+    service.record_storage_mount("/", fs, 0, 2048, 16384).unwrap();
+    let directory = protocol::OPEN_AT_READ | protocol::OPEN_AT_DIRECTORY;
+    let root = open(&mut service, b"/", directory, PathAnchors::default());
+    let child = open(&mut service, b"/lost+found", directory, PathAnchors::default());
+    let header = provider::RequestHeader {
+        opcode: provider::OP_QUERY,
+        object_id: root.open_id,
+        argument: 0,
+        basis: wire::GET,
+        length: wire::RECORD_LEN as u32,
+        data_length: 16,
+    };
+    let page = |generation| wire::Request { generation, index: 0 }.encode();
+    let (_, bytes) = service.storage_inventory_request(header, &page(0), 0).unwrap();
+    let record = wire::Record::decode(&bytes).unwrap();
+    assert_eq!(record.mount, "/");
+    let query = provider::RequestHeader {
+        basis: wire::READ_ONLY_REASON,
+        length: 1,
+        ..header
+    };
+    let page = |generation| wire::ReasonRequest { generation, volume: record.id }.encode();
+    let request = page(record.generation);
+    let other_id = wire::ReasonRequest { generation: record.generation, volume: record.id ^ 1 };
+    assert_eq!(service.storage_inventory_request(query, &other_id.encode(), 0), Err(22));
+    assert_eq!(service.storage_inventory_request(query, &page(0), 0), Err(22));
+    assert_eq!(service.storage_inventory_request(query, &page(record.generation + 1), 0), Err(11));
+    assert_eq!(service.storage_inventory_request(query, &request, 1), Err(22));
+    let other = provider::RequestHeader { object_id: child.open_id, ..query };
+    assert_eq!(service.storage_inventory_request(other, &request, 0), Err(13));
+    let (count, reason) = service.storage_inventory_request(query, &request, 0).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(wire::ReadOnlyReason::decode(reason[0]), Some(expected));
 }

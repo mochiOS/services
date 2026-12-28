@@ -448,19 +448,45 @@ impl FilesystemService {
         attachments: u32,
     ) -> Result<(u64, Vec<u8>), i32> {
         if header.opcode != provider::OP_QUERY
-            || header.basis != wire::GET
             || header.argument != 0
-            || header.length != wire::RECORD_LEN as u32
+            || !matches!((header.basis, header.length as usize),
+                (wire::GET, wire::RECORD_LEN) | (wire::READ_ONLY_REASON, 1))
             || header.data_length as usize != payload.len()
             || attachments != 0
         {
             return Err(22);
         }
-        let request = wire::Request::decode(payload).ok_or(22)?;
         let open = self.opens.get(&header.object_id).ok_or(9)?;
         if open.volume != 0 || open.inode.index.get() != 2 || !open.inode.file_type().is_dir() {
             return Err(13);
         }
+        if header.basis == wire::READ_ONLY_REASON {
+            use ext4plus::ReadOnlyReason as Fs;
+            use wire::ReadOnlyReason as Reason;
+            let request = wire::ReasonRequest::decode(payload).ok_or(22)?;
+            let state = &self.storage_inventory;
+            if request.generation != state.generation {
+                return Err(11);
+            }
+            let record = state.records.iter()
+                .filter_map(|bytes| wire::Record::decode(bytes))
+                .find(|record| record.id == request.volume)
+                .ok_or(22)?;
+            if record.kind != wire::VOLUME || record.flags & wire::READ_ONLY == 0 {
+                return Err(22);
+            }
+            let mount = state.mounts.iter().find(|m| m.path == record.mount).ok_or(11)?;
+            let reason = match mount.filesystem.read_only_reason().ok_or(11)? {
+                Fs::Policy => Reason::Policy,
+                Fs::Unclean => Reason::Unclean,
+                Fs::Errors => Reason::Errors,
+                Fs::Recovery => Reason::Recovery,
+                Fs::Unsupported => Reason::Unsupported,
+                Fs::SyncUnavailable => Reason::SyncUnavailable,
+            };
+            return Ok((1, vec![reason as u8]));
+        }
+        let request = wire::Request::decode(payload).ok_or(22)?;
         if request.generation == 0
             && self
                 .storage_inventory

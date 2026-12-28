@@ -260,19 +260,30 @@ impl Superblock {
         })
     }
 
-    pub(crate) fn read_only(&self) -> bool {
-        // This driver does not repair metadata or complete orphan cleanup.
-        // Require exactly EXT4_VALID_FS: the valid bit may coexist with
-        // EXT4_ERROR_FS, and unknown state bits are not safe to ignore.
-        const EXT4_VALID_FS: u16 = 1;
+    pub(crate) fn read_only_reason(&self) -> Option<crate::ReadOnlyReason> {
+        use crate::ReadOnlyReason::*;
+        const VALID: u16 = 1;
+        const ERROR: u16 = 2;
+        const ORPHAN_RECOVERY: u16 = 4;
         let state = read_u16le(&self.data, 0x3a);
-        let last_orphan = read_u32le(&self.data, 0xe8);
-        state != EXT4_VALID_FS
-            || last_orphan != 0
+        let features = self.read_only_compatible_features();
+        if state & ERROR != 0 {
+            Some(Errors)
+        } else if state & ORPHAN_RECOVERY != 0
+            || read_u32le(&self.data, 0xe8) != 0
+            || features.contains(ReadOnlyCompatibleFeatures::ORPHAN_PRESENT)
             || self.incompatible_features().contains(IncompatibleFeatures::RECOVERY)
-            || !check_read_only_compat_features(
-                self.read_only_compatible_features().bits(),
-            )
+        {
+            Some(Recovery)
+        } else if state == 0 {
+            Some(Unclean)
+        } else if features.contains(ReadOnlyCompatibleFeatures::READ_ONLY) {
+            Some(Policy)
+        } else if state != VALID || !check_read_only_compat_features(features.bits()) {
+            Some(Unsupported)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn to_bytes(&self) -> [u8; Self::SIZE_IN_BYTES_ON_DISK] {

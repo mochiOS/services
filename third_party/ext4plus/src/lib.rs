@@ -205,6 +205,18 @@ struct Ext4Inner {
     reader: Box<dyn Ext4Read>,
     /// Optional writer providing write access to the underlying storage.
     writer: Option<Box<dyn Ext4Write>>,
+    read_only_reason: Option<ReadOnlyReason>,
+}
+
+/// Cause of a read-only mount, not a full integrity scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnlyReason {
+    Policy,
+    Unclean,
+    Errors,
+    Recovery,
+    Unsupported,
+    SyncUnavailable,
 }
 
 /// Read-only access to an [ext4] filesystem.
@@ -239,6 +251,8 @@ impl Ext4 {
                 inner.writer = Some(Box::new(mounted_writer::MountedWriter::new(
                     writer, &inner.superblock,
                 )));
+            } else {
+                inner.read_only_reason = Some(ReadOnlyReason::SyncUnavailable);
             }
         }
         Ok(fs)
@@ -264,7 +278,9 @@ impl Ext4 {
 
         let superblock = Superblock::from_bytes(&data)?;
 
-        if superblock.read_only() {
+        let read_only_reason = superblock.read_only_reason()
+            .or_else(|| writer.is_none().then_some(ReadOnlyReason::Policy));
+        if read_only_reason.is_some() {
             writer = None;
         }
         let mut fs = Self(PtrPrimitive::new(Ext4Inner {
@@ -275,6 +291,7 @@ impl Ext4 {
             .await?,
             reader,
             writer,
+            read_only_reason,
             superblock,
             // Initialize with an empty journal, because loading the
             // journal requires a valid `Ext4` object.
@@ -362,6 +379,12 @@ impl Ext4 {
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         self.0.writer.is_none()
+    }
+
+    /// Why writes were disabled at mount time.
+    #[must_use]
+    pub fn read_only_reason(&self) -> Option<ReadOnlyReason> {
+        self.0.read_only_reason
     }
 
     /// Read the inode of the root `/` directory.

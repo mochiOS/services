@@ -1238,7 +1238,9 @@ fn handle_provider_request(
         provider::OP_QUERY if header.basis == mochios_filesystem_protocol::storage_region::EPOCH => {
             service.storage_epoch_request(header,payload,attached.count)
         }
-        provider::OP_QUERY if header.basis == mochios_filesystem_protocol::storage_inventory::GET => {
+        provider::OP_QUERY if matches!(header.basis,
+            mochios_filesystem_protocol::storage_inventory::GET
+            | mochios_filesystem_protocol::storage_inventory::READ_ONLY_REASON) => {
             service.storage_inventory_request(header, payload, attached.count)
         }
         provider::OP_CONTROL if header.basis == mochios_filesystem_protocol::whole_file_lock::UPDATE => {
