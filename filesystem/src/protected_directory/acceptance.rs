@@ -1,6 +1,6 @@
 //! 使い捨ての Data 媒体で、署名した親 3 の名前 a だけを作成・削除する。
 
-use super::{Change, Device, Directory, NonZeroU64, Outcome};
+use super::{Change, Device, Directory, FileRef, NonZeroU64, Outcome};
 
 // EA01 の拒否理由を区別する。形式不正や期限切れを認可拒否として数えない。
 const DENIED: u8 = 1;
@@ -41,8 +41,7 @@ pub(crate) fn check(device: &Device) -> bool {
 
         // 現在の受付世代のまま、ファイルの参照だけを別世代にする。
         let wrong = if cfg!(feature = "authority-acceptance") {
-            let stale = if file.generation == 1 { 2 } else { 1 };
-            super::Request::bind(directory.epoch, 1, super::FileRef { generation: stale, ..file }, 8)
+            super::Request::bind(directory.epoch, 1, other_generation(file), 8)
         } else {
             super::Request::bind(directory.epoch, 1, file, 9)
         };
@@ -71,9 +70,17 @@ pub(crate) fn check(device: &Device) -> bool {
     reuse.submit() == Outcome::Rejected(RESOURCE_LIMIT)
 }
 
-// どちらの試験も受付の上限は8件。版1への申請だけを変え、後続の正規操作を同じ順で検査する。
-fn denied_before_write(directory: &Directory<'_>, file: super::FileRef, data: &[u8; 256]) -> bool {
+fn other_generation(file: FileRef) -> FileRef {
+    let generation = if file.generation == 1 { 2 } else { 1 };
+    FileRef { generation, ..file }
+}
+
+// 受付の上限は8件。拒否される申請だけを変え、後続の正規操作を同じ順で検査する。
+fn denied_before_write(directory: &Directory<'_>, file: FileRef, data: &[u8; 256]) -> bool {
     let denied = Outcome::Rejected(DENIED);
+    if cfg!(feature = "generation-acceptance") {
+        return directory.write_once(other_generation(file), NonZeroU64::new(3).unwrap(), data) == denied;
+    }
     if !cfg!(feature = "authority-acceptance") {
         return directory.read_once(file, NonZeroU64::new(3).unwrap()) == Err(denied);
     }
@@ -84,13 +91,19 @@ fn denied_before_write(directory: &Directory<'_>, file: super::FileRef, data: &[
     request.exchange_content(directory.device, Some(data)) == (denied, None)
 }
 
-fn content(directory: &Directory<'_>, file: super::FileRef) -> bool {
+fn content(directory: &Directory<'_>, file: FileRef) -> bool {
     let read = |serial| directory.read_once(file, NonZeroU64::new(serial).unwrap());
     let data = std::array::from_fn(|i| i as u8);
     let write = |serial| directory.write_once(file, NonZeroU64::new(serial).unwrap(), &data);
     let denied = Outcome::Rejected(DENIED);
-    // 確定済みの同じ版を対象に、書き込み権限では開示されないことを確かめる。
-    let Some(wrong) = super::Request::content(directory.epoch, 6, file, false, super::WRITE) else {
+
+    // 確定後に世代と権限の一方だけが異なる読み取りを申請する。
+    let (target, right) = if cfg!(feature = "generation-acceptance") {
+        (other_generation(file), super::READ)
+    } else {
+        (file, super::WRITE)
+    };
+    let Some(wrong) = super::Request::content(directory.epoch, 6, target, false, right) else {
         return false;
     };
 
