@@ -28,6 +28,8 @@ pub enum Outcome {
     Rejected(u8),
     // 発行後の失敗では、媒体に変更が残っている可能性がある。
     Failed(u8),
+    /// 通信番号の一致する NO_RESULT。元の操作の成否は不明のまま。
+    NoResult,
     Unknown,
 }
 
@@ -305,6 +307,11 @@ impl Request {
         let limit = if self.creates_file { DIRECTORY_REFERENCE_REPLY_LIMIT } else { DIRECTORY_REPLY_LIMIT };
         if reply.len() > limit {
             return Outcome::Unknown;
+        }
+        if reply.len() == HEADER + 4 && reply[..HEADER] == header(5, 4, sequence)
+            && reply[HEADER..] == [0x83, 1, 0, 0xf6]
+        {
+            return Outcome::NoResult;
         }
         match self.result_fields(sequence, reply) {
             Some([2, 1, 0, 0xf6]) => Outcome::Committed,

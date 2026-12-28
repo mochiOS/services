@@ -118,8 +118,8 @@ fn content(directory: &Directory<'_>, file: FileRef) -> bool {
 
     denied_before_write(directory, file, &data)
         && write(4) == Outcome::Committed
+        && directory.write_once(file, NonZeroU64::new(4).unwrap(), &[0; 256]) == Outcome::NoResult
         && write(4) == Outcome::Committed
-        && directory.write_once(file, NonZeroU64::new(4).unwrap(), &[0; 256]) == Outcome::Unknown
         && write(5) == denied
         && wrong.exchange_content(directory.device, None) == (denied, None)
         && if cfg!(feature = "stop-acceptance") {
@@ -132,4 +132,8 @@ fn content(directory: &Directory<'_>, file: FileRef) -> bool {
             read(7) == first && read(7) == Err(Outcome::ReceiptOnly)
         }
         && read(8) == Err(denied)
+        // 拒否済みの通番でも、内容や操作の変更によって元の記録を置換しない。
+        && directory.write_once(file, NonZeroU64::new(5).unwrap(), &[0; 256]) == Outcome::NoResult
+        && read(5) == Err(Outcome::NoResult)
+        && write(5) == denied
 }

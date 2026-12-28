@@ -98,7 +98,9 @@ fn only_the_complete_matching_receipt_commits() {
     assert_eq!(request.outcome(1, &receipt), Outcome::Failed(6));
     receipt[32..35].copy_from_slice(&[3, 0, 7]);
     assert_eq!(request.outcome(1, &receipt), Outcome::Unknown);
-    assert_eq!(request.outcome(1, &reply(&[0x83, 1, 0, 0xf6])), Outcome::Unknown);
+    let missing = reply(&[0x83, 1, 0, 0xf6]);
+    assert_eq!(request.outcome(1, &missing), Outcome::NoResult);
+    assert_eq!(request.outcome(2, &missing), Outcome::Unknown);
 }
 
 #[test]
