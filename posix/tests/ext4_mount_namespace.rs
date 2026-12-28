@@ -3089,6 +3089,96 @@ fn replacing_multiple_links_does_not_overwrite_the_original_retention_record() {
 }
 
 #[test]
+fn volume_access_full_directory_cannot_leak_links_on_failed_replacement() {
+    let fixture = Fixture::new();
+    drop(fixture.volume_with_block_size("full", Some(1024)));
+    let disk = fixture.0.join("full.ext4");
+    let change = |request: &str| {
+        let output = Command::new("debugfs")
+            .args(["-w", "-R", request]).arg(&disk).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    change("mkdir /src");
+    change("mkdir /to");
+    change("mkdir /to/old");
+    // Leave no room for the extra retention link in the 1 KiB block.
+    // Dot entries and the checksum tail take 36 bytes, "old" takes 12.
+    for index in 0..4 {
+        change(&format!("write /dev/null /to/{index}{}", "x".repeat(235)));
+    }
+    let free = || {
+        let bytes = fs::read(&disk).unwrap();
+        u32::from_le_bytes(bytes[1036..1040].try_into().unwrap())
+    };
+    change(&format!("fallocate /file 1 {}", free()));
+    assert_eq!(free(), 0);
+    let image = Image(Arc::new(Mutex::new(fs::read(disk).unwrap())));
+    let filesystem = Ext4::load_with_writer(Box::new(image.clone()), Some(Box::new(image))).unwrap();
+    let mut service = FilesystemService::new(filesystem);
+    let links = |service: &mut FilesystemService, path: &[u8]| {
+        let status = service.stat_at(protocol::Header::default(), path,
+            PathAnchors::default(), root_credentials()).unwrap();
+        protocol::decode_node_status(&status.payload).unwrap().link_count
+    };
+    let before = links(&mut service, b"/to");
+    let result = service.rename_at(
+        protocol::Header { mode: 4, ..Default::default() },
+        b"/src/to/old",
+        RenameAnchors::default(),
+        root_credentials(),
+    );
+    assert!(matches!(result, Err(28)), "expected ENOSPC, got {:?}", result.err());
+    assert_eq!(links(&mut service, b"/src"), 2);
+    assert_eq!(links(&mut service, b"/to/old"), 2);
+    assert_eq!(links(&mut service, b"/to"), before);
+}
+
+#[test]
+fn volume_access_repeated_saves_retain_each_open_version_with_reused_request_id() {
+    for legacy in [false, true] {
+        let fixture = Fixture::new();
+        let mut service = FilesystemService::new(fixture.volume("save-versions"));
+        let mut readers = Vec::new();
+        let flags = protocol::OPEN_AT_READ | protocol::OPEN_AT_WRITE | protocol::OPEN_AT_CREATE;
+        for version in 0..3u8 {
+            let path = if version == 0 { b"/saved" } else { b"/stage" };
+            let file = open(&mut service, path, flags, PathAnchors::default());
+            service.provider_write_at(file.open_id, 0, &[version]).unwrap();
+            if version != 0 {
+                let request = protocol::Header {
+                    request_id: 12,
+                    ..Default::default()
+                };
+                if legacy {
+                    let response = service.handle(
+                        protocol::Header { opcode: protocol::OP_RENAME, offset: 6, ..request },
+                        b"/stage/saved",
+                    );
+                    assert_eq!(response.header.status, 0);
+                } else {
+                    service.rename_at(
+                        protocol::Header { mode: 6, ..request },
+                        b"/stage/saved",
+                        RenameAnchors::default(),
+                        root_credentials(),
+                    ).unwrap();
+                }
+            }
+            service.provider_close(file.open_id).unwrap();
+            let reader = open(&mut service, b"/saved", protocol::OPEN_AT_READ, PathAnchors::default());
+            readers.push((reader.open_id, version));
+        }
+        for (id, version) in readers.into_iter().rev() {
+            assert_eq!(service.provider_read_at(id, 0, 8).unwrap(), [version]);
+            let status = service.stat_handle(protocol::Header::default(), id).unwrap();
+            let links = protocol::decode_node_status(&status.payload).unwrap().link_count;
+            assert_eq!(links, if version == 2 { 1 } else { 0 });
+            service.provider_close(id).unwrap();
+        }
+    }
+}
+
+#[test]
 fn rename_retention_does_not_prevent_removing_or_replacing_the_empty_parent() {
     for (mounted, legacy) in [(false, false), (false, true), (true, false)] {
         for replace_directory in [false, true] {

@@ -2673,7 +2673,7 @@ impl FilesystemService {
                 root
             };
             Some(Self::create_retention_link(
-                filesystem, holder, &mut inode, node_id,
+                filesystem, holder, &mut inode, &format!(".mochios-orphan-{node_id}"),
             )?)
         } else {
             None
@@ -2713,14 +2713,14 @@ impl FilesystemService {
         filesystem: &Ext4,
         holder: &mut Dir,
         inode: &mut Inode,
-        node_id: u64,
+        stem: &str,
     ) -> Result<Orphan, i32> {
         let mut attempt = 0u64;
         loop {
             let name = if attempt == 0 {
-                format!(".mochios-orphan-{node_id}")
+                stem.to_owned()
             } else {
-                format!(".mochios-orphan-{node_id}-{attempt}")
+                format!("{stem}-{attempt}")
             };
             let entry_name = DirEntryName::try_from(name.as_str()).map_err(|_| EIO)?;
             // FilesystemService serializes the whole operation. Check before
@@ -2734,9 +2734,17 @@ impl FilesystemService {
                 Err(error) => return Err(errno(error)),
             }
             let original_links = inode.links_count();
+            let parent_links = holder.inode().links_count();
             if let Err(error) = holder.link(entry_name, inode) {
+                // Directory links also bump the parent before reserving space
+                // for the entry. Restore both counts if that allocation fails.
                 inode.set_links_count(original_links);
-                inode.write(filesystem).map_err(errno)?;
+                let restored = inode.write(filesystem);
+                if holder.inode().links_count() != parent_links {
+                    holder.inode_mut().set_links_count(parent_links);
+                    holder.inode_mut().write(filesystem).map_err(errno)?;
+                }
+                restored.map_err(errno)?;
                 return Err(errno(error));
             }
             return Ok(Orphan {
@@ -2809,7 +2817,7 @@ impl FilesystemService {
             )
             .map_err(errno)?;
         let mut old_parent = Dir::open_inode(&self.fs, old_parent_inode).map_err(errno)?;
-        let mut new_parent = Dir::open_inode(&self.fs, new_parent_inode.clone()).map_err(errno)?;
+        let mut new_parent = Dir::open_inode(&self.fs, new_parent_inode).map_err(errno)?;
         let mut source_inode = old_parent
             .get_entry(DirEntryName::try_from(old_name).map_err(|_| EINVAL)?)
             .map_err(errno)?;
@@ -2843,15 +2851,13 @@ impl FilesystemService {
             &mut source_inode,
             &mut destination,
         )?;
+        let destination = self.stage_rename_destination(
+            &filesystem,
+            &mut new_parent,
+            new_name,
+            destination,
+        )?;
         if source_is_directory {
-            let backup_name = format!(".mochios-orphan-rename-{}", request.request_id);
-            self.stage_rename_destination(
-                &filesystem,
-                &mut new_parent,
-                new_name,
-                &backup_name,
-                destination.as_ref(),
-            )?;
             if let Err(error) = self.move_directory(
                 &filesystem,
                 &mut old_parent,
@@ -2865,17 +2871,16 @@ impl FilesystemService {
                     &filesystem,
                     &mut new_parent,
                     new_name,
-                    &backup_name,
                     destination,
                 );
                 return Err(error);
             }
-            if let Some((destination_node_id, destination_inode)) = destination {
+            if let Some((destination_node_id, destination_inode, backup)) = destination {
                 self.remove_replaced_directory(
                     &filesystem,
                     0,
                     &mut new_parent,
-                    backup_name.as_bytes(),
+                    backup.name.as_bytes(),
                     destination_inode,
                 )?;
                 self.node_ids.remove(new_path);
@@ -2885,26 +2890,6 @@ impl FilesystemService {
             self.finish_rename_times(&filesystem, &old_parent, &new_parent, now)?;
             return Ok(self.success(request));
         }
-        let backup_name = format!(".mochios-orphan-rename-{}", request.request_id);
-        if let Some((_, mut destination_inode)) = destination.clone() {
-            new_parent
-                .link(
-                    DirEntryName::try_from(backup_name.as_str()).map_err(|_| EIO)?,
-                    &mut destination_inode,
-                )
-                .map_err(errno)?;
-            if let Err(error) = new_parent.unlink(
-                DirEntryName::try_from(new_name).map_err(|_| EINVAL)?,
-                destination_inode.clone(),
-            ) {
-                let _ = new_parent.unlink(
-                    DirEntryName::try_from(backup_name.as_str()).map_err(|_| EIO)?,
-                    destination_inode,
-                );
-                return Err(errno(error));
-            }
-        }
-
         if let Err(error) = new_parent.link(
             DirEntryName::try_from(new_name).map_err(|_| EINVAL)?,
             &mut source_inode,
@@ -2913,7 +2898,6 @@ impl FilesystemService {
                 &filesystem,
                 &mut new_parent,
                 new_name,
-                &backup_name,
                 destination,
             );
             return Err(errno(error));
@@ -2933,7 +2917,6 @@ impl FilesystemService {
                 &filesystem,
                 &mut new_parent,
                 new_name,
-                &backup_name,
                 destination,
             );
             return Err(errno(error));
@@ -2942,7 +2925,7 @@ impl FilesystemService {
         if same_parent {
             new_parent = Dir::open_inode(&filesystem, old_parent.inode().clone()).map_err(errno)?;
         }
-        if let Some((destination_node_id, destination_inode)) = destination {
+        if let Some((destination_node_id, destination_inode, backup)) = destination {
             self.node_ids.remove(new_path);
             if self
                 .opens
@@ -2951,17 +2934,11 @@ impl FilesystemService {
                 && destination_inode.links_count() == 1
                 && !self.orphans.contains_key(&destination_node_id)
             {
-                self.orphans.insert(
-                    destination_node_id,
-                    Orphan {
-                        parent: new_parent_inode,
-                        name: backup_name,
-                    },
-                );
+                self.orphans.insert(destination_node_id, backup);
             } else {
                 new_parent
                     .unlink(
-                        DirEntryName::try_from(backup_name.as_str()).map_err(|_| EIO)?,
+                        DirEntryName::try_from(backup.name.as_str()).map_err(|_| EIO)?,
                         destination_inode,
                     )
                     .map_err(errno)?;
@@ -3141,7 +3118,7 @@ impl FilesystemService {
         }
         let mut old_parent = Dir::open_inode(&filesystem, old_parent_inode).map_err(errno)?;
         let mut new_parent =
-            Dir::open_inode(&filesystem, new_parent_inode.clone()).map_err(errno)?;
+            Dir::open_inode(&filesystem, new_parent_inode).map_err(errno)?;
         let source_node_id = scoped_node_id(source_volume, &source_inode);
         let source_is_directory = source_inode.file_type().is_dir();
         if destination_inode
@@ -3174,15 +3151,13 @@ impl FilesystemService {
             &mut source_inode,
             &mut destination,
         )?;
+        let destination = self.stage_rename_destination(
+            &filesystem,
+            &mut new_parent,
+            new_name,
+            destination,
+        )?;
         if source_is_directory {
-            let backup_name = format!(".mochios-orphan-rename-{}", request.request_id);
-            self.stage_rename_destination(
-                &filesystem,
-                &mut new_parent,
-                new_name,
-                &backup_name,
-                destination.as_ref(),
-            )?;
             if let Err(error) = self.move_directory(
                 &filesystem,
                 &mut old_parent,
@@ -3196,17 +3171,16 @@ impl FilesystemService {
                     &filesystem,
                     &mut new_parent,
                     new_name,
-                    &backup_name,
                     destination,
                 );
                 return Err(error);
             }
-            if let Some((destination_node_id, destination_inode)) = destination {
+            if let Some((destination_node_id, destination_inode, backup)) = destination {
                 self.remove_replaced_directory(
                     &filesystem,
                     destination_volume,
                     &mut new_parent,
-                    backup_name.as_bytes(),
+                    backup.name.as_bytes(),
                     destination_inode,
                 )?;
                 self.forget_node_paths(destination_node_id);
@@ -3214,25 +3188,6 @@ impl FilesystemService {
             self.forget_node_paths(source_node_id);
             self.finish_rename_times(&filesystem, &old_parent, &new_parent, now)?;
             return Ok(self.success(request));
-        }
-        let backup_name = format!(".mochios-orphan-rename-{}", request.request_id);
-        if let Some((_, mut destination_inode)) = destination.clone() {
-            new_parent
-                .link(
-                    DirEntryName::try_from(backup_name.as_str()).map_err(|_| EIO)?,
-                    &mut destination_inode,
-                )
-                .map_err(errno)?;
-            if let Err(error) = new_parent.unlink(
-                DirEntryName::try_from(new_name).map_err(|_| EINVAL)?,
-                destination_inode.clone(),
-            ) {
-                let _ = new_parent.unlink(
-                    DirEntryName::try_from(backup_name.as_str()).map_err(|_| EIO)?,
-                    destination_inode,
-                );
-                return Err(errno(error));
-            }
         }
         if let Err(error) = new_parent.link(
             DirEntryName::try_from(new_name).map_err(|_| EINVAL)?,
@@ -3242,7 +3197,6 @@ impl FilesystemService {
                 &filesystem,
                 &mut new_parent,
                 new_name,
-                &backup_name,
                 destination,
             );
             return Err(errno(error));
@@ -3262,7 +3216,6 @@ impl FilesystemService {
                 &filesystem,
                 &mut new_parent,
                 new_name,
-                &backup_name,
                 destination,
             );
             return Err(errno(error));
@@ -3270,7 +3223,7 @@ impl FilesystemService {
         if same_parent {
             new_parent = Dir::open_inode(&filesystem, old_parent.inode().clone()).map_err(errno)?;
         }
-        if let Some((destination_node_id, destination_inode)) = destination {
+        if let Some((destination_node_id, destination_inode, backup)) = destination {
             if self
                 .opens
                 .values()
@@ -3278,17 +3231,11 @@ impl FilesystemService {
                 && destination_inode.links_count() == 1
                 && !self.orphans.contains_key(&destination_node_id)
             {
-                self.orphans.insert(
-                    destination_node_id,
-                    Orphan {
-                        parent: new_parent_inode,
-                        name: backup_name,
-                    },
-                );
+                self.orphans.insert(destination_node_id, backup);
             } else {
                 new_parent
                     .unlink(
-                        DirEntryName::try_from(backup_name.as_str()).map_err(|_| EIO)?,
+                        DirEntryName::try_from(backup.name.as_str()).map_err(|_| EIO)?,
                         destination_inode,
                     )
                     .map_err(errno)?;
@@ -3431,15 +3378,14 @@ impl FilesystemService {
         filesystem: &Ext4,
         parent: &mut Dir,
         name: impl AsRef<[u8]>,
-        backup_name: &str,
-        destination: Option<(u64, ext4plus::inode::Inode)>,
+        destination: Option<(u64, Inode, Orphan)>,
     ) {
-        let Some((_, mut inode)) = destination else {
+        let Some((_, mut inode, backup)) = destination else {
             return;
         };
         let (Ok(name), Ok(backup_name)) = (
             DirEntryName::try_from(name.as_ref()),
-            DirEntryName::try_from(backup_name),
+            DirEntryName::try_from(backup.name.as_str()),
         ) else {
             return;
         };
@@ -3459,17 +3405,23 @@ impl FilesystemService {
         filesystem: &Ext4,
         parent: &mut Dir,
         name: impl AsRef<[u8]>,
-        backup_name: &str,
-        destination: Option<&(u64, Inode)>,
-    ) -> Result<(), i32> {
-        let Some((_, original_inode)) = destination else {
-            return Ok(());
+        destination: Option<(u64, Inode)>,
+    ) -> Result<Option<(u64, Inode, Orphan)>, i32> {
+        let Some((node_id, original_inode)) = destination else {
+            return Ok(None);
         };
         let mut inode = original_inode.clone();
         let is_directory = inode.file_type().is_dir();
         let parent_links = parent.inode().links_count();
-        let backup_name = DirEntryName::try_from(backup_name).map_err(|_| EIO)?;
-        parent.link(backup_name, &mut inode).map_err(errno)?;
+        // Request IDs can repeat while readers still hold older versions.
+        // Reserve a free name before changing the link count, as for unlink.
+        let backup = Self::create_retention_link(
+            filesystem,
+            parent,
+            &mut inode,
+            &format!(".mochios-orphan-rename-{node_id}"),
+        )?;
+        let backup_name = DirEntryName::try_from(backup.name.as_str()).map_err(|_| EIO)?;
         if let Err(error) = parent.unlink(
             DirEntryName::try_from(name.as_ref()).map_err(|_| EINVAL)?,
             inode.clone(),
@@ -3488,13 +3440,12 @@ impl FilesystemService {
                     filesystem,
                     parent,
                     name,
-                    backup_name.as_str().map_err(|_| EIO)?,
-                    Some((0, original_inode.clone())),
+                    Some((node_id, original_inode, backup)),
                 );
                 return Err(errno(error));
             }
         }
-        Ok(())
+        Ok(Some((node_id, original_inode, backup)))
     }
 
     fn move_directory(
@@ -3683,7 +3634,9 @@ impl FilesystemService {
             if scoped_node_id(volume, &target) != node_id {
                 return Err(EIO);
             }
-            let moved = Self::create_retention_link(filesystem, &mut root, &mut target, node_id)?;
+            let moved = Self::create_retention_link(
+                filesystem, &mut root, &mut target, &format!(".mochios-orphan-{node_id}"),
+            )?;
             if let Err(error) = directory.unlink(name, target.clone()) {
                 root.unlink(
                     DirEntryName::try_from(moved.name.as_str()).map_err(|_| EIO)?,
