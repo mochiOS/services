@@ -464,3 +464,68 @@ fn inventory_table_validates_all_extents_and_preserves_guid_and_label() {
     disk.0[1024] ^= 1;
     assert!(matches!(inspect(&mut disk), Err(DiscoveryError::InvalidTable)));
 }
+
+#[test]
+fn boot_selection_rejects_overlap_with_another_partition_type() {
+    let mut disk = fixture();
+    entry(&mut disk, 1, [8; 16], 199, 207);
+    seal(&mut disk);
+    assert_eq!(find_by_type(&mut disk, [7; 16]), Err(DiscoveryError::InvalidTable));
+    entry(&mut disk, 1, [8; 16], 200, 207);
+    seal(&mut disk);
+    assert!(find_by_type(&mut disk, [7; 16]).unwrap().is_some());
+}
+
+#[test]
+fn inventory_uses_logical_sectors_and_checks_the_device_boundary() {
+    use filesystem_service::partition::inspect_geometry;
+    for logical in [512usize, 4096] {
+        let mut source = fixture();
+        source.0[568..584].fill(5);
+        source.0[1024 + 2 * 128 + 16..1024 + 2 * 128 + 32].fill(6);
+        source.0[560..568].copy_from_slice(&965u64.to_le_bytes());
+        seal(&mut source);
+        let mut disk = Disk(vec![0; logical * 3]);
+        disk.0[logical..logical + 512].copy_from_slice(&source.0[512..1024]);
+        disk.0[2 * logical..2 * logical + 512].copy_from_slice(&source.0[1024..]);
+        let size = logical as u64 * 1000;
+        let table = inspect_geometry(&mut disk, logical as u32, size).unwrap();
+        assert_eq!(table.sectors, 1000);
+        assert_eq!(table.partitions[0].range.first_lba, 100);
+        assert_eq!(table.partitions[0].range.sector_count, 100);
+        for wrong in [size - logical as u64, size + logical as u64, size - 1] {
+            assert!(matches!(
+                inspect_geometry(&mut disk, logical as u32, wrong),
+                Err(DiscoveryError::InvalidTable)
+            ));
+        }
+        disk.0[2 * logical] ^= 1;
+        assert!(matches!(
+            inspect_geometry(&mut disk, logical as u32, size),
+            Err(DiscoveryError::InvalidTable)
+        ));
+    }
+    for logical in [0, 256, 768, 8192] {
+        assert!(matches!(
+            inspect_geometry(&mut Disk(vec![]), logical, 4096000),
+            Err(DiscoveryError::InvalidTable)
+        ));
+    }
+}
+
+#[test]
+fn observed_disk_reserves_space_for_the_backup_table() {
+    use filesystem_service::partition::inspect_geometry;
+    let mut disk = fixture();
+    disk.0[568..584].fill(5);
+    disk.0[1024 + 2 * 128 + 16..1024 + 2 * 128 + 32].fill(6);
+    seal(&mut disk);
+    // Sector 999 holds the backup header, 998 the single-sector entry array.
+    assert!(matches!(
+        inspect_geometry(&mut disk, 512, 512000),
+        Err(DiscoveryError::InvalidTable)
+    ));
+    disk.0[560..568].copy_from_slice(&997u64.to_le_bytes());
+    seal(&mut disk);
+    assert!(inspect_geometry(&mut disk, 512, 512000).is_ok());
+}
