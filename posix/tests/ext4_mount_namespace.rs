@@ -4685,3 +4685,92 @@ fn check_volume_access(before: Vec<u8>, read_only: bool, label: &str) {
     assert_eq!(volume.is_read_only(), read_only);
     assert_eq!(*image.0.lock().unwrap() == before, read_only);
 }
+
+#[test]
+fn volume_access_tracks_durable_checkpoints() {
+    use ext4plus::{DirEntryName, dir::Dir, path::PathBuf as Target};
+
+    struct Buffered {
+        image: Image,
+        barriers: Arc<Mutex<Vec<Vec<u8>>>>,
+        fail: Mutex<Option<usize>>,
+    }
+    impl Ext4Write for Buffered {
+        fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+            self.image.write(offset, bytes)
+        }
+
+        fn flush(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+            let mut barriers = self.barriers.lock().unwrap();
+            let mut failure = self.fail.lock().unwrap();
+            if *failure == Some(barriers.len()) {
+                *failure = None;
+                return Err(io::Error::other("barrier failed").into());
+            }
+            barriers.push(self.image.0.lock().unwrap().clone());
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    for block_size in [1024, 4096] {
+        let path = fixture.0.join("checkpoint");
+        let output = Command::new("mke2fs")
+            .args(["-q", "-t", "ext4", "-F", "-O", "^has_journal", "-b"])
+            .arg(block_size.to_string()).arg(&path).arg("8192k")
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let initial = fs::read(&path).unwrap();
+        // Image does not implement the durability barrier.
+        let unsupported = Image(Arc::new(Mutex::new(initial.clone())));
+        let mount = Ext4::mount_exclusive(
+            Box::new(unsupported.clone()), Box::new(unsupported.clone()),
+        ).unwrap();
+        assert!(mount.is_read_only());
+        assert!(*unsupported.0.lock().unwrap() == initial);
+
+        for fail in 0..=3 {
+            let image = Image(Arc::new(Mutex::new(initial.clone())));
+            let barriers = Arc::new(Mutex::new(Vec::new()));
+            let device = Buffered {
+                image: image.clone(),
+                barriers: barriers.clone(),
+                fail: Mutex::new(Some(fail + 1)),
+            };
+            let volume = Ext4::mount_exclusive(Box::new(image.clone()), Box::new(device)).unwrap();
+            let mut root = Dir::open_inode(&volume, volume.read_root_inode().unwrap()).unwrap();
+            let link = volume.symlink(
+                &mut root,
+                DirEntryName::try_from("link").unwrap(),
+                Target::try_from(&b"/target"[..]).unwrap(),
+                0, 0, std::time::Duration::ZERO,
+            );
+            assert_eq!(link.is_ok(), fail != 0);
+            assert_eq!(volume.flush().is_ok(), fail == 3);
+            if fail < 3 {
+                // The device now accepts all requests. This mount must not.
+                assert!(volume.flush().is_err(), "retried failed checkpoint {fail}");
+            }
+            let writes = barriers.lock().unwrap();
+            assert_eq!(writes.len(), fail + 1);
+            assert!(writes[0] == initial);
+            if fail == 0 {
+                let current = image.0.lock().unwrap();
+                assert_eq!(&current[2048..], &initial[2048..]);
+            }
+            for (i, bytes) in writes[1..].iter().enumerate() {
+                let disk = Image(Arc::new(Mutex::new(bytes.clone())));
+                let mount = Ext4::load_with_writer(Box::new(disk.clone()), Some(Box::new(disk))).unwrap();
+                assert_eq!(mount.is_read_only(), i < 2);
+                if i == 0 {
+                    assert_eq!(&bytes[2048..], &initial[2048..]);
+                }
+                if i == 2 {
+                    fs::write(&path, bytes).unwrap();
+                    let output = Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+                    assert!(output.status.success(), "{output:?}");
+                }
+            }
+        }
+    }
+}

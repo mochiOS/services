@@ -36,7 +36,7 @@ fn main() {
         MochiDisk::new(0), first_lba, sector_count,
     ));
     let storage = Ext4Storage::new(partition);
-    let fs = match Ext4::load_with_writer(Box::new(storage.clone()), Some(Box::new(storage))) {
+    let fs = match Ext4::mount_exclusive(Box::new(storage.clone()), Box::new(storage)) {
         Ok(fs) => fs,
         Err(error) => {
             platform::logln!("filesystem.service: ext4 mount failed: {error}");

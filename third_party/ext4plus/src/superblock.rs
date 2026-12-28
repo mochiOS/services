@@ -275,7 +275,7 @@ impl Superblock {
             )
     }
 
-    fn to_bytes(&self) -> [u8; Self::SIZE_IN_BYTES_ON_DISK] {
+    pub(crate) fn to_bytes(&self) -> [u8; Self::SIZE_IN_BYTES_ON_DISK] {
         let mut data = self.data;
         // Update necessary fields in `data` that may have changed since superblock creation
         write_u32le(
@@ -288,16 +288,17 @@ impl Superblock {
         write_u32le(&mut data, 0xC, free_blocks_lo);
         write_u32le(&mut data, 0x158, free_blocks_hi);
 
-        if self
-            .read_only_compatible_features()
-            .contains(ReadOnlyCompatibleFeatures::METADATA_CHECKSUMS)
-        {
+        Self::update_checksum(&mut data);
+        data
+    }
+
+    pub(crate) fn update_checksum(data: &mut [u8; Self::SIZE_IN_BYTES_ON_DISK]) {
+        let features = read_u32le(data, 0x64);
+        if features & ReadOnlyCompatibleFeatures::METADATA_CHECKSUMS.bits() != 0 {
             let mut checksum = Checksum::new();
             checksum.update(&data[..0x3fc]);
-            let checksum_bytes = checksum.finalize().to_le_bytes();
-            data[0x3fc..].copy_from_slice(&checksum_bytes);
+            data[0x3fc..].copy_from_slice(&checksum.finalize().to_le_bytes());
         }
-        data
     }
 
     /// Write any superblock changes back to the disk

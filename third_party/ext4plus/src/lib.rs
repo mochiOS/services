@@ -145,6 +145,8 @@ mod transaction;
 mod util;
 mod uuid;
 mod writer;
+#[cfg(feature = "sync")]
+mod mounted_writer;
 mod xattr;
 
 #[cfg(all(test, feature = "std"))]
@@ -219,6 +221,27 @@ impl Ext4 {
     #[maybe_async::maybe_async]
     pub async fn load(reader: Box<dyn Ext4Read>) -> Result<Self, Ext4Error> {
         Self::load_with_writer(reader, None).await
+    }
+
+    /// Mount a volume with exclusive, serialized operations and durable flushes.
+    /// The caller must finish each operation before issuing a flush. An unflushed
+    /// write leaves the volume read-only on remount until checked offline.
+    /// A failed initial durability probe leaves the volume untouched and read-only.
+    #[cfg(feature = "sync")]
+    pub fn mount_exclusive(
+        reader: Box<dyn Ext4Read>,
+        writer: Box<dyn Ext4Write>,
+    ) -> Result<Self, Ext4Error> {
+        let mut fs = Self::load_with_writer(reader, Some(writer))?;
+        let inner = PtrPrimitive::get_mut(&mut fs.0).unwrap();
+        if let Some(writer) = inner.writer.take() {
+            if writer.flush().is_ok() {
+                inner.writer = Some(Box::new(mounted_writer::MountedWriter::new(
+                    writer, &inner.superblock,
+                )));
+            }
+        }
+        Ok(fs)
     }
 
     /// Load an `Ext4` instance from the given `reader` and `writer`.
