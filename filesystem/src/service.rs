@@ -3072,7 +3072,10 @@ impl FilesystemService {
         // Never fall back to an unconditional rename on a stale observation.
         if let Some(guard) = guard {
             let revision = |inode: &Inode| -> Result<protocol::rename_guard::Revision, i32> {
-                if !inode.file_type().is_regular_file() {
+                let kind = inode.file_type();
+                if !kind.is_regular_file()
+                    && !(guard.destination.is_none() && (kind.is_dir() || kind.is_symlink()))
+                {
                     return Err(11);
                 }
                 let metadata = inode.metadata();
@@ -3137,6 +3140,7 @@ impl FilesystemService {
             replace,
         )?;
         if source_is_directory {
+            let moved_index = source_inode.index;
             if let Err(error) = self.move_directory(
                 &filesystem,
                 &mut old_parent,
@@ -3166,6 +3170,10 @@ impl FilesystemService {
             }
             self.forget_node_paths(source_node_id);
             self.finish_rename_times(&filesystem, &old_parent, &new_parent, now)?;
+            if guard.is_some() {
+                let published = Inode::read(&filesystem, moved_index).map_err(errno)?;
+                return Ok(self.node_status_response(request, source_node_id, &published, &filesystem));
+            }
             return Ok(self.success(request));
         }
         self.move_file(

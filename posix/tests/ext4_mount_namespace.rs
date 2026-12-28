@@ -5260,6 +5260,65 @@ fn volume_access_guarded_rename_checks_both_files_before_publication() {
 }
 
 #[test]
+fn volume_access_no_replace_move_preserves_collisions_and_returns_the_moved_node() {
+    use protocol::rename_guard::{RenameGuard, Revision};
+    let fixture = Fixture::new();
+    let mut service = FilesystemService::new(fixture.volume("restore"));
+    service.mount_volume(b"/mount", fixture.volume("other")).unwrap();
+    let revision = |service: &mut FilesystemService, path: &[u8]| {
+        let reply = service.stat_at(
+            protocol::Header { flags: protocol::STAT_AT_NOFOLLOW, ..Default::default() },
+            path, PathAnchors::default(), root_credentials(),
+        ).unwrap();
+        let s = protocol::decode_node_status(&reply.payload).unwrap();
+        Revision {
+            node_id: s.node_id,
+            size: s.size,
+            modified: (s.modification_time_seconds, s.modification_time_nanoseconds),
+            changed: (s.change_time_seconds, s.change_time_nanoseconds),
+        }
+    };
+    let publish = |service: &mut FilesystemService, guard: RenameGuard, old: &[u8], new: &[u8]| {
+        let mut payload = guard.encode().to_vec();
+        payload.extend_from_slice(old);
+        payload.extend_from_slice(new);
+        service.rename_at(
+            protocol::Header {
+                flags: protocol::RENAME_AT_GUARDED, mode: old.len() as u32, ..Default::default()
+            },
+            &payload, RenameAnchors::default(), root_credentials(),
+        )
+    };
+    let file = revision(&mut service, b"/file");
+    for (old, new) in [
+        (b"/nested".as_slice(), b"/restored".as_slice()),
+        (b"/absolute", b"/moved-link"),
+    ] {
+        let source = revision(&mut service, old);
+        let guard = RenameGuard { source, destination: None };
+        for existing in [b"/file".as_slice(), b"/relative", b"/blocked"] {
+            let prior = revision(&mut service, existing);
+            assert!(matches!(publish(&mut service, guard, old, existing), Err(11)));
+            assert_eq!(revision(&mut service, existing), prior);
+        }
+        let replace = RenameGuard { destination: Some(file), ..guard };
+        assert!(matches!(publish(&mut service, replace, old, b"/file"), Err(11)));
+        assert!(publish(&mut service, guard, old, b"/mount/copy").is_err());
+        let mut stale = guard;
+        stale.source.changed.1 ^= 1;
+        assert!(matches!(publish(&mut service, stale, old, new), Err(11)));
+        assert_eq!(revision(&mut service, old), source);
+        let reply = publish(&mut service, guard, old, new).unwrap();
+        let moved = protocol::decode_node_status(&reply.payload).unwrap();
+        assert_eq!(moved.node_id, source.node_id);
+        assert_eq!(revision(&mut service, new).node_id, source.node_id);
+        assert!(publish(&mut service, guard, old, new).is_err());
+        assert_eq!(revision(&mut service, b"/file"), file);
+    }
+    assert_eq!(revision(&mut service, b"/restored/inside").size, 7);
+}
+
+#[test]
 fn volume_access_replacement_keeps_name_across_every_write() {
     #[derive(Clone)]
     struct Trace {
