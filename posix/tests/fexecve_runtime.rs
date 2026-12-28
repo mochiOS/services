@@ -35,6 +35,8 @@ struct State {
     reads: usize,
     bulk_reads: bool,
     source_reads: usize,
+    mapped: usize,
+    peak_mapped: usize,
     source_max_request: usize,
     opened: usize,
     path: Vec<u8>,
@@ -124,7 +126,26 @@ mod image_startup {
         }
     }
 }
+const NATIVE_READ_WRITE: u64 = 3;
+#[path = "../../../user/crates/newlib-runtime/src/startup_storage.rs"]
+mod startup_storage;
 mod address_space {
+    pub fn current() -> Result<Snapshot, i32> {
+        snapshot()
+    }
+    impl Snapshot {
+        pub fn map(&self, base: u64, len: u64, access: u64, flags: u64, h: u64, off: u64) -> Result<u64, i32> {
+            assert_eq!((base, access, flags, h, off), (0, super::NATIVE_READ_WRITE, 0, 0, 0));
+            let layout = std::alloc::Layout::from_size_align(len as usize, super::PAGE_SIZE).unwrap();
+            let p = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!p.is_null());
+            super::STATE.with_borrow_mut(|s| {
+                s.mapped += len as usize;
+                s.peak_mapped = s.peak_mapped.max(s.mapped);
+            });
+            Ok(p as u64)
+        }
+    }
     pub struct Snapshot;
     pub fn snapshot() -> Result<Snapshot, i32> {
         Ok(Snapshot)
@@ -263,6 +284,13 @@ mod syscall {
     }
     pub fn raw_syscall2(n: SyscallNumber, p: u64, len: u64) -> Result<u64, i32> {
         match n {
+            SyscallNumber::MemoryUnmap => {
+                assert!(super::DEFER.get() > 0);
+                let layout = std::alloc::Layout::from_size_align(len as usize, super::PAGE_SIZE).unwrap();
+                unsafe { std::alloc::dealloc(p as *mut u8, layout) };
+                super::STATE.with_borrow_mut(|s| s.mapped -= len as usize);
+                Ok(0)
+            }
             SyscallNumber::RandomFill => {
                 unsafe {
                     std::ptr::write_bytes(p as *mut u8, 9, len as usize);
@@ -365,7 +393,7 @@ mod syscall {
                 s.source_reads += 1;
                 s.source_max_request = s.source_max_request.max(len as usize);
             }
-            if s.failure == 2 {
+            if s.failure == 2 || (s.failure == 29 && s.source_reads == 3) {
                 return Err(super::EIO);
             }
             if s.failure == 3 {
@@ -522,6 +550,9 @@ mod syscall {
                 }
             });
             super::super::STATE.with_borrow_mut(|s| {
+                if s.bulk_reads && s.bytes.len() > 4 * 1024 * 1024 {
+                    assert_eq!(s.mapped, 0, "static input still mapped at exec");
+                }
                 s.entered += 1;
                 s.startup = startup.to_vec();
             });
@@ -2214,6 +2245,8 @@ fn static_fixed_image_preserves_exact_bytes_in_a_private_readonly_snapshot() {
     );
     STATE.with_borrow(|s| {
         assert_eq!(s.entered, 1);
+        assert_eq!(s.peak_mapped, large.len().next_multiple_of(PAGE_SIZE));
+        assert_eq!(s.mapped, 0);
         assert_eq!(s.prepared, large);
         assert!(s.library_paths.is_empty());
         // The broker compares SHA-256 of all source bytes, including the
@@ -2227,6 +2260,24 @@ fn static_fixed_image_preserves_exact_bytes_in_a_private_readonly_snapshot() {
         );
         assert!(!s.closed.contains(&19));
     });
+    // Interrupt a bulk read after allocation, then reject authorization
+    // after publication. Neither path may keep the temporary mapping.
+    for (failure, error) in [(29, EIO), (5, EACCES)] {
+        reset(failure);
+        STATE.with_borrow_mut(|s| {
+            s.bytes = large.clone();
+            s.bulk_reads = true;
+        });
+        assert_eq!(
+            implementation::replace(0, ptr::null(), ptr::null(), &table()),
+            Err(error)
+        );
+        STATE.with_borrow(|s| {
+            assert_eq!(s.peak_mapped, large.len().next_multiple_of(PAGE_SIZE));
+            assert_eq!(s.mapped, 0);
+            assert_eq!(s.entered, 0);
+        });
+    }
     for stride in [56usize, 64] {
         let mut source = fixed_fixture();
         if stride != 56 {
