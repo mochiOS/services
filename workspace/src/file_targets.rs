@@ -1,7 +1,7 @@
 //! Exact destination authority. Only native Handle attachments select a target;
 //! the retained directory and one basename never come from a later request.
 use super::{OwnedObjectHandle, PosixClient, SyscallEndpointTransport, error, platform, protocol};
-use mochios_posix_client::{ObjectHandleAttachment, OpenAtBase, StatAtBase};
+use mochios_posix_client::{FileRevision as Revision, ObjectHandleAttachment, OpenAtBase, RenameGuard, StatAtBase, file_revision};
 use mochios_posix_protocol as p;
 use std::{
     collections::BTreeMap,
@@ -29,23 +29,6 @@ pub const FILE_RIGHTS: u64 = mnu_abi::HANDLE_RIGHT_READ
 struct Stage {
     file: ObjectHandleAttachment<u32>,
     _owned: OwnedObjectHandle,
-}
-// Ignore access time: reading a document must never invalidate a save.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Revision(u64, u64, i64, i64, i64, i64, i64);
-
-fn revision(s: p::FileStatus) -> Revision {
-    Revision(s.device, s.inode, s.size, s.modification_time_seconds,
-        s.modification_time_nanoseconds, s.change_time_seconds, s.change_time_nanoseconds)
-}
-
-fn current(client: &Client, parent: ObjectHandleAttachment<u32>, name: &str) -> Result<Option<Revision>, u64> {
-    match client.stat_at(StatAtBase::Directory(parent), p::STAT_NOFOLLOW, name) {
-        Ok(status) if status.mode & 0o170000 == 0o100000 => Ok(Some(revision(status))),
-        Err(mochios_posix_client::ClientError::Remote(-2)) => Ok(None),
-        Ok(_) => Err(13),
-        Err(e) => Err(error::posix_errno(e)),
-    }
 }
 
 struct Target {
@@ -86,28 +69,38 @@ impl Backend for DirectoryBackend<'_> {
     fn sync_file(&mut self, file: &Stage) -> Result<(), u64> {
         self.client.fsync(file.file).map_err(error::posix_errno)
     }
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), u64> {
-        // Revalidate after syncing the staged bytes, immediately before publish.
-        if current(self.client, self.parent, to)? != *self.expected {
-            return Err(11);
-        }
-        self.client
-            .rename_at(
+    fn rename(&mut self, stage: &Stage, from: &str, to: &str) -> Result<(), u64> {
+        let source = self.client.fstat(stage.file).map_err(error::posix_errno)?;
+        let guard = RenameGuard {
+            source: file_revision(source).ok_or(5u64)?,
+            destination: *self.expected,
+        };
+        *self.expected = self.client
+            .rename_at_checked(
                 StatAtBase::Directory(self.parent),
                 from,
                 StatAtBase::Directory(self.parent),
                 to,
+                Some(guard),
             )
             .map_err(error::posix_errno)?;
-        *self.expected = current(self.client, self.parent, to)?;
         Ok(())
     }
-    fn remove(&mut self, name: &str) -> Result<(), u64> {
-        match self
-            .client
-            .unlink_at(StatAtBase::Directory(self.parent), 0, name)
-        {
-            Ok(()) | Err(mochios_posix_client::ClientError::Remote(-2)) => Ok(()),
+    fn remove(&mut self, stage: &Stage, name: &str) -> Result<(), u64> {
+        let status = self.client.fstat(stage.file).map_err(error::posix_errno)?;
+        let node = file_revision(status).ok_or(5u64)?.node_id;
+        match self.client.unlink_at_checked(StatAtBase::Directory(self.parent), 0, name, Some(node)) {
+            // A missing or replaced name is no longer ours to clean up.
+            Ok(()) | Err(mochios_posix_client::ClientError::Remote(-2 | -116)) => Ok(()),
+            // Sticky directories may refuse removal before reporting a stale
+            // identity. Only release the stage if a read confirms the change.
+            Err(mochios_posix_client::ClientError::Remote(-1)) => {
+                match self.client.stat_at(StatAtBase::Directory(self.parent), p::STAT_NOFOLLOW, name) {
+                    Ok(now) if (now.device, now.inode) != (status.device, status.inode) => Ok(()),
+                    Err(mochios_posix_client::ClientError::Remote(-2)) => Ok(()),
+                    _ => Err(1),
+                }
+            }
             Err(error) => Err(error::posix_errno(error)),
         }
     }
@@ -276,10 +269,10 @@ impl Targets {
         let native_owner = OwnedObjectHandle(native);
         let (mode, expected) = if let Some((file, _)) = opened.as_ref() {
             let status = client.fstat(*file).map_err(|e| ("Cannot inspect file access.", error::posix_errno(e)))?;
-            (status.mode & 0o777, Some(revision(status)))
+            (status.mode & 0o777, Some(file_revision(status).ok_or(("Cannot inspect the file revision.", 5u64))?))
         } else {
             match client.stat_at(StatAtBase::Directory(parent), p::STAT_NOFOLLOW, &name) {
-                Ok(status) if status.mode & 0o170000 == 0o100000 => (status.mode & 0o777, Some(revision(status))),
+                Ok(status) if status.mode & 0o170000 == 0o100000 => (status.mode & 0o777, Some(file_revision(status).ok_or(("Cannot inspect the file revision.", 5u64))?)),
                 Err(mochios_posix_client::ClientError::Remote(-2)) => (0o600, None),
                 Ok(_) => return Err(("Cannot use this destination.", 13)),
                 Err(error) => return Err(("Cannot inspect the destination.", error::posix_errno(error))),

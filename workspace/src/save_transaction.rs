@@ -5,9 +5,9 @@ pub trait Backend {
     type Error;
     fn create(&mut self, name: &str, mode: u32) -> Result<Self::File, Self::Error>;
     fn sync_file(&mut self, file: &Self::File) -> Result<(), Self::Error>;
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), Self::Error>;
+    fn rename(&mut self, file: &Self::File, from: &str, to: &str) -> Result<(), Self::Error>;
     /// Removing a missing stage succeeds, including after an uncertain rename.
-    fn remove(&mut self, name: &str) -> Result<(), Self::Error>;
+    fn remove(&mut self, file: &Self::File, name: &str) -> Result<(), Self::Error>;
     fn sync_directory(&mut self) -> Result<(), Self::Error>;
 }
 
@@ -35,8 +35,8 @@ impl<F> Transaction<F> {
         Ok(&self.stage.as_ref().unwrap().1)
     }
     pub fn abort<B: Backend<File = F>>(&mut self, backend: &mut B) -> Result<(), B::Error> {
-        if let Some((name, _)) = self.stage.as_ref() {
-            backend.remove(name)?;
+        if let Some((name, file)) = self.stage.as_ref() {
+            backend.remove(file, name)?;
             self.stage.take();
         }
         Ok(())
@@ -46,7 +46,9 @@ impl<F> Transaction<F> {
             return Ok(false);
         };
         backend.sync_file(file)?;
-        backend.rename(name, &self.destination)?;
+        backend.rename(file, name, &self.destination)?;
+        // Once the rename succeeds, even a failed sync must not unlink the
+        // former staging path.
         self.stage.take();
         backend.sync_directory()?;
         Ok(true)
@@ -109,11 +111,11 @@ mod tests {
             self.fault("file-sync")?;
             file.sync_all()
         }
-        fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        fn rename(&mut self, _: &File, from: &str, to: &str) -> io::Result<()> {
             self.fault("rename")?;
             fs::rename(self.directory.join(from), self.directory.join(to))
         }
-        fn remove(&mut self, name: &str) -> io::Result<()> {
+        fn remove(&mut self, _: &File, name: &str) -> io::Result<()> {
             self.fault("unlink")?;
             match fs::remove_file(self.directory.join(name)) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
