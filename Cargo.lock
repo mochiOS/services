@@ -464,7 +464,7 @@ dependencies = [
  "mnu-abi",
  "mochi-user-platform",
  "mochi-user-syscall",
- "mochios-boot-selection",
+ "mochios-boot-storage",
  "mochios-filesystem-protocol",
  "mochios-posix-client",
  "mochios-signature-protocol",
@@ -1679,6 +1679,16 @@ dependencies = [
 [[package]]
 name = "mochios-boot-selection"
 version = "0.1.0"
+
+[[package]]
+name = "mochios-boot-storage"
+version = "0.1.0"
+dependencies = [
+ "mnu-abi",
+ "mochi-user-platform",
+ "mochios-boot-selection",
+ "mochios-posix-client",
+]
 
 [[package]]
 name = "mochios-capability-protocol"
@@ -4886,10 +4896,6 @@ dependencies = [
 ]
 
 [[patch.unused]]
-name = "mnu"
-version = "0.1.0"
-
-[[patch.unused]]
 name = "mochi-user-newlib-runtime"
 version = "0.1.0"
 
@@ -4907,4 +4913,8 @@ version = "0.1.0"
 
 [[patch.unused]]
 name = "mochios-tls-stream-ffi"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mnu"
 version = "0.1.0"

@@ -71,9 +71,11 @@ pub(crate) fn spawn_drivers(
     let registration = platform::handle::inherited(key)?;
     let send = platform::handle::HANDLE_RIGHT_SEND;
     arguments.push(alloc::format!("{INHERITED_HANDLE_PREFIX}{key}:{registration}:{send}"));
-    for (key, endpoint) in platform::plugkit::inherited() {
-        let rights = send | platform::handle::HANDLE_RIGHT_TRANSFER;
-        arguments.push(alloc::format!("{INHERITED_HANDLE_PREFIX}{key}:{endpoint}:{rights}"));
+    let port = platform::plugkit::relay::Port::open()?;
+    if let Some(port) = &port {
+        let key = platform::plugkit::relay::PORT;
+        let endpoint = port.handle();
+        arguments.push(alloc::format!("{INHERITED_HANDLE_PREFIX}{key}:{endpoint}:{send}"));
     }
     spawn_native(DRIVERS, "drivers.service", &arguments, posix_endpoint)
 }

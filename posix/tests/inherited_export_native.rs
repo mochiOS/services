@@ -374,7 +374,7 @@ fn main() {
 fn append_boot_launchers(program: &mut String) {
     let block = include_str!("../../../user/crates/platform/src/block.rs");
     let storage = include_str!("../../../user/crates/platform/src/storage.rs");
-    let core = include_str!("../../core/src/boot_media.rs");
+    let storage_provider = include_str!("../../boot-storage/src/lib.rs");
     let capability = include_str!("../../capability/src/service_bootstrap.rs");
     let manager = include_str!("../../service-manager/src/service_launcher.rs");
     let arguments = include_str!("../../../user/crates/posix-client/src/launch_arguments.rs");
@@ -391,7 +391,7 @@ fn append_boot_launchers(program: &mut String) {
     ));
     program.push_str(&block[block.find("pub struct Relay(").unwrap()..]);
     program.push_str("}");
-    program.push_str(&probe::definition(core, "fn append("));
+    program.push_str(&probe::definition(storage_provider, "fn append_grants("));
     probe::constants(
         program,
         capability,
@@ -436,7 +436,7 @@ fn append_boot_launchers(program: &mut String) {
     let drivers = probe::between(
         manager,
         "let key = platform::block::REGISTRATION",
-        "spawn_native(DRIVERS",
+        "let port = platform::plugkit::relay::Port::open()",
     );
     let update = probe::between(
         manager,
@@ -463,7 +463,7 @@ fn namespace(service: FixedService, fault: Fault) -> Result<(), SysError> {{
 fn launch(stage: Stage, fault: Fault) -> Result<(), SysError> {{
     let mut arguments = vec![];
     match stage {{
-        Stage::Capability => append(&mut arguments),
+        Stage::Capability => append_grants(&mut arguments, &PORTS),
         Stage::Manager => return forward_package(SERVICE_MANAGER_PACKAGE_ID, arguments, |args| spawn(args, stage, fault)),
         Stage::Filesystem => return namespace(FixedService::Filesystem, fault),
         Stage::Drivers => {{ {drivers} }}

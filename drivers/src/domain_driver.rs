@@ -4,75 +4,38 @@ use crate::{driver_manifest, driver_registry::StartedDrivers, driver_spawn};
 use mochi_user_platform::{self as platform, domain::Connection, handle, ipc, plugkit};
 use std::time::{Duration, Instant};
 
-struct Offer<'a> {
-    instance: u64,
-    major: u32,
-    package: &'a str,
-    class: &'a str,
-    protocol: &'a str,
-    root: &'a str,
-}
-
-impl<'a> Offer<'a> {
-    fn read(instance: u64, bytes: &'a [u8]) -> Option<Self> {
-        let major = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
-        let mut names = core::str::from_utf8(bytes.get(4..)?).ok()?.split('\0');
-        let offer = Self {
-            instance,
-            major,
-            package: names.next()?,
-            class: names.next()?,
-            protocol: names.next()?,
-            root: names.next()?,
+fn select(offer: &plugkit::DeviceOffer<'_>) -> Option<(String, Vec<u8>)> {
+    let mut selected = None;
+    let root = alloc::format!("/system/bin/drivers/{}", offer.root);
+    for item in std::fs::read_dir(root).ok()? {
+        let path = item.ok()?.path();
+        let path = path.to_str()?;
+        if !path.ends_with(".driver") {
+            continue;
+        }
+        let Some(bundle) = driver_manifest::load(path) else {
+            continue;
         };
-        if instance == 0
-            || major == 0
-            || names.any(|s| !s.is_empty())
-            || offer.root.is_empty()
-            || matches!(offer.root, "." | "..")
-            || !offer
-                .root
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        if bundle.manifest.package_id != offer.package {
+            continue;
+        }
+        let binary = bundle.manifest.binary(&bundle.entry_path)?;
+        if binary.api_version != Some(2)
+            || binary.match_bus.as_deref() != Some("domain")
+            || binary.match_protocol.as_deref() != Some(offer.protocol)
+            || binary.match_protocol_major != Some(offer.major)
+            || binary.match_class.as_deref() != Some(offer.class)
+            || binary.driver_class.as_deref() != Some(offer.class)
         {
+            continue;
+        }
+        if selected.is_some() {
             return None;
         }
-        Some(offer)
+        let expected = plugkit::declaration(offer.protocol, offer.major, &binary.provides)?;
+        selected = Some((bundle.entry_path, expected));
     }
-
-    fn select(&self) -> Option<(String, Vec<u8>)> {
-        let mut selected = None;
-        let root = alloc::format!("/system/bin/drivers/{}", self.root);
-        for item in std::fs::read_dir(root).ok()? {
-            let path = item.ok()?.path();
-            let path = path.to_str()?;
-            if !path.ends_with(".driver") {
-                continue;
-            }
-            let Some(bundle) = driver_manifest::load(path) else {
-                continue;
-            };
-            if bundle.manifest.package_id != self.package {
-                continue;
-            }
-            let binary = bundle.manifest.binary(&bundle.entry_path)?;
-            if binary.api_version != Some(2)
-                || binary.match_bus.as_deref() != Some("domain")
-                || binary.match_protocol.as_deref() != Some(self.protocol)
-                || binary.match_protocol_major != Some(self.major)
-                || binary.match_class.as_deref() != Some(self.class)
-                || binary.driver_class.as_deref() != Some(self.class)
-            {
-                continue;
-            }
-            if selected.is_some() {
-                return None;
-            }
-            let expected = plugkit::declaration(self.protocol, self.major, &binary.provides)?;
-            selected = Some((bundle.entry_path, expected));
-        }
-        selected
-    }
+    selected
 }
 
 fn handshake(expected: &[u8], endpoint: u32, instance: u64, generation: u64) -> Option<u32> {
@@ -140,14 +103,14 @@ fn handshake(expected: &[u8], endpoint: u32, instance: u64, generation: u64) -> 
 
 fn launch(endpoint: u32, posix: u32, started: &mut StartedDrivers) -> Option<()> {
     let link = Connection::connect(endpoint).ok()?;
-    let mut bytes = [0; 256];
-    let instance = link.exchange(plugkit::IDENTIFY, 0, &mut bytes).ok()?;
-    let offer = Offer::read(instance, &bytes)?;
+    let mut bytes = [0; plugkit::OFFER_BYTES];
+    let offer = plugkit::identify(&link, &mut bytes)?;
+    let instance = offer.instance;
     let generation = link.generation();
     if started.owns_instance(offer.instance, driver_spawn::DriverProcess::exited) {
         return None;
     }
-    let (entry, mut expected) = offer.select()?;
+    let (entry, mut expected) = select(&offer)?;
     // The child alone inherits this non-transferable mailbox and the two
     // launch values. Authenticate HELLO before releasing the connection.
     let mut challenge = [0; 2];
@@ -164,7 +127,11 @@ fn launch(endpoint: u32, posix: u32, started: &mut StartedDrivers) -> Option<()>
     });
     let child = match result {
         Ok(child) => child,
-        Err(_) => {
+        Err(error) => {
+            statusln!(
+                "drivers.service: domain spawn failed path={entry} errno={}",
+                error.errno().unwrap_or(0)
+            );
             let _ = handle::close(hello);
             return None;
         }
@@ -172,12 +139,19 @@ fn launch(endpoint: u32, posix: u32, started: &mut StartedDrivers) -> Option<()>
     let accepted = handshake(&expected, endpoint, instance, generation);
     let _ = handle::close(hello);
     let Some(service) = accepted else {
+        statusln!("drivers.service: domain handshake failed instance={instance}");
         if child.retry_rollback(posix).is_err() {
             started.retain_failed(child);
         }
         return None;
     };
     started.record_instance(instance, generation, offer.package.into(), service, child);
+    statusln!(
+        "drivers.service: domain ready package={} instance={} generation={}",
+        offer.package,
+        instance,
+        generation
+    );
     Some(())
 }
 
@@ -202,12 +176,19 @@ pub(crate) fn discover(posix: u32, started: &mut StartedDrivers) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn only_catalog_roots_and_live_instances_are_accepted() {
-        let offer = b"\x01\0\0\0example\0sample\0example.test\0misc\0";
-        assert_eq!(Offer::read(1, offer).unwrap().protocol, "example.test");
-        assert!(Offer::read(0, offer).is_none());
-        assert!(Offer::read(1, &offer[..6]).is_none());
-        assert!(Offer::read(1, b"\x01\0\0\0example\0sample\0test\0../misc\0").is_none());
+        let mut bytes = [0; plugkit::OFFER_BYTES];
+        let fields = b"\x01\0\0\0example\0sample\0example.test\0misc\0";
+        bytes[..fields.len()].copy_from_slice(fields);
+        assert_eq!(
+            plugkit::DeviceOffer::decode(1, &bytes).unwrap().protocol,
+            "example.test"
+        );
+        assert!(plugkit::DeviceOffer::decode(0, &bytes).is_none());
+        assert!(plugkit::DeviceOffer::decode(1, &bytes[..6]).is_none());
+        bytes[fields.len() - 5..fields.len()].copy_from_slice(b"../a\0");
+        assert!(plugkit::DeviceOffer::decode(1, &bytes).is_none());
     }
 }

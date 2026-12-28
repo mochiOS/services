@@ -4,7 +4,7 @@
 //! image and one complete System filesystem image. The installed GPT fixes
 //! both lengths. This deliberately cannot resize or rewrite the partition map.
 
-use mochios_boot_selection::gpt_identity::{PartitionRange, UpdateLayout};
+use mochios_boot_selection::gpt_identity::{PartitionRange, STATE_COPY_SECTORS, UpdateLayout};
 use mochios_boot_selection::storage::{self, RecordIo, StoreError};
 use mochios_boot_selection::{RECORD_LEN, Slot};
 use mochios_system_image::{Architecture, ArtifactDigests, Manifest, SlotHeader, MANIFEST_LEN, SLOT_HEADER_LEN};
@@ -14,7 +14,6 @@ use crate::os_update::VerifiedManifest;
 
 const SECTOR_BYTES: usize = 512;
 const CHUNK_BYTES: usize = 1024 * 1024;
-const STATE_COPY_SECTORS: [u64; 2] = [0, 8];
 
 pub trait BlockDevice {
     type Error;

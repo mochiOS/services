@@ -14,9 +14,12 @@ pub fn stage(root: &Path, elf: &[u8]) -> PathBuf {
     .unwrap();
     let transport = root.join("transport.elf");
     let entry = bundle.join("entry.mcx");
-    std::fs::write(&transport, elf).unwrap();
-    let status = Command::new("python3")
-        .arg(workspace.join("scripts/mmake/pack-cext-v1.py"))
+    // This legacy transport has no section table or embedded declaration.
+    let mut image = elf.to_vec();
+    image[7..64].fill(0);
+    std::fs::write(&transport, image).unwrap();
+    let status = Command::new("bash")
+        .arg(workspace.join("cexts/cext"))
         .arg("package")
         .arg(manifest)
         .arg(transport)

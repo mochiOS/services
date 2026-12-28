@@ -21,16 +21,17 @@ pub(super) fn read_image(path: &str) -> Result<Vec<u8>, SysError> {
     read_bounded(path, 64 * 1024 * 1024)
 }
 
+pub(super) fn mount(endpoint: u32) -> Result<(), SysError> {
+    let volume = MountedRegion::open(endpoint, true).map_err(|_| SysError::from_raw(EIO as i64))?;
+    let sectors = volume.sectors();
+    let partition = Arc::new(PartitionIo::new(volume, 0, sectors));
+    let reader = BootstrapReader::load(partition).map_err(|_| SysError::from_raw(EIO as i64))?;
+    *READER.lock().map_err(|_| SysError::from_raw(EIO as i64))? = Some(reader);
+    Ok(())
+}
+
 fn read_bounded(path: &str, maximum: usize) -> Result<Vec<u8>, SysError> {
-    let mut reader = READER.lock().map_err(|_| SysError::from_raw(EIO as i64))?;
-    if reader.is_none() {
-        let endpoint = crate::boot_media::system().ok_or_else(|| SysError::from_raw(EIO as i64))?;
-        let volume = MountedRegion::open(endpoint, true).map_err(|_| SysError::from_raw(EIO as i64))?;
-        let sectors = volume.sectors();
-        let partition = Arc::new(PartitionIo::new(volume, 0, sectors));
-        *reader =
-            Some(BootstrapReader::load(partition).map_err(|_| SysError::from_raw(EIO as i64))?);
-    }
+    let reader = READER.lock().map_err(|_| SysError::from_raw(EIO as i64))?;
     reader
         .as_ref()
         .ok_or_else(|| SysError::from_raw(EIO as i64))?

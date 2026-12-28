@@ -136,3 +136,59 @@ fn main(){
 "#);
     probe::run(&program);
 }
+
+#[test]
+fn named_service_keeps_its_initial_endpoint_when_a_worker_reuses_an_earlier_slot() {
+    let mut program = probe::program();
+    program.push_str(r#"
+mod task {
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum ThreadState { Alive, Terminated }
+    pub struct Thread(pub u64, pub u64, pub ThreadState);
+    impl Thread {
+        pub fn process_id(&self) -> u64 { self.0 }
+        pub fn id(&self) -> &Self { self }
+        pub fn as_u64(&self) -> u64 { self.1 }
+        pub fn state(&self) -> ThreadState { self.2 }
+    }
+    pub fn find_process_id_by_name(name: &str) -> Option<u64> {
+        match name { "service" => Some(9), "exited" => Some(3), _ => None }
+    }
+    pub fn for_each_thread(mut visit: impl FnMut(&Thread)) {
+        use ThreadState::*;
+        for thread in [
+            Thread(7, 1, Alive), Thread(9, 17, Alive), Thread(9, 8, Terminated),
+            Thread(9, 12, Alive), Thread(3, 2, Terminated), Thread(9, 20, Alive),
+        ] { visit(&thread); }
+    }
+}
+mod ipc {
+    pub fn ensure_endpoint_handle_for_thread(id: u64) -> Option<u64> { Some(1000 + id) }
+}
+mod capability { pub enum Capability { IpcClient, IpcServer } }
+mod syscall {
+    pub mod security {
+        pub fn caller_has_any_capability(_: &[crate::capability::Capability]) -> bool { true }
+    }
+    pub fn copy_from_user_native(address: u64, bytes: &mut [u8]) -> Result<(), ()> {
+        bytes.copy_from_slice(match address { 1 => b"service", 2 => b"exited", _ => return Err(()) });
+        Ok(())
+    }
+    pub mod process {
+        fn caller_has_process_inspect_capability() -> bool { false }
+"#);
+    program.push_str(&probe::definition(
+        include_str!("../../../core/src/syscall/process.rs"),
+        "pub fn find_process_by_name(",
+    ));
+    program.push_str(r#"
+        pub fn check() {
+            assert_eq!(find_process_by_name(1, 7), 1012);
+            assert_eq!(find_process_by_name(2, 6), 0);
+        }
+    }
+}
+fn main() { syscall::process::check(); }
+"#);
+    probe::run(&program);
+}

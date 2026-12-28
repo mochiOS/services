@@ -34,6 +34,10 @@ pub(crate) fn run(config: DriverManagerConfig) -> ! {
         platform::logln!("drivers.service: boot registration failed");
         platform::process::exit(1);
     }
+    if !platform::plugkit::relay::receive(config.token) {
+        platform::logln!("drivers.service: device handoff failed");
+        platform::process::exit(1);
+    }
     let request_id = match platform::service_ready::generate_token() {
         Ok(request_id) => request_id,
         Err(err) => {

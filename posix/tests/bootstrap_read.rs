@@ -436,7 +436,7 @@ fn core_boot_policy_reads_use_user_space_storage_not_kernel_path_open() {
     let bootstrap = include_str!("../../core/src/boot_files.rs");
     let reader = include_str!("../../filesystem/src/bootstrap_read.rs");
     assert!(!core.contains("platform::file::"));
-    assert!(bootstrap.contains("crate::boot_media::system()"));
+    assert!(core.contains("boot_files::mount(storage.system())"));
     assert!(bootstrap.contains("MountedRegion::open(endpoint, true)"));
     assert!(bootstrap.contains("MAX_BOOT_POLICY_BYTES"));
     assert!(!bootstrap.contains("FileOpen"));

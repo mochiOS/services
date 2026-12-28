@@ -128,6 +128,12 @@ impl Drop for Temporary {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+fn cext() -> Command {
+    let mut command = Command::new("bash");
+    command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cexts/cext"));
+    command
+}
+
 fn script(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/mmake")
@@ -162,18 +168,17 @@ fn v1_builder_packs_only_the_new_format() {
     std::fs::create_dir(&stage).unwrap();
     let bundle = stage.join("renamed.cext");
     std::fs::create_dir(&bundle).unwrap();
-    let (manifest, code, interface, builder) = {
+    let (manifest, code, interface) = {
         let manifest = "[cext]\nid='custom.bundle'\nname='opaque # name'\nversion=1\nabi=1\nentry='code with spaces'\n[load]\nstage='boot'\nrequired=true\n[provides]\ninterfaces=['org.example.timer.v1']\n[requires]\ninterfaces=[]\n";
 
         let code = package("opaque # name", 0xf3e5f58e411a8da5, &[]);
 
-        (manifest, code, "org.example.timer.v1", "pack-cext-v1.py")
+        (manifest, code, "org.example.timer.v1")
     };
     std::fs::write(bundle.join("manifest.toml"), manifest).unwrap();
     std::fs::write(bundle.join("code with spaces"), &code).unwrap();
     let select = || {
-        Command::new("python3")
-            .arg(script(builder))
+        cext().arg("index")
             .arg(&stage)
             .output()
             .unwrap()
@@ -285,9 +290,7 @@ fn dependencies_are_checked_before_loading_any_image() {
 fn builder_orders_dependencies_and_rejects_cycles() {
     let stage = Temporary::new();
     let build = || {
-        Command::new("python3")
-            .arg(script("pack-cext-v1.py"))
-            .arg(&stage.0)
+        cext().arg("index").arg(&stage.0)
             .output()
             .unwrap()
     };
@@ -311,9 +314,10 @@ interfaces = [{requires}]
 "#
         );
         std::fs::write(path.join("manifest.toml"), manifest).unwrap();
-        std::fs::write(path.join("module.elf"), b"\x7fELF\x02\x01\x01example").unwrap();
-        let result = Command::new("python3")
-            .arg(script("pack-cext-v1.py"))
+        let mut elf = [0; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        std::fs::write(path.join("module.elf"), elf).unwrap();
+        let result = cext()
             .args(["package", "manifest.toml", "module.elf", "entry"])
             .current_dir(&path)
             .output()

@@ -1,0 +1,13 @@
+[package]
+name = "mochios-boot-storage"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+mochios-boot-selection = { path = "../../boot/crates/boot-selection" }
+mnu-abi = { git = "https://github.com/mochiOS/mnu", package = "mnu-abi" }
+mochi-user-platform = { git = "https://github.com/mochiOS/syscalls", package = "mochi-user-platform", default-features = false, features = ["std"] }
+mochios-posix-client = { git = "https://github.com/mochiOS/syscalls", package = "mochios-posix-client", default-features = false, features = ["launch-arguments"] }
+
+[features]
+cext-acceptance = []

@@ -160,7 +160,7 @@ impl DriverController {
         drivers_process: ProcessWatchTarget,
     ) -> Result<u64, DriverControlError> {
         let mut buffer = [0u8; DRIVER_HELLO_LEN];
-        let length = wait_for_message(drivers_process, &mut buffer)?;
+        let length = wait_for_message(drivers_process, self.session.token, &mut buffer)?;
         self.session.accept_hello(&buffer[..length])
     }
 
@@ -225,20 +225,32 @@ impl DriverController {
 #[cfg(not(test))]
 fn wait_for_message(
     target: ProcessWatchTarget,
+    token: u64,
     buffer: &mut [u8],
 ) -> Result<usize, DriverControlError> {
     let process = ProcessWatch::open(target)
         .map_err(|error| DriverControlError::ProcessStatus(error.errno()))?;
     let started = current_ticks()?;
+    let mut grants = platform::plugkit::relay::Grants::inherited();
     loop {
-        match platform::ipc::try_wait(buffer) {
+        let mut handles = platform::ipc::IpcObjectHandles::default();
+        match platform::ipc::try_wait_object_handles(buffer, &mut handles) {
             Ok(message) => {
-                let length = (message & 0xffff_ffff) as usize;
-                return if length <= buffer.len() {
-                    Ok(length)
-                } else {
-                    Err(DriverControlError::UnexpectedMessage)
-                };
+                let length = message as u32 as usize;
+                for entry in handles.handles.iter().take(handles.count as usize) {
+                    let _ = platform::handle::close(entry.handle);
+                }
+                if handles.count != 0 || length > buffer.len() {
+                    return Err(DriverControlError::UnexpectedMessage);
+                }
+                if grants.complete() && handles.delivery_flags == 0 {
+                    return Ok(length);
+                }
+                if handles.delivery_flags != platform::ipc::IPC_DELIVERY_ENDPOINT_HANDLE
+                    || !grants.reply(message >> 32, token, &buffer[..length])
+                {
+                    return Err(DriverControlError::UnexpectedMessage);
+                }
             }
             Err(error)
                 if error.native_error() == Some(mochi_user_syscall::NativeError::NotReady) => {}

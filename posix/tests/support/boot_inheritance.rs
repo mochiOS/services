@@ -93,7 +93,6 @@ thread_local! {
     static MOUNT_OWNER: RefCell<Option<task::Process>> = const { RefCell::new(None) };
 }
 
-static ENDPOINTS: std::sync::OnceLock<[u32; 5]> = std::sync::OnceLock::new();
 const PORTS: [u32; 5] = [43, 3, 26, 7, 90];
 const SEND: HandleRights = HandleRights::SEND;
 const RELAY: HandleRights = SEND.union(HandleRights::TRANSFER);
@@ -285,7 +284,6 @@ fn exercise(stage: Stage, fault: Fault) {
 }
 
 fn boot_inheritance() {
-    ENDPOINTS.set(PORTS).unwrap();
     filesystem_handoff();
     for stage in [
         Stage::Capability,

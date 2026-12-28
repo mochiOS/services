@@ -1,13 +1,12 @@
 extern crate alloc;
 mod boot_files;
-mod boot_media;
-mod media;
 mod bootstrap_plan;
 mod native_bootstrap;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use mochi_user_platform as platform;
+use mochios_boot_storage::BootStorage;
 use mochios_signature_protocol::{InstallProvenance, InstallRecordView};
 use sha2::{Digest, Sha256};
 
@@ -303,7 +302,10 @@ fn spawn_logger_service() -> Result<u64, mochi_user_syscall::SysError> {
     Ok(pid)
 }
 
-fn spawn_capability_service(bootstrap: u32) -> Result<u64, mochi_user_syscall::SysError> {
+fn spawn_capability_service(
+    bootstrap: u32,
+    storage: &BootStorage,
+) -> Result<u64, mochi_user_syscall::SysError> {
     let (identity, caps) =
         load_builtin_execution_security(CAPABILITY_PACKAGE_MANIFEST_PATH, CAPABILITY_SERVICE_PATH)?;
     platform::logln!(
@@ -319,29 +321,50 @@ fn spawn_capability_service(bootstrap: u32) -> Result<u64, mochi_user_syscall::S
         bootstrap,
         platform::handle::HANDLE_RIGHT_SEND
     ));
-    boot_media::append(&mut args);
+    storage.append(&mut args);
     let _devices = platform::plugkit::forward(&mut args, mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX);
     native_bootstrap::spawn(CAPABILITY_SERVICE_PATH, &identity, &caps, &args)
 }
 
 fn main() {
-    if boot_media::start().is_err() { platform::process::exit(1); }
+    if cfg!(feature = "system-only-test") {
+        let Ok(system) = mochios_boot_storage::start_system_only() else {
+            platform::process::exit(1);
+        };
+        if boot_files::mount(system)
+            .and_then(|_| boot_files::read(LOGGER_PACKAGE_MANIFEST_PATH))
+            .is_err()
+        {
+            platform::process::exit(1);
+        }
+        platform::logln!("core.service: System read verified");
+        loop { platform::thread::yield_now(); }
+    }
+
+    let Ok(storage) = BootStorage::start() else {
+        platform::process::exit(1);
+    };
+    if boot_files::mount(storage.system()).is_err() {
+        platform::process::exit(1);
+    }
     #[cfg(all(feature = "cext-acceptance", not(feature = "system-only-test")))]
     {
         use platform::domain::Connection;
-        let endpoint = platform::handle::inherited(mnu_abi::domain::DEVICE_BASE).unwrap();
-        let echo = Connection::connect(endpoint).unwrap();
-        boot_media::check_handoff();
+        let echo = platform::plugkit::inherited()
+            .find_map(|(_, endpoint)| {
+                let connection = Connection::connect(endpoint).ok()?;
+                let mut frame = [0; platform::plugkit::OFFER_BYTES];
+                let device = platform::plugkit::identify(&connection, &mut frame)?;
+                (device.protocol == "org.mochios.echo" && device.instance == 1 && device.major == 1)
+                    .then_some(connection)
+            })
+            .expect("missing echo transport");
+        storage.check_handoff();
         let mut payload = *b"transport";
         assert_eq!(echo.exchange(77, 42, &mut payload), Ok(42));
         assert_eq!(&payload, b"tropsnart");
         assert!(!boot_files::read(LOGGER_PACKAGE_MANIFEST_PATH).unwrap().is_empty());
         let _ = mochi_user_syscall::debug_output::write_all(2, b"CEXT block + echo PASS\n");
-    }
-    if cfg!(feature = "system-only-test") {
-        if boot_files::read(LOGGER_PACKAGE_MANIFEST_PATH).is_err() { platform::process::exit(1); }
-        platform::logln!("core.service: System read verified");
-        loop { platform::thread::yield_now(); }
     }
     let _logger_pid = match spawn_logger_service() {
         Ok(pid) => pid,
@@ -357,11 +380,11 @@ fn main() {
     #[cfg(feature = "performance-benchmark")]
     run_vfs_benchmark();
 
-    run();
+    run(&storage);
     platform::process::exit(0)
 }
 
-fn run() {
+fn run(storage: &BootStorage) {
     platform::logln!("core.service: start");
     let endpoint = match platform::ipc::create_handle() {
         Ok(endpoint) => endpoint,
@@ -373,7 +396,7 @@ fn run() {
             platform::process::exit(1);
         }
     };
-    let capability_pid = match spawn_capability_service(endpoint) {
+    let capability_pid = match spawn_capability_service(endpoint, storage) {
         Ok(pid) => {
             platform::logln!("core.service: capability.service spawned pid={}", pid);
             pid
