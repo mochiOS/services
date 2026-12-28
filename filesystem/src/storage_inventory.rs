@@ -271,6 +271,44 @@ fn outside(disk: &Item, start: u64, count: u64) -> Item {
         mount: String::new(),
     }
 }
+// These devices have no block session. Keep them out of the reservation
+// table and never infer unallocated space from an unread partition map.
+#[cfg(target_os = "mochios")]
+fn auxiliary_disks(items: &mut Vec<Item>) -> Result<(), i32> {
+    for index in 0..=16 {
+        let response = mochi_user_platform::storage::control(mnu_abi::StorageControlRequest {
+            operation: mnu_abi::STORAGE_CONTROL_LIST_AUXILIARY,
+            device_id: 0,
+            arguments: [index, 0, 0, 0],
+            reserved0: 0,
+        }).map_err(|_| 5)?;
+        if response.status == mnu_abi::STORAGE_STATUS_END {
+            return Ok(());
+        }
+        let [capacity, sector, ro, reserved] = control_value(response)?.values;
+        if index == 16 || capacity == 0 || sector < 512 || !sector.is_power_of_two()
+            || sector > u64::from(u32::MAX) || capacity % sector != 0 || ro > 1 || reserved != 0
+        {
+            return Err(5);
+        }
+        let name = format!("Disk {}", index + 1);
+        items.push(Item {
+            kind: wire::DISK,
+            id: identity(wire::DISK, format!("auxiliary/{index}").as_bytes()),
+            parent: 0,
+            capacity,
+            used: 0,
+            flags: if ro == 1 { wire::ACCESS_KNOWN | wire::READ_ONLY } else { 0 },
+            start: 0,
+            sector_bytes: sector as u32,
+            name,
+            format: String::new(),
+            mount: String::new(),
+        });
+    }
+    Err(5)
+}
+
 #[cfg(target_os = "mochios")]
 fn mounted_disk(disk_id: u32) -> Result<(Vec<Item>, BTreeMap<Backing, u64>), i32> {
     let table = crate::partition::inspect(&mut crate::platform_storage::MochiDisk::new(disk_id))
@@ -457,6 +495,9 @@ impl FilesystemService {
             });
         #[cfg(not(target_os = "mochios"))]
         let (mut items, partitions, mut warning, observed) = physical(|_, _, _| Err(95));
+        // Never merge separate device namespaces without a stable hardware identity.
+        #[cfg(target_os = "mochios")]
+        let legacy_inventory = items.is_empty();
         // The active legacy block session can reject mDriver inspection. The
         // owner may still read the validated GPT of disks it already mounted.
         // No guessed device IDs or probes of arbitrary raw disks are used.
@@ -478,6 +519,13 @@ impl FilesystemService {
                     }
                 }
                 partitions.extend(parents);
+            }
+        }
+        // Keep the mounted system disk first when opening Disk Utility.
+        #[cfg(target_os = "mochios")]
+        if legacy_inventory {
+            if let Err(error) = auxiliary_disks(&mut items) {
+                warning = error as u32;
             }
         }
         for (volume, mount) in self.storage_inventory.mounts.iter().enumerate() {
