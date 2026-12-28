@@ -7,6 +7,7 @@ use mochi_user_platform::capability::{
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use viewkit::event::EventContext;
 use viewkit::prelude::*;
 use zeroize::Zeroizing;
 
@@ -55,7 +56,8 @@ pub struct Presentation {
     language: LoginLanguage,
     expanded: State<bool>,
     edit_account: State<bool>,
-    advance_to_password: Rc<Cell<bool>>,
+    pending_focus: Rc<Cell<Option<viewkit::accessibility::AccessibilityIdentity>>>,
+    has_account: State<bool>,
     details: ScrollState,
     bytes: Vec<u8>,
     username: TextFieldInteractionState,
@@ -83,7 +85,8 @@ impl Presentation {
             admin,
             expanded: State::new(false),
             edit_account: State::new(false),
-            advance_to_password: Rc::new(Cell::new(false)),
+            pending_focus: Rc::new(Cell::new(None)),
+            has_account: State::new(!username.value().trim().is_empty()),
             details: ScrollState::new(),
             bytes: bytes.to_vec(),
             username,
@@ -91,15 +94,21 @@ impl Presentation {
         })
     }
 
+    pub fn editing_account(&self) -> Option<String> {
+        self.username.is_focused().then(|| self.username.value())
+    }
+
     // ViewKit dispatches Enter to siblings too. Move focus only after all
     // fields have handled the event so one key cannot also submit credentials.
-    pub fn finish_event(&self) -> bool {
-        if !self.advance_to_password.replace(false) {
-            return false;
+    pub fn finish_event(&self, previous: Option<String>, context: &mut EventContext<'_>) {
+        if previous.is_some_and(|name| name != self.username.value()) {
+            self.password.clear();
+            self.has_account.set_if_changed(!self.username.value().trim().is_empty());
+            context.request_redraw();
         }
-        self.username.set_focused(false);
-        self.password.set_focused(true);
-        true
+        if let Some(identity) = self.pending_focus.take() {
+            context.request_keyboard_focus_after_layout(identity);
+        }
     }
 
     pub fn admin_title(&self) -> Option<&'static str> {
@@ -125,7 +134,7 @@ impl Presentation {
         let question = question::decode(&self.bytes).unwrap();
         let offer = question.offer;
         if let Some(admin) = question.administrator {
-            let has_account = !self.username.value().trim().is_empty();
+            let has_account = self.has_account.clone();
             let username = self.username.clone();
             let password = self.password.clone();
             let submit = Rc::new(move || {
@@ -162,7 +171,8 @@ impl Presentation {
                 .expect("decoded administrator presentation");
             let lang = self.language;
             let account = self.username.clone();
-            let advance = Rc::clone(&self.advance_to_password);
+            let focus = Rc::clone(&self.pending_focus);
+            let password_id = self.password.identity();
             let icon: Box<dyn View> = match &model.requester {
                 Some(app) => {
                     Box::new(Image::new(app.image.clone()).content_mode(ImageContentMode::Fit))
@@ -231,12 +241,16 @@ impl Presentation {
                         TextField::with_interaction(self.username.clone())
                             .size(TextFieldSize::Large)
                             .on_submit(move || {
-                                advance.set(!account.value().trim().is_empty());
+                                if !account.value().trim().is_empty() {
+                                    focus.set(Some(password_id));
+                                }
                             })
                             .width(376.0),
                     );
             } else {
                 let edit = self.edit_account.clone();
+                let ready = has_account.clone();
+                let password = self.password.clone();
                 fields = fields.child(
                     HStack::new()
                         .gap(StackGap::Small)
@@ -244,7 +258,14 @@ impl Presentation {
                         .child(
                             Button::new(lang.text("Other account", "別のアカウントを使う"))
                                 .style(ButtonStyle::Ghost)
-                                .on_click(move || edit.set(true)),
+                                .on_click(move || {
+                                    password.clear();
+                                    password.set_focused(false);
+                                    account.clear();
+                                    ready.set(false);
+                                    focus.set(Some(account.identity()));
+                                    edit.set(true);
+                                }),
                         ),
                 );
             }
@@ -268,7 +289,7 @@ impl Presentation {
                 )
                 .child(
                     Button::new(model.action)
-                        .enabled(has_account)
+                        .enabled(has_account.get())
                         .style(if model.destructive {
                             ButtonStyle::Danger
                         } else {
