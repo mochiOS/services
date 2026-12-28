@@ -96,7 +96,15 @@ fn until(master: &mut std::fs::File, expected: &str) -> String {
             Err(error) => panic!("PTY read: {error}; {:?}", String::from_utf8_lossy(&text)),
         }
     }
-    String::from_utf8_lossy(&text).into_owned()
+    // Titles are OSC 2 messages, not text. Keep line assertions exact even
+    // when the foreground job prints before the shell changes the title.
+    let mut visible = String::from_utf8_lossy(&text).into_owned();
+    while let Some(start) = visible.find("\x1b]2;") {
+        let end = visible[start..].find("\x1b\\").expect("unterminated title");
+        assert!(!visible[start..start + end].contains(['\r', '\n']));
+        visible.replace_range(start..start + end + 2, "");
+    }
+    visible
 }
 #[test]
 fn real_pty_children_receive_input_signals_pipeline_and_stop_resume_without_shell_theft() {
@@ -119,6 +127,8 @@ fn real_pty_children_receive_input_signals_pipeline_and_stop_resume_without_shel
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "helper_entry", "--nocapture"])
             .env("MOCHIOS_PTY_HOST_311", "1")
+            .env("TERM", "xterm-256color")
+            .env("MSH_PARENT", "inherited")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
@@ -146,6 +156,13 @@ fn real_pty_children_receive_input_signals_pipeline_and_stop_resume_without_shel
         .unwrap();
     let output = until(&mut master, "msh311$ ");
     assert!(output.contains("\r\npipeline311\r\n"), "{output}");
+    master.write_all(b"export MSH_SDK='local tools'\n").unwrap();
+    until(&mut master, "msh311$ ");
+    master.write_all(b"unset MSH_PARENT\n").unwrap();
+    until(&mut master, "msh311$ ");
+    master.write_all(b"/bin/sh -c 'echo \"$MSH_SDK:$MSH_PARENT\"' | /bin/cat\n").unwrap();
+    let output = until(&mut master, "msh311$ ");
+    assert!(output.contains("\r\nlocal tools:\r\n"), "{output}");
     master
         .write_all(b"/bin/sh -c 'kill -STOP $$; echo RESUMED311'\n")
         .unwrap();
