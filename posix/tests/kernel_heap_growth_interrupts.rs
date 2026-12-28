@@ -5,7 +5,7 @@
 mod probe;
 
 #[test]
-fn heap_growth_defers_local_timer_until_all_mapping_locks_are_released() {
+fn heap_operations_defer_local_timer_until_all_locks_are_released() {
     let source = include_str!("../../../core/src/mem/allocator.rs");
     let mut program = String::from(
         r#"
@@ -80,16 +80,42 @@ mod mem{
     }
 }
 enum CounterMetric{FrameFrees}
-enum GaugeMetric{FramesInUse,FramesQuarantined}
+enum GaugeMetric{FramesInUse,FramesQuarantined,HeapReservedBytes}
 mod performance{
     pub fn increment(_:crate::CounterMetric,_:u64){}
     pub fn gauge_subtract(_:crate::GaugeMetric,_:u64){}
     pub fn gauge_add(_:crate::GaugeMetric,_:u64){}
 }
-struct HardenedKernelHeap{growth:Lock<()>,committed_bytes:AtomicUsize,inner:Lock<Inner>}
+use std::{alloc::{GlobalAlloc, Layout},ptr};
+use arch::interrupts::without_interrupts;
+struct HardenedKernelHeap{
+    growth:Lock<()>,committed_bytes:AtomicUsize,inner:Lock<Inner>,
+    slabs:Lock<reuse::Slabs<16>>,
+}
+unsafe impl GlobalAlloc for Lock<Inner> {
+    unsafe fn alloc(&self, layout:Layout)->*mut u8{
+        assert_eq!(LOCKS.get(),0);
+        let _guard=self.lock();
+        if MODE.get()==1 {ptr::null_mut()} else {HEAP_START as *mut u8}
+    }
+    unsafe fn dealloc(&self,ptr:*mut u8,_:Layout){
+        assert_eq!(LOCKS.get(),0);
+        let _guard=self.lock();
+        assert_eq!(ptr as usize,HEAP_START);
+    }
+}
+"#,
+    );
+    program.push_str(probe::between(source, "const SLAB_LAYOUT:", "const _: ()"));
+    program.push_str("mod reuse {\n");
+    program.push_str(include_str!("../../../core/src/mem/allocator/reuse.rs"));
+    program.push_str("}\n");
+    program.push_str(r#"
 impl HardenedKernelHeap{
 "#,
     );
+    program.push_str(probe::between(source, "    unsafe fn allocate_raw(", "    unsafe fn allocate_with_growth("));
+    program.push_str(probe::between(source, "    unsafe fn allocate_slot(", "    fn release_block("));
     let growth = probe::between(
         source,
         "    fn grow(&self,",
@@ -110,7 +136,23 @@ fn main(){
         unsafe{*mem::paging::PAGE_TABLE.0.get()=if mode==2{None}else{Some(Mapper)};}
         unsafe{*mem::frame::FRAMES.0.get()=if mode==3{None}else{Some(Frames)};}
         let committed=if mode==1{HEAP_SIZE}else{0};
-        let heap=HardenedKernelHeap{growth:Lock::new(()),committed_bytes:AtomicUsize::new(committed),inner:Lock::new(Inner)};
+        let heap=HardenedKernelHeap{growth:Lock::new(()),committed_bytes:AtomicUsize::new(committed),inner:Lock::new(Inner),slabs:Lock::new(reuse::Slabs::new())};
+        for size in [64,8192] {
+            let layout=Layout::from_size_align(size,16).unwrap();
+            let raw=unsafe{heap.allocate_raw(layout)};
+            assert_eq!(IRQ.get(),enabled);
+            assert_eq!(raw.is_null(),mode==1);
+            if !raw.is_null() {
+                if size==64 {
+                    let next=unsafe{heap.allocate_raw(layout)};
+                    assert_ne!(raw,next);
+                    unsafe{heap.release_raw(next,layout)};
+                }
+                unsafe{heap.release_raw(raw,layout)};
+            }
+            assert_eq!(IRQ.get(),enabled);
+            assert_eq!(LOCKS.get(),0);
+        }
         let requested=if mode==7{3*4096+1}else{1};
         assert_eq!(heap.grow(requested),mode==0||mode==7);
         assert_eq!(IRQ.get(),enabled,"restore the caller's original interrupt state");
