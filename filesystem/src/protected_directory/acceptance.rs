@@ -2,6 +2,10 @@
 
 use super::{Change, Device, NonZeroU64, Outcome, Request};
 
+// EA01 の拒否理由を区別する。形式不正や期限切れを認可拒否として数えない。
+const DENIED: u8 = 1;
+const RESOURCE_LIMIT: u8 = 8;
+
 pub(crate) fn check(device: &Device) -> bool {
     // 最初の通常読み取りで IPM が署名された ext4 の範囲を照合する。
     let mut sector = [0; mochi_user_platform::block::SECTOR];
@@ -15,7 +19,7 @@ pub(crate) fn check(device: &Device) -> bool {
     };
 
     let Some(other) = prepare(1, Change::Create, "b") else { return false };
-    if !matches!(other.submit(device), Outcome::Rejected(_)) {
+    if other.submit(device) != Outcome::Rejected(DENIED) {
         return false;
     }
 
@@ -30,5 +34,5 @@ pub(crate) fn check(device: &Device) -> bool {
     }
 
     let Some(reuse) = prepare(4, Change::Create, "a") else { return false };
-    matches!(reuse.submit(device), Outcome::Rejected(_))
+    reuse.submit(device) == Outcome::Rejected(RESOURCE_LIMIT)
 }
