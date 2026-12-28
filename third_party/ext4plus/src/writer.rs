@@ -57,6 +57,11 @@ pub trait Ext4Write {
     /// Write bytes from `src`, starting at `start_byte`.
     fn write(&self, start_byte: u64, src: &[u8]) -> Result<(), BoxedError>;
 
+    /// Whether a permanent I/O failure has disabled writes for this mount.
+    fn writes_disabled(&self) -> bool {
+        false
+    }
+
     /// Complete previous writes in this backend's durability domain.
     fn flush(&self) -> Result<(), BoxedError> {
         Err(Box::new(FlushUnsupported))
@@ -91,6 +96,11 @@ pub trait Ext4Write: Send + Sync {
 pub trait Ext4Write: Send + Sync {
     /// Write bytes from `src`, starting at `start_byte`.
     fn write(&self, start_byte: u64, src: &[u8]) -> Result<(), BoxedError>;
+
+    /// Whether a permanent I/O failure has disabled writes for this mount.
+    fn writes_disabled(&self) -> bool {
+        false
+    }
 
     /// Complete previous writes in this backend's durability domain.
     fn flush(&self) -> Result<(), BoxedError> {
@@ -189,6 +199,9 @@ impl<T> Ext4Write for alloc::rc::Rc<T>
 where
     T: Ext4Write,
 {
+    fn writes_disabled(&self) -> bool {
+        (**self).writes_disabled()
+    }
     fn flush(&self) -> Result<(), BoxedError> {
         (**self).flush()
     }
@@ -220,6 +233,9 @@ impl<T> Ext4Write for alloc::sync::Arc<T>
 where
     T: Ext4Write,
 {
+    fn writes_disabled(&self) -> bool {
+        (**self).writes_disabled()
+    }
     fn flush(&self) -> Result<(), BoxedError> {
         (**self).flush()
     }

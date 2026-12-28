@@ -263,7 +263,7 @@ impl Ext4 {
         }
         let inner = PtrPrimitive::get_mut(&mut fs.0).unwrap();
         if let Some(writer) = inner.writer.take() {
-            if writer.flush().is_ok() {
+            if !writer.writes_disabled() && writer.flush().is_ok() {
                 inner.writer = Some(Box::new(mounted_writer::MountedWriter::new(
                     writer, &inner.superblock,
                 )));
@@ -380,8 +380,8 @@ impl Ext4 {
     }
 
     /// Complete prior filesystem writes through the selected storage writer.
-    /// A read-only mount owns no pending writes. A writable backend without a
-    /// real durability barrier returns an error rather than claiming success.
+    /// A mount opened read-only owns no pending writes. A failed writer stays
+    /// attached so flush continues to report the durability failure.
     #[maybe_async::maybe_async]
     pub async fn flush(&self) -> Result<(), Ext4Error> {
         match self.0.writer.as_ref() {
@@ -390,16 +390,19 @@ impl Ext4 {
         }
     }
 
-    /// Whether this loaded filesystem has no writable backend, including
-    /// filesystems forced read-only by incompatible on-disk features.
+    /// Whether mutations are currently forbidden, including after I/O failure.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        self.0.writer.is_none()
+        self.read_only_reason().is_some()
     }
 
-    /// Why writes were disabled at mount time.
+    /// Why this mount no longer accepts writes.
     #[must_use]
     pub fn read_only_reason(&self) -> Option<ReadOnlyReason> {
+        #[cfg(feature = "sync")]
+        if self.0.writer.as_ref().is_some_and(|writer| writer.writes_disabled()) {
+            return Some(ReadOnlyReason::SyncUnavailable);
+        }
         self.0.read_only_reason
     }
 
@@ -423,7 +426,7 @@ impl Ext4 {
     }
 
     pub(crate) fn begin_transaction(&self) -> Result<Transaction, Ext4Error> {
-        if self.0.writer.is_none() {
+        if self.is_read_only() {
             return Err(Ext4Error::Readonly);
         }
 

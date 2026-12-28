@@ -4730,6 +4730,17 @@ fn volume_access_tracks_durable_checkpoints() {
         }
     }
 
+    struct WriteFault;
+    impl Ext4Write for WriteFault {
+        fn write(&self, _: u64, _: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+            Err(io::Error::other("write failed").into())
+        }
+
+        fn flush(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
     let fixture = Fixture::new();
     for block_size in [1024, 4096] {
         let path = fixture.0.join("checkpoint");
@@ -4747,6 +4758,49 @@ fn volume_access_tracks_durable_checkpoints() {
         assert!(mount.is_read_only());
         check_mount_reason(mount, mochios_filesystem_protocol::storage_inventory::ReadOnlyReason::SyncUnavailable);
         assert!(*unsupported.0.lock().unwrap() == initial);
+
+        let image = Image(Arc::new(Mutex::new(initial.clone())));
+        let volume = Ext4::mount_exclusive(Box::new(image), Box::new(WriteFault)).unwrap();
+        use mochios_filesystem_protocol::storage_inventory as wire;
+        use mnu_abi::provider;
+        let mut service = FilesystemService::new(volume.clone());
+        service.record_storage_mount("/", volume.clone(), 0, 2048, 16384).unwrap();
+        let directory = protocol::OPEN_AT_READ | protocol::OPEN_AT_DIRECTORY;
+        let handle = open(&mut service, b"/", directory, PathAnchors::default());
+        let header = provider::RequestHeader {
+            opcode: provider::OP_QUERY,
+            object_id: handle.open_id,
+            argument: 0,
+            basis: wire::GET,
+            length: wire::RECORD_LEN as u32,
+            data_length: 16,
+        };
+        let page = wire::Request { generation: 0, index: 0 }.encode();
+        let (_, bytes) = service.storage_inventory_request(header, &page, 0).unwrap();
+        let before = wire::Record::decode(&bytes).unwrap();
+        assert_eq!(before.flags & wire::READ_ONLY, 0);
+        let mut root = Dir::open_inode(&volume, volume.read_root_inode().unwrap()).unwrap();
+        let result = volume.symlink(
+            &mut root,
+            DirEntryName::try_from("link").unwrap(),
+            Target::try_from(&b"/target"[..]).unwrap(),
+            0, 0, std::time::Duration::ZERO,
+        );
+        assert!(matches!(result, Err(ext4plus::error::Ext4Error::Io(_))));
+        assert!(volume.is_read_only());
+        assert!(volume.flush().is_err());
+        // Keep the same service and open handle across the inventory cache lifetime.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let (_, bytes) = service.storage_inventory_request(header, &page, 0).unwrap();
+        let after = wire::Record::decode(&bytes).unwrap();
+        assert_eq!(before.id, after.id);
+        assert!(after.generation > before.generation);
+        assert_ne!(after.flags & wire::READ_ONLY, 0);
+        let query = provider::RequestHeader { basis: wire::READ_ONLY_REASON, length: 1, ..header };
+        let reason = |generation| wire::ReasonRequest { generation, volume: before.id }.encode();
+        assert_eq!(service.storage_inventory_request(query, &reason(before.generation), 0), Err(11));
+        let (_, bytes) = service.storage_inventory_request(query, &reason(after.generation), 0).unwrap();
+        assert_eq!(wire::ReadOnlyReason::decode(bytes[0]), Some(wire::ReadOnlyReason::SyncUnavailable));
 
         for fail in 0..=3 {
             let image = Image(Arc::new(Mutex::new(initial.clone())));
@@ -4766,7 +4820,19 @@ fn volume_access_tracks_durable_checkpoints() {
             );
             assert_eq!(link.is_ok(), fail != 0);
             assert_eq!(volume.flush().is_ok(), fail == 3);
+            assert_eq!(volume.is_read_only(), fail < 3, "checkpoint {fail}");
             if fail < 3 {
+                let before = image.0.lock().unwrap().clone();
+                check_mount_reason(volume.clone(),
+                    mochios_filesystem_protocol::storage_inventory::ReadOnlyReason::SyncUnavailable);
+                let retry = volume.symlink(
+                    &mut root,
+                    DirEntryName::try_from("retry").unwrap(),
+                    Target::try_from(&b"/target"[..]).unwrap(),
+                    0, 0, std::time::Duration::ZERO,
+                );
+                assert!(matches!(retry, Err(ext4plus::error::Ext4Error::Readonly)));
+                assert!(*image.0.lock().unwrap() == before);
                 // The device now accepts all requests. This mount must not.
                 assert!(volume.flush().is_err(), "retried failed checkpoint {fail}");
             }

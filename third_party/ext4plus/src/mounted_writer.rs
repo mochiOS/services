@@ -39,9 +39,14 @@ impl MountedWriter {
 }
 
 impl Ext4Write for MountedWriter {
+    fn writes_disabled(&self) -> bool {
+        self.state.lock().failed || self.device.writes_disabled()
+    }
+
     fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), BoxedError> {
         let mut state = self.state.lock();
-        if state.failed {
+        if state.failed || self.device.writes_disabled() {
+            state.failed = true;
             return Err("ext4 mount needs offline checking".into());
         }
         if bytes.is_empty() {
@@ -75,7 +80,8 @@ impl Ext4Write for MountedWriter {
 
     fn flush(&self) -> Result<(), BoxedError> {
         let mut state = self.state.lock();
-        if state.failed {
+        if state.failed || self.device.writes_disabled() {
+            state.failed = true;
             return Err("ext4 mount needs offline checking".into());
         }
         // A failed barrier can mean lost writes, even if a retry succeeds.
