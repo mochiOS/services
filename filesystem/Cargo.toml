@@ -12,6 +12,7 @@ extent-acceptance = ["directory-acceptance"]
 content-acceptance = ["extent-acceptance"]
 authority-acceptance = ["content-acceptance"]
 generation-acceptance = ["content-acceptance"]
+replay-acceptance = ["generation-acceptance"]
 
 [dependencies]
 mnu-abi = { git = "https://github.com/mochiOS/mnu", package = "mnu-abi" }

@@ -40,7 +40,7 @@ pub(crate) fn check(device: &Device) -> bool {
         }
 
         // 現在の受付世代のまま、ファイルの参照だけを別世代にする。
-        let wrong = if cfg!(feature = "authority-acceptance") {
+        let wrong = if cfg!(any(feature = "authority-acceptance", feature = "replay-acceptance")) {
             super::Request::bind(directory.epoch, 1, other_generation(file), 8)
         } else {
             super::Request::bind(directory.epoch, 1, file, 9)
@@ -71,6 +71,14 @@ pub(crate) fn check(device: &Device) -> bool {
 }
 
 fn other_generation(file: FileRef) -> FileRef {
+    // 前回の世代を取得できない場合は異なる値を作らず、試験を失敗させる。
+    #[cfg(feature = "replay-acceptance")]
+    let generation = option_env!("MOCHIOS_TEST_PRIOR_FILE_GENERATION")
+        .and_then(|value| value.parse::<NonZeroU64>().ok())
+        .filter(|value| value.get() != file.generation)
+        .expect("distinct prior file generation required")
+        .get();
+    #[cfg(not(feature = "replay-acceptance"))]
     let generation = if file.generation == 1 { 2 } else { 1 };
     FileRef { generation, ..file }
 }
