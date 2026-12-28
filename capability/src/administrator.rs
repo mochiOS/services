@@ -637,38 +637,56 @@ fn perform_account(bytes: &[u8]) -> Result<(), SysError> {
     account_call(bytes)
 }
 fn create_home(user: &mochios_user_database::UserRecord) -> Result<(), SysError> {
-    use std::{
-        fs,
-        os::unix::fs::{MetadataExt, PermissionsExt, chown},
-    };
-    let parent = fs::symlink_metadata("/home").map_err(io)?;
-    if !parent.is_dir() || parent.uid() != 0 || parent.mode() & 0o022 != 0 {
-        return Err(denied());
-    }
-    let libraries = fs::symlink_metadata("/libraries/users").map_err(io)?;
-    if !libraries.is_dir() || libraries.uid() != 0 || libraries.mode() & 0o022 != 0 {
-        return Err(denied());
-    }
-    let library = format!("/libraries/users/{}", user.name);
-    fs::create_dir(&library).map_err(io)?;
-    fs::set_permissions(&library, fs::Permissions::from_mode(0o700)).map_err(io)?;
-    chown(&library, Some(user.uid), Some(user.gid)).map_err(io)?;
-    fs::create_dir(&user.home).map_err(io)?;
-    fs::set_permissions(&user.home, fs::Permissions::from_mode(0o700)).map_err(io)?;
-    for name in [
-        "Desktop",
-        "Documents",
-        "Downloads",
-        "Movies",
-        "Music",
-        "Pictures",
-    ] {
-        let path = format!("{}/{name}", user.home);
-        fs::create_dir(&path).map_err(io)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(io)?;
-        chown(&path, Some(user.uid), Some(user.gid)).map_err(io)?;
-    }
-    chown(&user.home, Some(user.uid), Some(user.gid)).map_err(io)
+    use mochios_posix_client::{ClientError, OpenAtBase};
+    use mochios_posix_protocol as posix;
+
+    // Use the broker's registered POSIX session, just as for private app data.
+    // Only directories created exclusively by this request may change owner.
+    crate::persistent_grant::with_client(|client| {
+        let flags = posix::OPEN_READ | posix::OPEN_DIRECTORY | posix::OPEN_NOFOLLOW;
+        let root = client.open_at(OpenAtBase::ProcessRoot, flags, 0, "/")?;
+        let _root = Reference(root.handle);
+        let parent = |base, name: &str| {
+            let dir = client.open_at(
+                OpenAtBase::Directory(base), flags | posix::OPEN_BENEATH, 0, name,
+            )?;
+            let owner = Reference(dir.handle);
+            let metadata = client.fstat(dir)?;
+            if metadata.uid != 0 || metadata.mode & 0o170022 != 0o040000 {
+                return Err(ClientError::Remote(-13));
+            }
+            Ok((dir, owner))
+        };
+        let (homes, _homes) = parent(root, "home")?;
+        let (libraries, _libraries) = parent(root, "libraries")?;
+        let (users, _users) = parent(libraries, "users")?;
+        let create = |base, name: &str| {
+            client.mkdir_at(OpenAtBase::Directory(base), 0o700, name)?;
+            let dir = client.open_at(
+                OpenAtBase::Directory(base),
+                flags | posix::OPEN_BENEATH | posix::OPEN_WRITE | posix::OPEN_DIRECTORY_AUTHORITY,
+                0,
+                name,
+            )?;
+            let owner = Reference(dir.handle);
+            client.fchmod(dir, 0o700)?;
+            Ok::<_, ClientError<SysError>>((dir, owner))
+        };
+        let publish = |dir| {
+            client.fchown(dir, user.uid, user.gid)?;
+            client.fsync(dir)
+        };
+        let (library, _library) = create(users, &user.name)?;
+        publish(library)?;
+        client.fsync(users)?;
+        let (home, _home) = create(homes, &user.name)?;
+        for name in ["Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures"] {
+            let (child, _child) = create(home, name)?;
+            publish(child)?;
+        }
+        publish(home)?;
+        client.fsync(homes)
+    })
 }
 
 impl crate::execution_approval::Administration for Request {
