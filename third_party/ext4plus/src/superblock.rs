@@ -161,6 +161,13 @@ impl Superblock {
         let num_data_blocks = blocks_count
             .checked_sub(u64::from(s_first_data_block))
             .ok_or(CorruptKind::FirstDataBlock(s_first_data_block))?;
+        let bitmap_bits = block_size.to_u32() * 8;
+        if num_data_blocks == 0 || !(1..=bitmap_bits).contains(&s_blocks_per_group) {
+            return Err(CorruptKind::GroupGeometry.into());
+        }
+        if s_inodes_per_group > bitmap_bits {
+            return Err(CorruptKind::InodesPerBlockGroup.into());
+        }
         // Use div_ceil to round up in case `num_data_blocks` isn't an
         // even multiple of `s_blocks_per_group`. (Consider for example
         // `num_data_blocks = 3` and `s_blocks_per_group = 4`; that is
@@ -176,7 +183,9 @@ impl Superblock {
 
         let block_group_descriptor_size =
             if incompatible_features.contains(IncompatibleFeatures::IS_64BIT) {
-                assert_eq!(s_desc_size, 64);
+                if s_desc_size != 64 {
+                    return Err(CorruptKind::GroupGeometry.into());
+                }
                 s_desc_size
             } else {
                 32
@@ -427,6 +436,33 @@ impl Superblock {
     /// The filesystem uuid.
     pub fn uuid(&self) -> Uuid {
         self.uuid
+    }
+
+    /// Primary or backup superblock, descriptor table and reserved growth space.
+    pub(crate) fn group_header_blocks(&self, group: u32) -> u64 {
+        const SPARSE_SUPER2: u32 = 0x200;
+        let has_backup = if group == 0 {
+            true
+        } else if self.compatible_features().bits() & SPARSE_SUPER2 != 0 {
+            [0x24c, 0x250].iter().any(|&off| read_u32le(&self.data, off) == group)
+        } else if self.read_only_compatible_features()
+            .contains(ReadOnlyCompatibleFeatures::SPARSE_SUPERBLOCKS)
+        {
+            [3, 5, 7].into_iter().any(|base| {
+                let mut n = group;
+                while n % base == 0 {
+                    n /= base;
+                }
+                n == 1
+            })
+        } else {
+            true
+        };
+        if !has_backup {
+            return 0;
+        }
+        let bytes = u64::from(self.num_block_groups()) * u64::from(self.block_group_descriptor_size());
+        1 + bytes.div_ceil(self.block_size().to_u64()) + u64::from(read_u16le(&self.data, 0xce))
     }
 
     pub(crate) fn blocks_per_group(&self) -> NonZeroU32 {

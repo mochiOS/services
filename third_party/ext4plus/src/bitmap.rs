@@ -196,6 +196,45 @@ impl BitmapHandle {
         self.calc_checksum_from_block(ext4, block_group_index, &dst)
     }
 
+    /// Check only initialized bitmaps. With lazy initialization the bytes on
+    /// disk have no meaning until the corresponding descriptor flag is cleared.
+    #[cfg(feature = "sync")]
+    fn consistent(&self, fs: &Ext4, group: u32, slots: u32) -> Result<bool, Ext4Error> {
+        use crate::block_group::TruncatedChecksum;
+        let desc = fs.get_block_group_descriptor(group);
+        let (free, expected) = if self.is_inode_bitmap {
+            (desc.free_inodes_count(), desc.inode_bitmap_checksum())
+        } else {
+            (desc.free_blocks_count(), desc.block_bitmap_checksum())
+        };
+        if free > slots || (self.is_inode_bitmap && desc.unused_inodes_count() > slots) {
+            return Ok(false);
+        }
+        let checksums = fs.has_metadata_checksums();
+        if checksums && !desc.bitmap_initialized(self.is_inode_bitmap) {
+            return Ok(group != 0 && (!self.is_inode_bitmap || free == slots));
+        }
+        let mut data = vec![0; fs.0.superblock.block_size().to_usize()];
+        fs.read_from_block(self.block, 0, &mut data)?;
+        if checksums {
+            let actual = self.calc_checksum_from_block(fs, group, &data)?;
+            let matches = match expected {
+                TruncatedChecksum::Truncated(value) => actual & 0xffff == u32::from(value),
+                TruncatedChecksum::Full(value) => actual == value,
+            };
+            if !matches {
+                return Ok(false);
+            }
+        }
+        // Do not count padding in the final (possibly partial) group.
+        let bytes = usize_from_u32(slots / 8);
+        let mut used: u32 = data[..bytes].iter().map(|b| b.count_ones()).sum();
+        if slots % 8 != 0 {
+            used += (data[bytes] & ((1 << (slots % 8)) - 1)).count_ones();
+        }
+        Ok(slots - used == free)
+    }
+
     fn calc_checksum_from_block(
         &self,
         ext4: &Ext4,
@@ -206,11 +245,9 @@ impl BitmapHandle {
             Checksum::with_seed(ext4.0.superblock.checksum_seed());
 
         let bytes_to_hash = if self.is_inode_bitmap {
-            let inodes_per_group =
-                ext4.0.superblock.inodes_per_block_group().get();
-            (usize_from_u32(inodes_per_group).checked_add(7).unwrap()) / 8
+            usize_from_u32(ext4.0.superblock.inodes_per_block_group().get().div_ceil(8))
         } else {
-            ext4.0.superblock.block_size().to_usize()
+            usize_from_u32(ext4.0.superblock.blocks_per_group().get().div_ceil(8))
         };
 
         checksum.update(&block[..bytes_to_hash]);
@@ -237,5 +274,112 @@ mod tests {
         // Ensure true
         let query = bitmap.query(first.unwrap(), &fs).await;
         assert!(query.unwrap());
+    }
+}
+
+#[cfg(feature = "sync")]
+impl Ext4 {
+    pub(crate) fn allocation_consistent(&self) -> Result<bool, Ext4Error> {
+        let sb = &self.0.superblock;
+        let inodes = sb.inodes_per_block_group().get();
+        if u64::from(inodes) * u64::from(sb.num_block_groups()) != u64::from(sb.inodes_count()) {
+            return Ok(false);
+        }
+        let mut free_blocks = 0u64;
+        let mut free_inodes = 0u64;
+        for group in 0..sb.num_block_groups() {
+            let blocks = self.blocks_in_group(group);
+            if !self.get_block_bitmap_handle(group).consistent(self, group, blocks)?
+                || !self.get_inode_bitmap_handle(group).consistent(self, group, inodes)?
+            {
+                return Ok(false);
+            }
+            let desc = self.get_block_group_descriptor(group);
+            free_blocks += u64::from(desc.free_blocks_count());
+            free_inodes += u64::from(desc.free_inodes_count());
+        }
+        Ok(free_blocks == sb.free_blocks_count() && free_inodes == u64::from(sb.free_inodes_count()))
+    }
+}
+
+impl Ext4 {
+    /// A lazy group's on-disk bytes may contain arbitrary old data. Recreate
+    /// the allocation map from geometry, including metadata of other FLEX_BG
+    /// groups located here, before allowing the first allocation.
+    fn initial_bitmap(&self, group: u32, inode: bool) -> Result<alloc::vec::Vec<u8>, Ext4Error> {
+        use crate::error::CorruptKind;
+        let sb = &self.0.superblock;
+        let desc = self.get_block_group_descriptor(group);
+        let mut data = vec![0u8; sb.block_size().to_usize()];
+        let (slots, free) = if inode {
+            (sb.inodes_per_block_group().get(), desc.free_inodes_count())
+        } else {
+            let slots = self.blocks_in_group(group);
+            let start = u64::from(sb.first_data_block())
+                + u64::from(group) * u64::from(sb.blocks_per_group().get());
+            let end = start + u64::from(slots);
+            let mut reserve = |first: u64, len: u64| {
+                for block in first.max(start)..first.saturating_add(len).min(end) {
+                    let bit = (block - start) as usize;
+                    data[bit / 8] |= 1 << (bit % 8);
+                }
+            };
+            reserve(start, sb.group_header_blocks(group));
+            let table = (u64::from(sb.inodes_per_block_group().get()) * u64::from(sb.inode_size()))
+                .div_ceil(sb.block_size().to_u64());
+            for bg in &self.0.block_group_descriptors {
+                reserve(bg.block_bitmap_block(), 1);
+                reserve(bg.inode_bitmap_block(), 1);
+                reserve(bg.inode_table_first_block(), table);
+            }
+            (slots, desc.free_blocks_count())
+        };
+        for bit in usize_from_u32(slots)..data.len() * 8 {
+            data[bit / 8] |= 1 << (bit % 8);
+        }
+        if group == 0 || data.iter().map(|b| b.count_zeros()).sum::<u32>() != free {
+            return Err(CorruptKind::BlockGroupDescriptor(group).into());
+        }
+        Ok(data)
+    }
+
+    #[maybe_async::maybe_async]
+    pub(crate) async fn initialize_bitmap(&self, group: u32, inode: bool) -> Result<(), Ext4Error> {
+        let desc = self.get_block_group_descriptor(group);
+        if !self.has_metadata_checksums() || desc.bitmap_initialized(inode) {
+            return Ok(());
+        }
+        let data = self.initial_bitmap(group, inode)?;
+        let handle = if inode {
+            self.get_inode_bitmap_handle(group)
+        } else {
+            self.get_block_bitmap_handle(group)
+        };
+        let checksum = handle.calc_checksum_from_block(self, group, &data)?;
+        let mut tx = self.begin_transaction()?;
+        tx.write_to_block(handle.block, 0, &data).await?;
+        let previous = if inode {
+            let old = desc.inode_bitmap_checksum();
+            desc.set_inode_bitmap_checksum(checksum);
+            old
+        } else {
+            let old = desc.block_bitmap_checksum();
+            desc.set_block_bitmap_checksum(checksum);
+            old
+        };
+        desc.set_bitmap_initialized(inode, true);
+        let result = match desc.write_in_transaction(self, &mut tx).await {
+            Ok(()) => tx.commit().await,
+            Err(err) => Err(err),
+        };
+        if result.is_err() {
+            desc.set_bitmap_initialized(inode, false);
+            if inode {
+                Self::restore_inode_bitmap_checksum(desc, previous);
+            } else {
+                Self::restore_block_bitmap_checksum(desc, previous);
+            }
+        }
+        result
     }
 }

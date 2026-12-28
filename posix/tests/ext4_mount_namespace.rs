@@ -4829,3 +4829,121 @@ fn check_mount_reason(
     assert_eq!(count, 1);
     assert_eq!(wire::ReadOnlyReason::decode(reason[0]), Some(expected));
 }
+
+#[test]
+fn volume_access_checks_allocation_before_writing() {
+    use mochios_filesystem_protocol::storage_inventory::ReadOnlyReason;
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("allocation");
+    for (block_size, features) in [
+        (1024usize, "^has_journal"),
+        (4096, "^has_journal,^64bit"),
+        (4096, "^has_journal,^metadata_csum"),
+    ] {
+        let output = Command::new("mke2fs")
+            .args(["-q", "-t", "ext4", "-F", "-O", features, "-b"])
+            .arg(block_size.to_string()).arg(&path).arg("16384k")
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let initial = fs::read(&path).unwrap();
+        let descriptor = if block_size == 1024 { 2048 } else { block_size };
+        if features.ends_with("^metadata_csum") {
+            for (offset, value) in [(0x20, 0u32), (0x20, 32769), (0x28, 32769)] {
+                let mut malformed = initial.clone();
+                malformed[1024 + offset..1028 + offset].copy_from_slice(&value.to_le_bytes());
+                let image = Image(Arc::new(Mutex::new(malformed)));
+                assert!(Ext4::mount_exclusive(Box::new(image.clone()), Box::new(image)).is_err());
+            }
+            let mut mismatch = initial.clone();
+            mismatch[1024 + 12] ^= 1;
+            let image = Image(Arc::new(Mutex::new(mismatch)));
+            let mount = Ext4::mount_exclusive(Box::new(image.clone()), Box::new(image)).unwrap();
+            check_mount_reason(mount, ReadOnlyReason::Errors);
+        }
+        for field in [0, 4] {
+            let offset = descriptor + field;
+            let bitmap = u32::from_le_bytes(initial[offset..offset + 4].try_into().unwrap());
+            let mut bytes = initial.clone();
+            let start = bitmap as usize * block_size;
+            if features.ends_with("^metadata_csum") {
+                bytes[start + 32] ^= 1;
+            } else {
+                // Preserve the free count so only checksum validation catches the change.
+                let map = &mut bytes[start..start + block_size];
+                let bit = (0..block_size * 8).find(|i| map[i / 8] & (1 << (i % 8)) == 0).unwrap();
+                assert_eq!(map[0] & 1, 1);
+                map[0] ^= 1;
+                map[bit / 8] ^= 1 << (bit % 8);
+            }
+            let image = Image(Arc::new(Mutex::new(bytes.clone())));
+            let mount = Ext4::mount_exclusive(
+                Box::new(image.clone()), Box::new(image.clone()),
+            ).unwrap();
+            assert!(mount.is_read_only());
+            use ext4plus::{DirEntryName, dir::Dir, path::PathBuf as Target};
+            let mut root = Dir::open_inode(&mount, mount.read_root_inode().unwrap()).unwrap();
+            let result = mount.symlink(
+                &mut root, DirEntryName::try_from("link").unwrap(),
+                Target::try_from(&b"/target"[..]).unwrap(), 0, 0, std::time::Duration::ZERO,
+            );
+            assert!(matches!(result, Err(ext4plus::error::Ext4Error::Readonly)));
+            check_mount_reason(mount, ReadOnlyReason::Errors);
+            assert!(*image.0.lock().unwrap() == bytes);
+        }
+        let image = Image(Arc::new(Mutex::new(initial)));
+        let mount = Ext4::mount_exclusive(Box::new(image.clone()), Box::new(image)).unwrap();
+        // The intact volume reaches the durability probe.
+        check_mount_reason(mount, ReadOnlyReason::SyncUnavailable);
+    }
+}
+
+#[test]
+fn volume_access_materializes_lazy_groups_on_demand() {
+    use ext4plus::{DirEntryName, dir::Dir, path::PathBuf as Target};
+    let fixture = Fixture::new();
+    let path = fixture.0.join("lazy");
+    let tree = fixture.0.join("files");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("data"), []).unwrap();
+    let output = Command::new("mke2fs")
+        .args(["-q", "-t", "ext4", "-F", "-O", "^has_journal", "-b", "1024",
+            "-g", "1024", "-N", "128", "-d"])
+        .arg(&tree).arg(&path).arg("8192k").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut bytes = fs::read(&path).unwrap();
+    let second = 2048 + 64;
+    assert_eq!(bytes[second + 18] & 3, 3);
+    // Undefined contents must never guide allocation.
+    for field in [0, 4] {
+        let offset = second + field;
+        let block = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        bytes[block * 1024..(block + 1) * 1024].fill(0xff);
+    }
+    let image = Image(Arc::new(Mutex::new(bytes)));
+    let volume = Ext4::load_with_writer(Box::new(image.clone()), Some(Box::new(image.clone()))).unwrap();
+    let mut root = Dir::open_inode(&volume, volume.read_root_inode().unwrap()).unwrap();
+    for i in 0..12 {
+        let name = format!("link{i}");
+        volume.symlink(
+            &mut root, DirEntryName::try_from(name.as_str()).unwrap(),
+            Target::try_from(&b"/data"[..]).unwrap(), 0, 0, std::time::Duration::ZERO,
+        ).unwrap();
+    }
+    let mut file = volume.open("/data").unwrap();
+    let payload = vec![0x5a; 1024 * 1024];
+    let mut pos = 0;
+    while pos < payload.len() {
+        let written = file.write_bytes(&payload[pos..]).unwrap();
+        assert!(written > 0);
+        pos += written;
+    }
+    let bytes = image.0.lock().unwrap();
+    assert_eq!(bytes[second + 18] & 3, 0);
+    fs::write(&path, bytes.as_slice()).unwrap();
+    drop(bytes);
+    let output = Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mount = Ext4::mount_exclusive(Box::new(image.clone()), Box::new(image)).unwrap();
+    check_mount_reason(mount, mochios_filesystem_protocol::storage_inventory::ReadOnlyReason::SyncUnavailable);
+}

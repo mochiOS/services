@@ -334,6 +334,25 @@ impl BlockGroupDescriptor {
         self.inode_table_first_block.load(Ordering::Relaxed)
     }
 
+    fn uninit_mask(inode: bool) -> u16 {
+        const INODE_UNINIT: u16 = 1;
+        const BLOCK_UNINIT: u16 = 2;
+        if inode { INODE_UNINIT } else { BLOCK_UNINIT }
+    }
+
+    pub(crate) fn bitmap_initialized(&self, inode: bool) -> bool {
+        self.flags.load(Ordering::Relaxed) & Self::uninit_mask(inode) == 0
+    }
+
+    pub(crate) fn set_bitmap_initialized(&self, inode: bool, initialized: bool) {
+        let mask = Self::uninit_mask(inode);
+        if initialized {
+            self.flags.fetch_and(!mask, Ordering::Relaxed);
+        } else {
+            self.flags.fetch_or(mask, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn free_blocks_count(&self) -> u32 {
         self.free_blocks_count.load(Ordering::Relaxed)
     }

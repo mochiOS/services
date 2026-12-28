@@ -237,7 +237,10 @@ pub(crate) enum CorruptKind {
     /// The number of block groups does not fit in a [`u32`].
     TooManyBlockGroups,
 
-    /// The number of inodes per block group is zero.
+    /// Invalid block group geometry.
+    GroupGeometry,
+
+    /// The number of inodes per block group is invalid.
     InodesPerBlockGroup,
 
     /// The inode size exceeds the block size.
@@ -457,8 +460,9 @@ impl Display for CorruptKind {
             }
             Self::InvalidBlockSize => write!(f, "invalid block size"),
             Self::TooManyBlockGroups => write!(f, "too many block groups"),
+            Self::GroupGeometry => write!(f, "invalid block group geometry"),
             Self::InodesPerBlockGroup => {
-                write!(f, "inodes per block group is zero")
+                write!(f, "invalid inodes per block group")
             }
             Self::InodeSize => write!(f, "inode size is invalid"),
             Self::JournalInode => write!(f, "invalid journal inode"),
