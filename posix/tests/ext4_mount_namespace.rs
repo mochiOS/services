@@ -4610,52 +4610,78 @@ fn mounted_directory_rename_updates_virtual_parents_and_rejects_cross_volume_and
 mod volume_status;
 
 #[test]
-fn volume_access_respects_the_read_only_feature_even_with_a_writer() {
+fn volume_access_requires_a_clean_filesystem_even_with_a_writer() {
+    let fixture = Fixture::new();
+    // Keep the host's default feature set and let debugfs recompute checksums.
+    for (name, state, orphan, extra_features) in [
+        ("clean", 1u16, 0u32, 0u32),
+        ("readonly", 1, 0, 0x1000),
+        ("unclean", 0, 0, 0),
+        ("errors", 2, 0, 0),
+        ("clean-with-errors", 3, 0, 0),
+        ("orphan-recovery", 5, 0, 0),
+        ("unknown-state", 0x8001, 0, 0),
+        ("orphan-list", 1, 12, 0),
+        ("orphan-file", 1, 0, 0x10000),
+    ] {
+        let path = fixture.0.join(name);
+        let run = |command: &mut Command| {
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{name}: {command:?}: {output:?}");
+        };
+        run(Command::new("mke2fs")
+            .args(["-q", "-t", "ext4", "-F", "-O", "^has_journal"])
+            .arg(&path).arg("8192"));
+        let original = fs::read(&path).unwrap();
+        let features = u32::from_le_bytes(original[1124..1128].try_into().unwrap()) | extra_features;
+        for (field, value) in [
+            ("state", u32::from(state)),
+            ("last_orphan", orphan),
+            ("feature_ro_compat", features),
+        ] {
+            run(Command::new("debugfs")
+                .args(["-w", "-R", &format!("set_super_value {field} {value}")]).arg(&path));
+        }
+        let before = fs::read(&path).unwrap();
+        assert_eq!(&before[1082..1084], &state.to_le_bytes());
+        assert_eq!(&before[1256..1260], &orphan.to_le_bytes());
+        assert_eq!(&before[1124..1128], &features.to_le_bytes());
+        check_volume_access(before, name != "clean", name);
+
+        if name == "unclean" {
+            // Only the disposable, unmounted fixture is checked and repaired.
+            let repair = Command::new("e2fsck").arg("-fp").arg(&path).output().unwrap();
+            // Status 1 means errors were corrected. Require a clean second pass.
+            assert!(matches!(repair.status.code(), Some(0 | 1)), "{repair:?}");
+            run(Command::new("e2fsck").arg("-fn").arg(&path));
+            let checked = fs::read(&path).unwrap();
+            assert_eq!(&checked[1082..1084], &1u16.to_le_bytes());
+            check_volume_access(checked, false, "checked");
+        }
+    }
+}
+
+fn check_volume_access(before: Vec<u8>, read_only: bool, label: &str) {
     use ext4plus::{DirEntryName, dir::Dir, path::PathBuf as Target};
     use std::time::Duration;
 
-    let fixture = Fixture::new();
-    for (label, read_only) in [("data", false), ("readonly", true)] {
-        let path = fixture.0.join(label);
-        let made = Command::new("mke2fs")
-            .args(["-q", "-t", "ext4", "-F", "-O", "^has_journal"])
-            .arg(&path)
-            .arg("8192")
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-        // Preserve the feature set chosen by mke2fs and let debugfs update
-        // the superblock checksum when setting EXT4_FEATURE_RO_COMPAT_READONLY.
-        let flags = |data: &[u8]| u32::from_le_bytes(data[1124..1128].try_into().unwrap());
-        if read_only {
-            let bits = flags(&fs::read(&path).unwrap()) | 0x1000;
-            let output = Command::new("debugfs")
-                .args(["-w", "-R", &format!("set_super_value feature_ro_compat {bits}")])
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        }
-        let before = fs::read(path).unwrap();
-        assert_eq!(flags(&before) & 0x1000 != 0, read_only);
-        let image = Image(Arc::new(Mutex::new(before.clone())));
-        let volume =
-            Ext4::load_with_writer(Box::new(image.clone()), Some(Box::new(image.clone()))).unwrap();
-        let mut root = Dir::open_inode(&volume, volume.read_root_inode().unwrap()).unwrap();
-        let result = volume.symlink(
-            &mut root,
-            DirEntryName::try_from("link").unwrap(),
-            Target::try_from(&b"/target"[..]).unwrap(),
-            0,
-            0,
-            Duration::ZERO,
-        );
-        if read_only {
-            assert!(matches!(result, Err(ext4plus::error::Ext4Error::Readonly)));
-        } else {
-            result.unwrap();
-        }
-        assert_eq!(volume.is_read_only(), read_only);
-        assert_eq!(*image.0.lock().unwrap() == before, read_only);
+    let image = Image(Arc::new(Mutex::new(before.clone())));
+    let volume =
+        Ext4::load_with_writer(Box::new(image.clone()), Some(Box::new(image.clone()))).unwrap();
+    let mut root = Dir::open_inode(&volume, volume.read_root_inode().unwrap()).unwrap();
+    let result = volume.symlink(
+        &mut root,
+        DirEntryName::try_from("link").unwrap(),
+        Target::try_from(&b"/target"[..]).unwrap(),
+        0,
+        0,
+        Duration::ZERO,
+    );
+    if read_only {
+        assert!(matches!(result, Err(ext4plus::error::Ext4Error::Readonly)), "{label}");
+    } else {
+        result.unwrap();
     }
+    assert_eq!(volume.is_read_only(), read_only);
+    assert_eq!(*image.0.lock().unwrap() == before, read_only);
 }

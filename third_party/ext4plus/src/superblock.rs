@@ -261,8 +261,15 @@ impl Superblock {
     }
 
     pub(crate) fn read_only(&self) -> bool {
-        self.incompatible_features()
-            .contains(IncompatibleFeatures::RECOVERY)
+        // This driver does not repair metadata or complete orphan cleanup.
+        // Require exactly EXT4_VALID_FS: the valid bit may coexist with
+        // EXT4_ERROR_FS, and unknown state bits are not safe to ignore.
+        const EXT4_VALID_FS: u16 = 1;
+        let state = read_u16le(&self.data, 0x3a);
+        let last_orphan = read_u32le(&self.data, 0xe8);
+        state != EXT4_VALID_FS
+            || last_orphan != 0
+            || self.incompatible_features().contains(IncompatibleFeatures::RECOVERY)
             || !check_read_only_compat_features(
                 self.read_only_compatible_features().bits(),
             )
@@ -537,6 +544,7 @@ fn check_read_only_compat_features(s_feature_ro_compat: u32) -> bool {
     }
     let disallowed_features = ReadOnlyCompatibleFeatures::BTREE_DIR
         | ReadOnlyCompatibleFeatures::READ_ONLY
+        | ReadOnlyCompatibleFeatures::ORPHAN_PRESENT
         | ReadOnlyCompatibleFeatures::GROUP_DESCRIPTOR_CHECKSUMS
         | ReadOnlyCompatibleFeatures::QUOTA
         | ReadOnlyCompatibleFeatures::PROJECT_QUOTAS
