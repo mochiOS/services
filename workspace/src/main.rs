@@ -1418,7 +1418,15 @@ impl WorkspaceService {
         let mut payload = [0; protocol::FILE_PANEL_FINISH_PREFIX_LEN + 192];
         let finish = protocol::FilePanelFinish { token, status: 1, error: &text };
         if let Ok(n) = protocol::encode_file_panel_finish(finish, &mut payload) {
-            self.reply(sender, protocol::OP_FILE_PANEL_OPERATION_ERROR, request_id, &payload[..n]);
+            // Keep the original message for older pickers. New pickers use the
+            // positive errno in the operation-error header to localize the failure.
+            let mut reply = [0; protocol::HEADER_LEN + protocol::FILE_PANEL_FINISH_PREFIX_LEN + 192];
+            if let Ok(length) = protocol::encode(
+                protocol::OP_FILE_PANEL_OPERATION_ERROR, request_id,
+                u32::try_from(status).unwrap_or_default(), &payload[..n], &mut reply,
+            ) {
+                let _ = platform::ipc::reply(sender, &reply[..length]);
+            }
         } else {
             self.reply_status(sender, request_id, -(status as i32), 0);
         }
