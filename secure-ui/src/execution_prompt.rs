@@ -5,6 +5,7 @@ use mochi_user_platform::capability::{
     administrator,
     consent::{Choice, Correlation, prompt, question},
 };
+use std::cell::Cell;
 use std::rc::Rc;
 use viewkit::prelude::*;
 use zeroize::Zeroizing;
@@ -54,6 +55,7 @@ pub struct Presentation {
     language: LoginLanguage,
     expanded: State<bool>,
     edit_account: State<bool>,
+    advance_to_password: Rc<Cell<bool>>,
     details: ScrollState,
     bytes: Vec<u8>,
     username: TextFieldInteractionState,
@@ -81,11 +83,23 @@ impl Presentation {
             admin,
             expanded: State::new(false),
             edit_account: State::new(false),
+            advance_to_password: Rc::new(Cell::new(false)),
             details: ScrollState::new(),
             bytes: bytes.to_vec(),
             username,
             password,
         })
+    }
+
+    // ViewKit dispatches Enter to siblings too. Move focus only after all
+    // fields have handled the event so one key cannot also submit credentials.
+    pub fn finish_event(&self) -> bool {
+        if !self.advance_to_password.replace(false) {
+            return false;
+        }
+        self.username.set_focused(false);
+        self.password.set_focused(true);
+        true
     }
 
     pub fn admin_title(&self) -> Option<&'static str> {
@@ -111,10 +125,16 @@ impl Presentation {
         let question = question::decode(&self.bytes).unwrap();
         let offer = question.offer;
         if let Some(admin) = question.administrator {
+            let has_account = !self.username.value().trim().is_empty();
             let username = self.username.clone();
             let password = self.password.clone();
             let submit = Rc::new(move || {
                 let name = username.value();
+                if name.trim().is_empty() {
+                    password.set_focused(false);
+                    username.set_focused(true);
+                    return;
+                }
                 // Borrow the field without clearing until arming/physical input
                 // synchronization has succeeded; EAGAIN does not lose typing.
                 let value = Zeroizing::new(password.value());
@@ -142,7 +162,7 @@ impl Presentation {
                 .expect("decoded administrator presentation");
             let lang = self.language;
             let account = self.username.clone();
-            let password = self.password.clone();
+            let advance = Rc::clone(&self.advance_to_password);
             let icon: Box<dyn View> = match &model.requester {
                 Some(app) => {
                     Box::new(Image::new(app.image.clone()).content_mode(ImageContentMode::Fit))
@@ -211,8 +231,7 @@ impl Presentation {
                         TextField::with_interaction(self.username.clone())
                             .size(TextFieldSize::Large)
                             .on_submit(move || {
-                                account.set_focused(false);
-                                password.set_focused(true);
+                                advance.set(!account.value().trim().is_empty());
                             })
                             .width(376.0),
                     );
@@ -249,6 +268,7 @@ impl Presentation {
                 )
                 .child(
                     Button::new(model.action)
+                        .enabled(has_account)
                         .style(if model.destructive {
                             ButtonStyle::Danger
                         } else {

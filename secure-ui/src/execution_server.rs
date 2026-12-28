@@ -297,6 +297,10 @@ impl View for ProtectedContent {
         event: &viewkit::event::ViewEvent,
         context: &mut viewkit::event::EventContext<'_>,
     ) -> viewkit::event::EventResult {
-        self.inner.handle_event(bounds, event, context)
+        let result = self.inner.handle_event(bounds, event, context);
+        if self.question.presentation.finish_event() {
+            context.request_redraw_in(bounds);
+        }
+        result
     }
 }

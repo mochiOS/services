@@ -436,6 +436,9 @@ fn username(peer: &Peer) -> String {
         .and_then(|length| {
             mochios_user_protocol::public_account::decode_record(&bytes[..length]).ok()
         })
+        // An elevated requester identifies the command, not the person at
+        // the keyboard. Ask explicitly rather than preselecting root.
+        .filter(|account| account.uid != 0)
         .map(|account| account.name.to_string())
         .unwrap_or_default()
 }
