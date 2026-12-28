@@ -72,6 +72,8 @@ fn only_the_complete_matching_receipt_commits() {
 
     receipt[32..35].copy_from_slice(&[0, 2, 1]);
     assert_eq!(request.outcome(&receipt), Outcome::Rejected(1));
+    receipt[32..35].copy_from_slice(&[2, 2, 6]);
+    assert_eq!(request.outcome(&receipt), Outcome::Failed(6));
     receipt[32..35].copy_from_slice(&[3, 0, 7]);
     assert_eq!(request.outcome(&receipt), Outcome::Unknown);
     assert_eq!(request.outcome(&reply(&[0x83, 1, 0, 0xf6])), Outcome::Unknown);

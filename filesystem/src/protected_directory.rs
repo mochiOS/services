@@ -23,6 +23,8 @@ pub enum Outcome {
     Created(FileRef),
     Committed,
     Rejected(u8),
+    // 発行後の失敗では、媒体に変更が残っている可能性がある。
+    Failed(u8),
     Unknown,
 }
 
@@ -284,6 +286,7 @@ impl Request {
             Some([2, 1, 0, value @ ..]) if self.creates_file => {
                 FileRef::decode(value, self.epoch).map_or(Outcome::Unknown, Outcome::Created)
             }
+            Some([2, 2, reason @ 1..=12, 0xf6]) => Outcome::Failed(*reason),
             Some([0, 2, reason @ 1..=12, 0xf6]) => Outcome::Rejected(*reason),
             _ => Outcome::Unknown,
         }

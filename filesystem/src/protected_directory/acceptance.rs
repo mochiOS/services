@@ -4,6 +4,7 @@ use super::{Change, Device, Directory, FileRef, NonZeroU64, Outcome};
 
 // EA01 の拒否理由を区別する。形式不正や期限切れを認可拒否として数えない。
 const DENIED: u8 = 1;
+const DEVICE_FAILURE: u8 = 6;
 const RESOURCE_LIMIT: u8 = 8;
 
 pub(crate) fn check(device: &Device) -> bool {
@@ -121,7 +122,12 @@ fn content(directory: &Directory<'_>, file: FileRef) -> bool {
         && directory.write_once(file, NonZeroU64::new(4).unwrap(), &[0; 256]) == Outcome::Unknown
         && write(5) == denied
         && wrong.exchange_content(directory.device, None) == (denied, None)
-        && read(7) == Ok(data)
-        && read(7) == Err(Outcome::Unknown)
+        && if cfg!(feature = "stop-acceptance") {
+            // 内容の照合後に停止。初回も再送も本文なしの確定した失敗を要求する。
+            let failed = Err(Outcome::Failed(DEVICE_FAILURE));
+            read(7) == failed && read(7) == failed
+        } else {
+            read(7) == Ok(data) && read(7) == Err(Outcome::Unknown)
+        }
         && read(8) == Err(denied)
 }
