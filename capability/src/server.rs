@@ -1154,6 +1154,9 @@ pub(crate) fn serve_capability_requests(mut state: CapabilityServiceState, recei
             let result =
                 crate::object_image::prepare(sender, slice, &attached).and_then(|source| {
                     let reservation = execution_requests.reserve_image(sender, source.length())?;
+                    if source.authorize_installed(&state)? {
+                        return Ok(false);
+                    }
                     let captured = source.captured(&state)?;
                     let mut authority = crate::execution_frontend::native::Native {
                         trusted: &state.trusted_images,

@@ -395,6 +395,42 @@ fn install_code(
 }
 
 #[test]
+fn large_installed_image_measures_short_reads_and_checks_the_entire_extent() {
+    let mut code = fixture::unsigned();
+    code.resize(512 * 1024 + 7, 42);
+    let digest = Sha256::digest(&code).into();
+    for failure in 0..4 {
+        let mut state = empty_state();
+        let (_, mut attached) = setup(code.clone());
+        install_code(&mut state, "org.mochios.fixture", "/system/bin/fixture", &code,
+            "application", &["process.spawn"]);
+        attached.handles[0].rights = handle::HANDLE_RIGHT_READ;
+        STATE.with_borrow_mut(|s| {
+            s.part_limit = 100003;
+            match failure {
+                1 => *s.bytes.last_mut().unwrap() ^= 1,
+                2 => s.grow = true,
+                3 => s.bad_count = true,
+                _ => (),
+            }
+        });
+        let mut request = [0; 300];
+        let n = mochios_capability_protocol::encode_authorize_exec_object_request(
+            "opaque:signed", &digest, &mut request,
+        ).unwrap();
+        let src = object_image::prepare(77, &request[..n], &attached).unwrap();
+        let result = src.authorize_installed(&state);
+        if failure == 0 {
+            assert!(result.unwrap());
+            STATE.with_borrow(|s| assert_eq!(s.issued.len(), 1));
+        } else {
+            assert!(result.is_err());
+            no_issue();
+        }
+    }
+}
+
+#[test]
 fn mismatched_object_digest_rejects_installed_code_before_manifest_lookup() {
     let code = fixture::unsigned();
     let (_, mut attached) = setup(code.clone());

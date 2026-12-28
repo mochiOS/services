@@ -26,7 +26,18 @@ impl<'a> Source<'a> {
         self,
         state: &crate::state::CapabilityServiceState,
     ) -> Result<(), SysError> {
+        if self.authorize_installed(state)? {
+            return Ok(());
+        }
         self.captured(state)?.authorize(&state.app_prompt_policy)
+    }
+    pub(crate) fn authorize_installed(
+        &self,
+        state: &crate::state::CapabilityServiceState,
+    ) -> Result<bool, SysError> {
+        crate::signed_image::authorize_installed(
+            state, self.handle, self.length, &self.digest, self.sender, self.key,
+        )
     }
     pub(crate) fn captured(
         self,

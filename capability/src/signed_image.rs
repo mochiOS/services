@@ -96,7 +96,65 @@ pub(crate) fn prepare<'a>(
     })
 }
 
+/// Only measure delegated RAM. The kernel still checks the exact digest of
+/// its own final snapshot before committing a replacement or spawn.
+pub(crate) fn authorize_installed(
+    state: &crate::state::CapabilityServiceState,
+    handle: u32,
+    length: u64,
+    expected: &[u8; 32],
+    sender: u64,
+    key: &str,
+) -> Result<bool, SysError> {
+    use sha2::{Digest, Sha256};
+    if length <= CHUNK as u64 {
+        return Ok(false);
+    }
+    let mut hash = Sha256::new();
+    read_chunks(handle, length, |part| {
+        hash.update(part);
+        Ok(())
+    })?;
+    let digest: [u8; 32] = hash.finalize().into();
+    if &digest != expected {
+        return Err(SysError::from_raw(EACCES as i64));
+    }
+    let Some(installed) = crate::installed_image::select(
+        &state.package_index,
+        &digest,
+        length,
+        crate::persistent_grant::read_file,
+    )? else {
+        return Ok(false);
+    };
+    let selection = crate::execution_approval::Selection::Installed(installed);
+    // The consent controller and standalone verifier require owned bytes.
+    // Fall back to a fresh capture with its own independent digest check.
+    if selection.needs_consent(&state.app_prompt_policy) {
+        return Ok(false);
+    }
+    selection.authorize(&state.app_prompt_policy, sender, key)?;
+    Ok(true)
+}
+
 pub(crate) fn capture(handle: u32, source_length: u64) -> Result<Vec<u8>, SysError> {
+    let mut snapshot = Vec::new();
+    read_chunks(handle, source_length, |part| {
+        if snapshot.is_empty() {
+            snapshot.try_reserve_exact(source_length as usize)
+                .map_err(|_| SysError::from(NativeError::ResourceUnavailable.into_raw()))?;
+        }
+        snapshot.extend_from_slice(part);
+        Ok(())
+    })?;
+    Ok(snapshot)
+}
+
+fn read_chunks(
+    handle: u32,
+    source_length: u64,
+    mut consume: impl FnMut(&[u8]) -> Result<(), SysError>,
+) -> Result<(), SysError> {
     let length = usize::try_from(source_length)
         .ok()
         .filter(|n| *n != 0 && *n <= MAX_IMAGE)
@@ -107,18 +165,19 @@ pub(crate) fn capture(handle: u32, source_length: u64) -> Result<Vec<u8>, SysErr
     if p::memory::object_length(handle as u64)? != source_length {
         return Err(SysError::from_raw(EINVAL as i64));
     }
-    let mut snapshot = Vec::new();
-    snapshot
-        .try_reserve_exact(length)
+    let mut chunk = Vec::new();
+    chunk
+        .try_reserve_exact(length.min(CHUNK))
         .map_err(|_| SysError::from(NativeError::ResourceUnavailable.into_raw()))?;
-    snapshot.resize(length, 0);
+    chunk.resize(length.min(CHUNK), 0);
     let mut offset = 0;
     while offset < length {
         let end = length.min(offset + CHUNK);
-        let count = p::handle::read_at(handle, &mut snapshot[offset..end], offset as u64)?;
+        let count = p::handle::read_at(handle, &mut chunk[..end - offset], offset as u64)?;
         if count == 0 || count > end - offset {
             return Err(SysError::from(NativeError::BackingFailure.into_raw()));
         }
+        consume(&chunk[..count])?;
         offset += count;
     }
     let mut extra = [0];
@@ -127,7 +186,7 @@ pub(crate) fn capture(handle: u32, source_length: u64) -> Result<Vec<u8>, SysErr
     {
         return Err(SysError::from(NativeError::BackingFailure.into_raw()));
     }
-    Ok(snapshot)
+    Ok(())
 }
 
 pub(crate) fn authorize_snapshot(

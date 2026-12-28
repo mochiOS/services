@@ -68,6 +68,13 @@ mod signed_image {
                 self.key, None, &self.source)
         }
     }
+    pub fn authorize_installed(
+        _: &crate::state::CapabilityServiceState, _: u32, length: u64,
+        _: &[u8; 32], _: u64, _: &str,
+    ) -> Result<bool, crate::SysError> {
+        assert!(length <= 256 * 1024);
+        Ok(false)
+    }
     pub fn select_object_snapshot(
         _: &crate::state::CapabilityServiceState,
         source: &[u8],

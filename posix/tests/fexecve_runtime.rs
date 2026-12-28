@@ -2202,7 +2202,7 @@ fn static_fixed_image_preserves_exact_bytes_in_a_private_readonly_snapshot() {
     let bytes = std::fs::read(output).unwrap();
     assert_eq!(u16::from_le_bytes(bytes[16..18].try_into().unwrap()), 2);
     let mut large = bytes.clone();
-    large.resize(2 * 1024 * 1024 + 31, 0x5a);
+    large.resize(5 * 1024 * 1024 + 31, 0x5a);
     reset(0);
     STATE.with_borrow_mut(|s| {
         s.bytes = large.clone();
@@ -2221,7 +2221,7 @@ fn static_fixed_image_preserves_exact_bytes_in_a_private_readonly_snapshot() {
         assert_eq!(s.bytes, large);
         assert_eq!(s.source_max_request, mnu_abi::provider::MAX_SHARED_READ_LEN);
         assert!(
-            s.source_reads < large.len().div_ceil(64 * 1024),
+            s.source_reads <= 2 + (large.len() - 1).div_ceil(mnu_abi::provider::MAX_SHARED_READ_LEN),
             "source reads={}",
             s.source_reads
         );
