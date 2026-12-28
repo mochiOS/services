@@ -1,6 +1,8 @@
 //! 専用領域の名前変更。通常の ext4 のパス解決やセクター操作には渡さない。
 
-use mochi_user_platform::block::{Device, DIRECTORY_FRAME_LIMIT, DIRECTORY_REPLY_LIMIT};
+use mochi_user_platform::block::{
+    Device, DIRECTORY_FRAME_LIMIT, DIRECTORY_REFERENCE_REPLY_LIMIT, DIRECTORY_REPLY_LIMIT,
+};
 use std::num::NonZeroU64;
 
 const HEADER: usize = 24;
@@ -18,9 +20,33 @@ pub enum Change {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
+    Created(FileRef),
     Committed,
     Rejected(u8),
     Unknown,
+}
+
+/// 作成時の起動世代を保持する。再接続しても新しい世代に読み替えない。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileRef {
+    id: u64,
+    generation: u64,
+}
+
+impl FileRef {
+    fn decode(bytes: &[u8], generation: u64) -> Option<Self> {
+        // 署名したファイル番号は正の 32 ビット整数。世代も含めて正準表現で照合する。
+        let id = match bytes {
+            [0x82, n @ 1..=23, ..] => u64::from(*n),
+            [0x82, 24, n, ..] => u64::from(*n),
+            [0x82, 25, a, b, ..] => u64::from(u16::from_be_bytes([*a, *b])),
+            [0x82, 26, a, b, c, d, ..] => u64::from(u32::from_be_bytes([*a, *b, *c, *d])),
+            _ => return None,
+        };
+        let mut encoded = Vec::with_capacity(15);
+        reference(&mut encoded, id, generation);
+        (encoded == bytes).then_some(Self { id, generation })
+    }
 }
 
 // EA01 で使う非負整数と UTF-8 文字列長は、表現できる最短の幅で記録する。
@@ -71,20 +97,20 @@ impl<'a> Directory<'a> {
     }
 
     /// 署名済みの専用ページ全体を一度だけ割り当てる。
-    pub fn bind_extent(&self, file: NonZeroU64, serial: NonZeroU64) -> Option<Pending<'a>> {
-        let request = Request::bind(self.epoch, serial.get(), file.get(), 8)?;
+    pub fn bind_extent(&self, file: FileRef, serial: NonZeroU64) -> Option<Pending<'a>> {
+        let request = Request::bind(self.epoch, serial.get(), file, 8)?;
         Some(Pending { device: self.device, request })
     }
 
-    pub fn write_once(&self, file: NonZeroU64, serial: NonZeroU64, data: &[u8; 256]) -> Outcome {
-        let Some(request) = Request::content(self.epoch, serial.get(), file.get(), true, WRITE) else {
+    pub fn write_once(&self, file: FileRef, serial: NonZeroU64, data: &[u8; 256]) -> Outcome {
+        let Some(request) = Request::content(self.epoch, serial.get(), file, true, WRITE) else {
             return Outcome::Unknown;
         };
         request.exchange_content(self.device, Some(data)).0
     }
 
-    pub fn read_once(&self, file: NonZeroU64, serial: NonZeroU64) -> Result<[u8; 256], Outcome> {
-        let request = Request::content(self.epoch, serial.get(), file.get(), false, READ).ok_or(Outcome::Unknown)?;
+    pub fn read_once(&self, file: FileRef, serial: NonZeroU64) -> Result<[u8; 256], Outcome> {
+        let request = Request::content(self.epoch, serial.get(), file, false, READ).ok_or(Outcome::Unknown)?;
         let (outcome, bytes) = request.exchange_content(self.device, None);
         bytes.ok_or(outcome)
     }
@@ -111,6 +137,7 @@ pub struct Request {
     epoch: u64,
     serial: u64,
     identity_end: usize,
+    creates_file: bool,
     frame: Vec<u8>,
 }
 
@@ -145,24 +172,26 @@ impl Request {
         if change == Change::Create {
             reference(&mut frame, SYSTEM, 1);
         }
-        Self::finish(frame, epoch, serial, identity_end)
+        let mut request = Self::finish(frame, epoch, serial, identity_end)?;
+        request.creates_file = change == Change::Create;
+        Some(request)
     }
 
-    fn bind(epoch: u64, serial: u64, file: u64, blocks: u64) -> Option<Self> {
+    fn bind(epoch: u64, serial: u64, file: FileRef, blocks: u64) -> Option<Self> {
         let (mut frame, identity_end) = Self::begin(13, epoch, serial, "::ea::core::file_bind_extent", 10, 1);
         frame.push(0x84);
-        reference(&mut frame, file, 1);
+        reference(&mut frame, file.id, file.generation);
         reference(&mut frame, 10, 2);
         number(&mut frame, 0, 0);
         number(&mut frame, 0, blocks);
         Self::finish(frame, epoch, serial, identity_end)
     }
 
-    fn content(epoch: u64, serial: u64, file: u64, write: bool, authority: u64) -> Option<Self> {
+    fn content(epoch: u64, serial: u64, file: FileRef, write: bool, authority: u64) -> Option<Self> {
         let operation = if write { "::ea::core::file_write" } else { "::ea::core::file_read" };
         let (mut frame, identity_end) = Self::begin(13, epoch, serial, operation, authority, 1);
         frame.push(0x84);
-        reference(&mut frame, file, 1);
+        reference(&mut frame, file.id, file.generation);
         number(&mut frame, 0, 0);
         number(&mut frame, 0, if write { 512 } else { 256 });
         reference(&mut frame, if write { 4 } else { RECIPIENT }, 1);
@@ -223,7 +252,7 @@ impl Request {
             return None;
         }
         frame[..HEADER].copy_from_slice(&header(1, size, serial));
-        Some(Self { epoch, serial, identity_end, frame })
+        Some(Self { epoch, serial, identity_end, creates_file: false, frame })
     }
 
     pub fn submit(&self, device: &Device) -> Outcome {
@@ -237,7 +266,8 @@ impl Request {
     }
 
     fn outcome(&self, reply: &[u8]) -> Outcome {
-        if !(HEADER..=DIRECTORY_REPLY_LIMIT).contains(&reply.len())
+        let limit = if self.creates_file { DIRECTORY_REFERENCE_REPLY_LIMIT } else { DIRECTORY_REPLY_LIMIT };
+        if !(HEADER..=limit).contains(&reply.len())
             || reply[..HEADER] != header(5, reply.len() - HEADER, self.serial)
         {
             return Outcome::Unknown;
@@ -251,6 +281,9 @@ impl Request {
         let identity = &self.frame[HEADER + 1..self.identity_end];
         match result.strip_prefix(identity) {
             Some([2, 1, 0, 0xf6]) => Outcome::Committed,
+            Some([2, 1, 0, value @ ..]) if self.creates_file => {
+                FileRef::decode(value, self.epoch).map_or(Outcome::Unknown, Outcome::Created)
+            }
             Some([0, 2, reason @ 1..=12, 0xf6]) => Outcome::Rejected(*reason),
             _ => Outcome::Unknown,
         }

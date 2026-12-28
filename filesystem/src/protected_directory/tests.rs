@@ -78,6 +78,40 @@ fn only_the_complete_matching_receipt_commits() {
 }
 
 #[test]
+fn only_creation_accepts_the_current_file_reference() {
+    let create = Request::encode(7, Change::Create, 3, "a", 1).unwrap();
+    let unlink = Request::encode(7, Change::Unlink, 3, "a", 1).unwrap();
+    let receipt = |value: &[u8]| {
+        let mut body = vec![0x83, 0, 1, 0x86, 0x82, 11, 7, 1, 2, 1, 0];
+        body.extend_from_slice(value);
+        reply(&body)
+    };
+
+    let valid = receipt(&[0x82, 20, 7]);
+    assert_eq!(create.outcome(&valid), Outcome::Created(FileRef { id: 20, generation: 7 }));
+    assert_eq!(unlink.outcome(&valid), Outcome::Unknown);
+    for value in [&[0x82, 20, 6][..], &[0x82, 0, 7], &[0x82, 24, 20, 7], &[0x82, 20, 7, 0]] {
+        assert_eq!(create.outcome(&receipt(value)), Outcome::Unknown);
+    }
+}
+
+#[test]
+fn file_reference_can_exceed_the_plain_reply_limit() {
+    let request = Request::encode(u64::MAX, Change::Create, 3, "a", u64::MAX).unwrap();
+    let mut body = vec![0x83, 0, 1, 0x86];
+    reference(&mut body, SCOPE, u64::MAX);
+    number(&mut body, 0, u64::MAX);
+    body.extend_from_slice(&[2, 1, 0]);
+    reference(&mut body, u64::from(u32::MAX), u64::MAX);
+
+    let mut frame = header(5, body.len(), u64::MAX).to_vec();
+    frame.extend_from_slice(&body);
+    assert!(frame.len() > DIRECTORY_REPLY_LIMIT && frame.len() <= request.frame.len());
+    let file = FileRef { id: u64::from(u32::MAX), generation: u64::MAX };
+    assert_eq!(request.outcome(&frame), Outcome::Created(file));
+}
+
+#[test]
 fn name_limits_count_utf8_bytes_and_preserve_the_epoch() {
     for invalid in ["", ".", "..", "a/b", "a\0b", &"名".repeat(86)] {
         assert!(Request::encode(1, Change::Create, 1, invalid, 1).is_none());
