@@ -38,7 +38,10 @@ pub(crate) fn check(device: &Device) -> bool {
         let Some(file) = NonZeroU64::new(20) else { return false };
         let Some(serial) = NonZeroU64::new(2) else { return false };
         let Some(bind) = directory.bind_extent(file, serial) else { return false };
-        return bind.submit() == Outcome::Committed && bind.submit() == Outcome::Committed;
+        if bind.submit() != Outcome::Committed || bind.submit() != Outcome::Committed {
+            return false;
+        }
+        return !cfg!(feature = "content-acceptance") || content(&directory, file);
     }
 
     let Some(unlink) = prepare(3, Change::Unlink, "a") else { return false };
@@ -48,4 +51,19 @@ pub(crate) fn check(device: &Device) -> bool {
 
     let Some(reuse) = prepare(4, Change::Create, "a") else { return false };
     reuse.submit() == Outcome::Rejected(RESOURCE_LIMIT)
+}
+
+fn content(directory: &Directory<'_>, file: NonZeroU64) -> bool {
+    let read = |serial| directory.read_once(file, NonZeroU64::new(serial).unwrap());
+    let data = std::array::from_fn(|i| i as u8);
+    let write = |serial| directory.write_once(file, NonZeroU64::new(serial).unwrap(), &data);
+    let denied = Outcome::Rejected(DENIED);
+    read(3) == Err(denied)
+        && write(4) == Outcome::Committed
+        && write(4) == Outcome::Committed
+        && directory.write_once(file, NonZeroU64::new(4).unwrap(), &[0; 256]) == Outcome::Unknown
+        && write(5) == denied
+        && read(6) == Ok(data)
+        && read(6) == Err(Outcome::Unknown)
+        && read(7) == Err(denied)
 }

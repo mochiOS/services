@@ -74,6 +74,19 @@ impl<'a> Directory<'a> {
         Some(Pending { device: self.device, request })
     }
 
+    pub fn write_once(&self, file: NonZeroU64, serial: NonZeroU64, data: &[u8; 256]) -> Outcome {
+        let Some(request) = Request::content(self.epoch, serial.get(), file.get(), true) else {
+            return Outcome::Unknown;
+        };
+        request.exchange_content(self.device, Some(data)).0
+    }
+
+    pub fn read_once(&self, file: NonZeroU64, serial: NonZeroU64) -> Result<[u8; 256], Outcome> {
+        let request = Request::content(self.epoch, serial.get(), file.get(), false).ok_or(Outcome::Unknown)?;
+        let (outcome, bytes) = request.exchange_content(self.device, None);
+        bytes.ok_or(outcome)
+    }
+
     pub fn prepare(&self, change: Change, name: &str, serial: NonZeroU64) -> Option<Pending<'a>> {
         let request = Request::encode(self.epoch, change, self.parent.get(), name, serial.get())?;
         Some(Pending { device: self.device, request })
@@ -141,6 +154,51 @@ impl Request {
         number(&mut frame, 0, 0);
         number(&mut frame, 0, blocks);
         Self::finish(frame, epoch, serial, identity_end)
+    }
+
+    fn content(epoch: u64, serial: u64, file: u64, write: bool) -> Option<Self> {
+        let (operation, authority) = if write {
+            ("::ea::core::file_write", 8)
+        } else {
+            ("::ea::core::file_read", 7)
+        };
+        let (mut frame, identity_end) = Self::begin(13, epoch, serial, operation, authority, 1);
+        frame.push(0x84);
+        reference(&mut frame, file, 1);
+        number(&mut frame, 0, 0);
+        number(&mut frame, 0, if write { 512 } else { 256 });
+        reference(&mut frame, if write { 4 } else { RECIPIENT }, 1);
+        Self::finish(frame, epoch, serial, identity_end)
+    }
+
+    fn exchange_content(&self, device: &Device, input: Option<&[u8; 256]>) -> (Outcome, Option<[u8; 256]>) {
+        let mut frame = [0; DIRECTORY_FRAME_LIMIT];
+        let end = 8 + self.frame.len();
+        if end > 256 {
+            return (Outcome::Unknown, None);
+        }
+        frame[..3].copy_from_slice(b"FIO");
+        frame[3] = if input.is_some() { 1 } else { 2 };
+        frame[4..8].copy_from_slice(&(self.frame.len() as u32).to_le_bytes());
+        frame[8..end].copy_from_slice(&self.frame);
+        if let Some(bytes) = input {
+            frame[256..].copy_from_slice(bytes);
+        }
+        let Ok(size) = device.submit_file(self.epoch, &mut frame) else {
+            return (Outcome::Unknown, None);
+        };
+        if size <= DIRECTORY_REPLY_LIMIT {
+            let result = self.outcome(&frame[..size]);
+            // 再送時の成功記録だけでは内容を取得できない。
+            if input.is_none() && result == Outcome::Committed {
+                return (Outcome::Unknown, None);
+            }
+            return (result, None);
+        }
+        if input.is_some() || size < HEADER + 256 || self.outcome(&frame[..size - 256]) != Outcome::Committed {
+            return (Outcome::Unknown, None);
+        }
+        (Outcome::Committed, frame[size - 256..size].try_into().ok())
     }
 
     fn begin(scope: u64, epoch: u64, serial: u64, operation: &str, authority: u64, generation: u64) -> (Vec<u8>, usize) {
