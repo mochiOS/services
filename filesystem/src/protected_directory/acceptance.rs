@@ -29,6 +29,18 @@ pub(crate) fn check(device: &Device) -> bool {
         return false;
     }
 
+    if cfg!(feature = "extent-acceptance") {
+        let Some(wrong) = super::Request::bind(directory.epoch, 1, 20, 9) else { return false };
+        if wrong.submit(device) != Outcome::Rejected(DENIED) {
+            return false;
+        }
+
+        let Some(file) = NonZeroU64::new(20) else { return false };
+        let Some(serial) = NonZeroU64::new(2) else { return false };
+        let Some(bind) = directory.bind_extent(file, serial) else { return false };
+        return bind.submit() == Outcome::Committed && bind.submit() == Outcome::Committed;
+    }
+
     let Some(unlink) = prepare(3, Change::Unlink, "a") else { return false };
     if unlink.submit() != Outcome::Committed {
         return false;

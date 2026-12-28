@@ -8,6 +8,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("mochios
 
 [features]
 directory-acceptance = []
+extent-acceptance = ["directory-acceptance"]
 
 [dependencies]
 mnu-abi = { git = "https://github.com/mochiOS/mnu", package = "mnu-abi" }

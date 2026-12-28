@@ -68,6 +68,12 @@ impl<'a> Directory<'a> {
         Some(Self { device, parent, epoch })
     }
 
+    /// 署名済みの専用ページ全体を一度だけ割り当てる。
+    pub fn bind_extent(&self, file: NonZeroU64, serial: NonZeroU64) -> Option<Pending<'a>> {
+        let request = Request::bind(self.epoch, serial.get(), file.get(), 8)?;
+        Some(Pending { device: self.device, request })
+    }
+
     pub fn prepare(&self, change: Change, name: &str, serial: NonZeroU64) -> Option<Pending<'a>> {
         let request = Request::encode(self.epoch, change, self.parent.get(), name, serial.get())?;
         Some(Pending { device: self.device, request })
@@ -117,26 +123,45 @@ impl Request {
             Change::Unlink => ("::ea::core::file_unlink", 9, 0x82),
         };
 
-        let mut frame = Vec::with_capacity(DIRECTORY_FRAME_LIMIT);
-        frame.resize(HEADER, 0);
-        frame.push(0x8a);
-        reference(&mut frame, SCOPE, epoch);
-        number(&mut frame, 0, serial);
-        let identity_end = frame.len();
-        frame.push(0);
-        text(&mut frame, operation);
-        frame.push(1);
-        reference(&mut frame, SYSTEM, 1);
-        reference(&mut frame, authority, epoch);
-        frame.push(0xf6);
-        reference(&mut frame, RECIPIENT, 1);
-
+        let (mut frame, identity_end) = Self::begin(SCOPE, epoch, serial, operation, authority, epoch);
         frame.push(arguments);
         reference(&mut frame, parent, epoch);
         text(&mut frame, name);
         if change == Change::Create {
             reference(&mut frame, SYSTEM, 1);
         }
+        Self::finish(frame, epoch, serial, identity_end)
+    }
+
+    fn bind(epoch: u64, serial: u64, file: u64, blocks: u64) -> Option<Self> {
+        let (mut frame, identity_end) = Self::begin(13, epoch, serial, "::ea::core::file_bind_extent", 10, 1);
+        frame.push(0x84);
+        reference(&mut frame, file, 1);
+        reference(&mut frame, 10, 2);
+        number(&mut frame, 0, 0);
+        number(&mut frame, 0, blocks);
+        Self::finish(frame, epoch, serial, identity_end)
+    }
+
+    fn begin(scope: u64, epoch: u64, serial: u64, operation: &str, authority: u64, generation: u64) -> (Vec<u8>, usize) {
+        let mut frame = Vec::with_capacity(DIRECTORY_FRAME_LIMIT);
+        frame.resize(HEADER, 0);
+        frame.push(0x8a);
+        reference(&mut frame, scope, epoch);
+        number(&mut frame, 0, serial);
+        let identity_end = frame.len();
+        frame.push(0);
+        text(&mut frame, operation);
+        frame.push(1);
+        reference(&mut frame, SYSTEM, 1);
+        reference(&mut frame, authority, generation);
+        frame.push(0xf6);
+        reference(&mut frame, RECIPIENT, 1);
+
+        (frame, identity_end)
+    }
+
+    fn finish(mut frame: Vec<u8>, epoch: u64, serial: u64, identity_end: usize) -> Option<Self> {
         let size = frame.len().checked_sub(HEADER)?;
         if !(DIRECTORY_REPLY_LIMIT..=DIRECTORY_FRAME_LIMIT).contains(&frame.len()) {
             return None;
