@@ -318,8 +318,9 @@ impl Request {
             Some([2, 1, 0, value @ ..]) if self.creates_file => {
                 FileRef::decode(value, self.epoch).map_or(Outcome::Unknown, Outcome::Created)
             }
-            Some([2, 2, reason @ 1..=12, 0xf6]) => Outcome::Failed(*reason),
-            Some([0, 2, reason @ 1..=12, 0xf6]) => Outcome::Rejected(*reason),
+            // キーの競合と回収済みの通番は、元の操作が失敗した証拠にはならない。
+            Some([2, 2, reason @ 1..=10, 0xf6]) => Outcome::Failed(*reason),
+            Some([0, 2, reason @ 1..=10, 0xf6]) => Outcome::Rejected(*reason),
             _ => Outcome::Unknown,
         }
     }

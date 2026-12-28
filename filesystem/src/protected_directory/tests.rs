@@ -104,6 +104,21 @@ fn only_the_complete_matching_receipt_commits() {
 }
 
 #[test]
+fn lookup_errors_do_not_settle_the_operation() {
+    let request = Request::encode(7, Change::Create, 3, "a", 1).unwrap();
+    for phase in [0, 2] {
+        let mut receipt = reply(&[0x83, 0, 1, 0x86, 0x82, 11, 7, 1, phase, 2, 10, 0xf6]);
+        let expected = if phase == 0 { Outcome::Rejected(10) } else { Outcome::Failed(10) };
+        assert_eq!(request.outcome(1, &receipt), expected);
+
+        for reason in [11, 12] {
+            receipt[34] = reason;
+            assert_eq!(request.outcome(1, &receipt), Outcome::Unknown);
+        }
+    }
+}
+
+#[test]
 fn a_read_receipt_does_not_replace_the_body() {
     let file = FileRef { id: 20, generation: 7 };
     let request = Request::content(7, 1, file, false, READ).unwrap();
