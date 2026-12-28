@@ -536,6 +536,7 @@ fn check_read_only_compat_features(s_feature_ro_compat: u32) -> bool {
         return false;
     }
     let disallowed_features = ReadOnlyCompatibleFeatures::BTREE_DIR
+        | ReadOnlyCompatibleFeatures::READ_ONLY
         | ReadOnlyCompatibleFeatures::GROUP_DESCRIPTOR_CHECKSUMS
         | ReadOnlyCompatibleFeatures::QUOTA
         | ReadOnlyCompatibleFeatures::PROJECT_QUOTAS

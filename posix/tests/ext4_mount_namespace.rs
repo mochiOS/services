@@ -4608,3 +4608,54 @@ fn mounted_directory_rename_updates_virtual_parents_and_rejects_cross_volume_and
 
 #[path = "support/volume_status.rs"]
 mod volume_status;
+
+#[test]
+fn volume_access_respects_the_read_only_feature_even_with_a_writer() {
+    use ext4plus::{DirEntryName, dir::Dir, path::PathBuf as Target};
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    for (label, read_only) in [("data", false), ("readonly", true)] {
+        let path = fixture.0.join(label);
+        let made = Command::new("mke2fs")
+            .args(["-q", "-t", "ext4", "-F", "-O", "^has_journal"])
+            .arg(&path)
+            .arg("8192")
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        // Preserve the feature set chosen by mke2fs and let debugfs update
+        // the superblock checksum when setting EXT4_FEATURE_RO_COMPAT_READONLY.
+        let flags = |data: &[u8]| u32::from_le_bytes(data[1124..1128].try_into().unwrap());
+        if read_only {
+            let bits = flags(&fs::read(&path).unwrap()) | 0x1000;
+            let output = Command::new("debugfs")
+                .args(["-w", "-R", &format!("set_super_value feature_ro_compat {bits}")])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let before = fs::read(path).unwrap();
+        assert_eq!(flags(&before) & 0x1000 != 0, read_only);
+        let image = Image(Arc::new(Mutex::new(before.clone())));
+        let volume =
+            Ext4::load_with_writer(Box::new(image.clone()), Some(Box::new(image.clone()))).unwrap();
+        let mut root = Dir::open_inode(&volume, volume.read_root_inode().unwrap()).unwrap();
+        let result = volume.symlink(
+            &mut root,
+            DirEntryName::try_from("link").unwrap(),
+            Target::try_from(&b"/target"[..]).unwrap(),
+            0,
+            0,
+            Duration::ZERO,
+        );
+        if read_only {
+            assert!(matches!(result, Err(ext4plus::error::Ext4Error::Readonly)));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(volume.is_read_only(), read_only);
+        assert_eq!(*image.0.lock().unwrap() == before, read_only);
+    }
+}
