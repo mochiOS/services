@@ -119,6 +119,17 @@ pub fn create_dir(path: &str, mode: u64) -> Result<(), mochi_user_syscall::SysEr
     with_client(|client| client.mkdir_at(OpenAtBase::ProcessRoot, mode, path))
 }
 
+pub fn created_node(handle: platform::handle::Handle) -> Result<u64, mochi_user_syscall::SysError> {
+    let status = with_client(|client| client.fstat(attachment(handle)))?;
+    mochios_posix_client::file_revision(status)
+        .map(|revision| revision.node_id)
+        .ok_or_else(|| sys_error(mochi_user_syscall::EIO))
+}
+
+pub fn remove_created(path: &str, node: u64) -> Result<(), mochi_user_syscall::SysError> {
+    with_client(|client| client.unlink_at_checked(StatAtBase::ProcessRoot, 0, path, Some(node)))
+}
+
 pub fn remove(path: &str) -> Result<(), mochi_user_syscall::SysError> {
     with_client(|client| client.unlink_at(StatAtBase::ProcessRoot, 0, path))
 }

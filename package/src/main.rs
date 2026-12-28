@@ -259,7 +259,7 @@ fn verify_when_database_ready(
     ))
 }
 
-fn write_file(path: &str, data: &[u8], mode: u64) -> Result<(), mochi_user_syscall::SysError> {
+fn write_file(path: &str, data: &[u8], mode: u64) -> Result<u64, mochi_user_syscall::SysError> {
     if let Some(parent) = path.rsplit_once('/').map(|(parent, _)| parent) {
         if !parent.is_empty() {
             let mut current = String::from("/");
@@ -293,59 +293,53 @@ fn write_file(path: &str, data: &[u8], mode: u64) -> Result<(), mochi_user_sysca
             error
         },
     )?;
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let end = core::cmp::min(offset + FILE_WRITE_CHUNK_LEN, data.len());
-        let wrote = match platform::handle::write(fd, &data[offset..end]) {
-            Ok(wrote) => wrote,
-            Err(error) => {
-                diagnostic(&alloc::format!(
-                    "package.service: write failed path={} offset={} errno={}",
-                    path,
-                    offset,
-                    error.errno().unwrap_or(0)
-                ));
-                let _ = posix_io::close(fd);
-                return Err(error);
+    // Capture the identity from our handle, never by reopening the name.
+    let node = posix_io::created_node(fd).inspect_err(|_| {
+        let _ = posix_io::close(fd);
+        diagnostic(&alloc::format!("package.service: cannot identify created file path={path}"));
+    })?;
+    let result = (|| {
+        for chunk in data.chunks(FILE_WRITE_CHUNK_LEN) {
+            let mut remaining = chunk;
+            while !remaining.is_empty() {
+                let n = platform::handle::write(fd, remaining)?;
+                if n == 0 || n > remaining.len() {
+                    return Err(mochi_user_syscall::SysError::from_raw(
+                        mochi_user_syscall::EIO as i64,
+                    ));
+                }
+                remaining = &remaining[n..];
             }
-        };
-        if wrote == 0 {
-            diagnostic(&alloc::format!(
-                "package.service: zero-byte write path={} offset={} requested={}",
-                path,
-                offset,
-                data.len() - offset
-            ));
-            break;
         }
-        offset += wrote as usize;
-    }
-    let sync_result = if offset == data.len() {
         posix_io::sync(fd)
-    } else {
-        Ok(())
-    };
-    let close_result = posix_io::close(fd);
-    if offset != data.len() {
-        return Err(mochi_user_syscall::SysError::from_raw(
-            mochi_user_syscall::EIO as i64,
+    })();
+    let result = result.and(posix_io::close(fd));
+    if let Err(error) = result {
+        diagnostic(&alloc::format!(
+            "package.service: file write failed path={} errno={}",
+            path,
+            error.errno().unwrap_or(0)
         ));
+        remove_created_file(path, node);
     }
-    sync_result?;
-    close_result
+    result.map(|()| node)
 }
 
-fn rollback_created_files(paths: &[String]) {
-    for path in paths.iter().rev() {
-        if let Err(error) = posix_io::remove(path) {
-            if error.raw() != mochi_user_syscall::ENOENT as i64 {
-                diagnostic(&alloc::format!(
-                    "package.service: rollback failed path={} errno={}",
-                    path,
-                    error.errno().unwrap_or(0)
-                ));
-            }
+fn remove_created_file(path: &str, node: u64) {
+    if let Err(error) = posix_io::remove_created(path, node) {
+        if error.raw() != mochi_user_syscall::ENOENT as i64 {
+            diagnostic(&alloc::format!(
+                "package.service: rollback failed path={} errno={}",
+                path,
+                error.errno().unwrap_or(0)
+            ));
         }
+    }
+}
+
+fn rollback_created_files(paths: &[(String, u64)]) {
+    for (path, node) in paths.iter().rev() {
+        remove_created_file(path, *node);
     }
 }
 
@@ -393,6 +387,7 @@ fn require_path_present(path: &str) -> Result<(), mochi_user_syscall::SysError> 
 struct StagedUpdate {
     target: String,
     temporary: String,
+    node: u64,
     backup: String,
 }
 
@@ -425,7 +420,12 @@ fn manifest_physical_targets(
 
 fn rollback_update(staged: &[StagedUpdate], committed: usize) {
     for entry in staged[..committed].iter().rev() {
-        let _ = posix_io::remove(&entry.target);
+        if let Err(error) = posix_io::remove_created(&entry.target, entry.node) {
+            if error.raw() != mochi_user_syscall::ENOENT as i64 {
+                diagnostic(&alloc::format!("package.service: preserving update backup {}", entry.backup));
+                continue;
+            }
+        }
         if let Err(error) = posix_io::rename(&entry.backup, &entry.target) {
             diagnostic(&alloc::format!(
                 "package.service: update restore failed path={} errno={}",
@@ -435,8 +435,26 @@ fn rollback_update(staged: &[StagedUpdate], committed: usize) {
         }
     }
     for entry in &staged[committed..] {
-        let _ = posix_io::remove(&entry.temporary);
+        remove_created_file(&entry.temporary, entry.node);
     }
+}
+
+fn verified_payload(
+    path: &str,
+    offset: u64,
+    size: u64,
+    digest: &str,
+) -> Result<Vec<u8>, mochi_user_syscall::SysError> {
+    let expected = decode_sha256_digest(digest).ok_or_else(|| {
+        mochi_user_syscall::SysError::from_raw(mochi_user_syscall::EINVAL as i64)
+    })?;
+    let data = posix_io::read_mpkg_range(path, offset, size)?;
+    if Sha256::digest(&data).as_slice() != expected {
+        return Err(mochi_user_syscall::SysError::from_raw(
+            mochi_user_syscall::EACCES as i64,
+        ));
+    }
+    Ok(data)
 }
 
 fn update_package_files(
@@ -461,16 +479,8 @@ fn update_package_files(
 
     let mut staged = Vec::new();
     for (target, offset, size, mode, digest) in install_files {
-        let data = posix_io::read_mpkg_range(mpkg_path, offset, size)?;
-        let expected = decode_sha256_digest(&digest).ok_or_else(|| {
-            mochi_user_syscall::SysError::from_raw(mochi_user_syscall::EINVAL as i64)
-        })?;
-        if Sha256::digest(&data).as_slice() != expected {
-            rollback_update(&staged, 0);
-            return Err(mochi_user_syscall::SysError::from_raw(
-                mochi_user_syscall::EACCES as i64,
-            ));
-        }
+        let data = verified_payload(mpkg_path, offset, size, &digest)
+            .inspect_err(|_| rollback_update(&staged, 0))?;
         stage_update_file(&mut staged, &target, &data, mode)?;
     }
     stage_update_file(
@@ -528,13 +538,11 @@ fn stage_update_file(
         require_path_absent(&backup)?;
         write_file(&temporary, data, mode)
     })();
-    if let Err(error) = preparation {
-        rollback_update(staged, 0);
-        return Err(error);
-    }
+    let node = preparation.inspect_err(|_| rollback_update(staged, 0))?;
     staged.push(StagedUpdate {
         target: target.to_string(),
         temporary,
+        node,
         backup,
     });
     Ok(())
@@ -826,61 +834,24 @@ fn install_package(
     require_path_absent(&verification_path)?;
     require_path_absent(&manifest_path)?;
     let mut created_paths = Vec::new();
-    for (target, offset, size, mode, digest) in install_files {
-        let data = posix_io::read_mpkg_range(mpkg_path, offset, size)?;
-        let expected = decode_sha256_digest(&digest).ok_or_else(|| {
-            mochi_user_syscall::SysError::from_raw(mochi_user_syscall::EINVAL as i64)
-        })?;
-        if Sha256::digest(&data).as_slice() != expected {
-            rollback_created_files(&created_paths);
-            return Err(mochi_user_syscall::SysError::from_raw(
-                mochi_user_syscall::EACCES as i64,
-            ));
+    let publication = (|| {
+        let mut publish = |path: String, bytes: &[u8], mode| {
+            let node = write_file(&path, bytes, mode)?;
+            created_paths.push((path, node));
+            Ok::<_, mochi_user_syscall::SysError>(())
+        };
+        for (target, offset, size, mode, digest) in install_files {
+            let data = verified_payload(mpkg_path, offset, size, &digest)?;
+            publish(target, &data, mode)?;
         }
-        if let Err(error) = write_file(&target, &data, mode) {
-            let _ = posix_io::remove(&target);
-            rollback_created_files(&created_paths);
-            diagnostic(&alloc::format!(
-                "package.service: payload write failed path={} errno={}",
-                target,
-                error.errno().unwrap_or(0)
-            ));
-            return Err(error);
+        publish(verification_path.clone(), &verification_bytes, FILE_MODE_644)?;
+        publish(manifest_path.clone(), &index.manifest, FILE_MODE_644)?;
+        if let Some(path) = bundle_manifest_path {
+            publish(path, &index.manifest, FILE_MODE_644)?;
         }
-        created_paths.push(target);
-    }
-    if let Err(error) = write_file(&verification_path, &verification_bytes, FILE_MODE_644) {
-        let _ = posix_io::remove(&verification_path);
-        rollback_created_files(&created_paths);
-        diagnostic(&alloc::format!(
-            "package.service: verification record write failed errno={}",
-            error.errno().unwrap_or(0)
-        ));
-        return Err(error);
-    }
-    created_paths.push(verification_path.clone());
-    if let Err(error) = write_file(&manifest_path, &index.manifest, FILE_MODE_644) {
-        let _ = posix_io::remove(&manifest_path);
-        rollback_created_files(&created_paths);
-        diagnostic(&alloc::format!(
-            "package.service: manifest write failed errno={}",
-            error.errno().unwrap_or(0)
-        ));
-        return Err(error);
-    }
-    created_paths.push(manifest_path.clone());
-    if let Some(path) = bundle_manifest_path {
-        if let Err(error) = write_file(&path, &index.manifest, FILE_MODE_644) {
-            let _ = posix_io::remove(&path);
-            rollback_created_files(&created_paths);
-            diagnostic(&alloc::format!(
-                "package.service: application manifest write failed errno={}",
-                error.errno().unwrap_or(0)
-            ));
-            return Err(error);
-        }
-        created_paths.push(path);
-    }
+        Ok::<_, mochi_user_syscall::SysError>(())
+    })();
+    publication.inspect_err(|_| rollback_created_files(&created_paths))?;
     if let Some((offset, size, digest)) = linux_stage
         && let Err(error) =
             prepare_linux_bundle(&manifest.package_id, mpkg_path, offset, size, &digest)

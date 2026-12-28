@@ -49,16 +49,25 @@ fn run(test: &str) {
     program.push_str(r#"
 use std::{cell::RefCell,collections::VecDeque};
 struct State {
+    fail: &'static str,
     stat:Result<(),SysError>, read:Result<Vec<u8>,SysError>,
     verify:VecDeque<Result<VerifiedPackage,SysError>>, mkdir:VecDeque<Result<(),SysError>>,
     remove:VecDeque<Result<(),SysError>>, events:Vec<String>, diagnostics:Vec<String>, sleeps:usize,
 }
 impl Default for State {fn default()->Self{Self{
-    stat:Ok(()),read:Ok(vec![]),verify:VecDeque::new(),mkdir:VecDeque::new(),remove:VecDeque::new(),
+    fail:"",stat:Ok(()),read:Ok(vec![]),verify:VecDeque::new(),mkdir:VecDeque::new(),remove:VecDeque::new(),
     events:vec![],diagnostics:vec![],sleeps:0,
 }}}
 thread_local!{static STATE:RefCell<State>=RefCell::new(State::default());}
 fn error(status:u64)->SysError{SysError::from_raw(status as i64)}
+fn record(operation:&str)->Result<(),SysError>{
+    STATE.with_borrow_mut(|s|{
+        s.events.push(operation.into());
+        if s.fail!=operation {return Ok(());}
+        let status=if operation=="open"{mochios_posix_protocol::STATUS_EEXIST as u64}else{EIO};
+        Err(error(status))
+    })
+}
 fn diagnostic(message:&str){STATE.with_borrow_mut(|s|s.diagnostics.push(message.to_string()));}
 fn verified()->VerifiedPackage{VerifiedPackage{
     provenance:InstallProvenance::VerifiedPackage,developer_id:"developer".into(),certificate_serial:1,
@@ -75,7 +84,14 @@ mod platform {
     }
     pub mod handle {
         pub fn write(handle:u64,bytes:&[u8])->Result<usize,crate::SysError>{
-            assert_eq!(handle,47);assert_eq!(bytes,b"payload");crate::STATE.with_borrow_mut(|s|s.events.push("write".into()));Ok(bytes.len())
+            assert_eq!(handle,47);
+            crate::record("write")?;
+            match crate::STATE.with_borrow(|s|s.fail) {
+                "zero"=>Ok(0),
+                "short" if bytes==b"payload"=>Ok(3),
+                "short"=>{assert_eq!(bytes,b"load");Ok(4)}
+                _=>{assert_eq!(bytes,b"payload");Ok(bytes.len())}
+            }
         }
     }
 }
@@ -92,11 +108,23 @@ mod posix_io {
     }
     pub fn open_path(path:&str,flags:u64,mode:u64)->Result<u64,SysError>{
         assert_eq!(path,"/applications/Test.app/main");assert_eq!(flags,O_WRONLY|O_CREAT|O_EXCL);assert_eq!(mode,0o644);
-        STATE.with_borrow_mut(|s|s.events.push("open".into()));Ok(47)
+        record("open")?;
+        Ok(47)
     }
-    pub fn sync(handle:u64)->Result<(),SysError>{assert_eq!(handle,47);STATE.with_borrow_mut(|s|s.events.push("sync".into()));Ok(())}
-    pub fn close(handle:u64)->Result<(),SysError>{assert_eq!(handle,47);STATE.with_borrow_mut(|s|s.events.push("close".into()));Ok(())}
-    pub fn remove(path:&str)->Result<(),SysError>{STATE.with_borrow_mut(|s|{s.events.push(format!("remove:{path}"));s.remove.pop_front().expect("extra remove")})}
+    pub fn sync(handle:u64)->Result<(),SysError>{assert_eq!(handle,47);record("sync")}
+    pub fn close(handle:u64)->Result<(),SysError>{assert_eq!(handle,47);record("close")}
+    pub fn created_node(handle:u64)->Result<u64,SysError>{
+        assert_eq!(handle,47);
+        if STATE.with_borrow(|s|s.fail=="stat"){return Err(error(EIO));}
+        Ok(731)
+    }
+    pub fn remove_created(path:&str,node:u64)->Result<(),SysError>{
+        assert_eq!(node,match path {"/first"=>1,"/second"=>2,"/third"=>3,_=>731});
+        STATE.with_borrow_mut(|s|{
+            s.events.push(format!("remove:{path}"));
+            s.remove.pop_front().expect("extra remove")
+        })
+    }
     pub fn read_to_end_path(path:&str)->Result<Vec<u8>,SysError>{assert_eq!(path,"/record");STATE.with_borrow(|s|s.read.clone())}
 "#);
     program.push_str(probe::between(
@@ -140,7 +168,7 @@ fn parents(){
     let exists = mochios_posix_protocol::STATUS_EEXIST as i64 as u64;
     for results in [vec![Ok(()),Ok(())],vec![Err(error(exists)),Err(error(exists))],vec![Ok(()),Err(error(exists))]] {
         STATE.set(State{mkdir:results.into(),..State::default()});
-        assert_eq!(write_file("/applications/Test.app/main",b"payload",0o644),Ok(()));
+        assert_eq!(write_file("/applications/Test.app/main",b"payload",0o644),Ok(731));
         STATE.with_borrow(|s|assert_eq!(s.events,["mkdir:/applications","mkdir:/applications/Test.app","open","write","sync","close"]));
     }
     for status in [EACCES,EIO,NativeError::AlreadyExists.into_raw()] {
@@ -149,9 +177,29 @@ fn parents(){
         STATE.with_borrow(|s|assert_eq!(s.events,["mkdir:/applications"]));
     }
 }
+fn file_failures(){
+    let path="/applications/Test.app/main";
+    STATE.set(State{fail:"short",mkdir:vec![Ok(()),Ok(())].into(),..State::default()});
+    assert_eq!(write_file(path,b"payload",0o644),Ok(731));
+    STATE.with_borrow(|s|assert_eq!(&s.events[2..],["open","write","write","sync","close"]));
+    for fail in ["open","stat","write","zero","sync","close"] {
+        STATE.set(State{fail,mkdir:vec![Ok(()),Ok(())].into(),remove:vec![Ok(())].into(),..State::default()});
+        let expected=if fail=="open"{mochios_posix_protocol::STATUS_EEXIST as u64}else{EIO};
+        assert_eq!(write_file(path,b"payload",0o644),Err(error(expected)));
+        STATE.with_borrow(|s|{
+            let calls=&s.events[2..];
+            match fail {
+                "open"=>assert_eq!(calls,["open"]),
+                "stat"=>assert_eq!(calls,["open","close"]),
+                "write"|"zero"=>assert_eq!(calls,["open","write","close","remove:/applications/Test.app/main"]),
+                _=>assert_eq!(calls,["open","write","sync","close","remove:/applications/Test.app/main"]),
+            }
+        });
+    }
+}
 fn rollback(){
     STATE.set(State{remove:vec![Err(error(ENOENT)),Err(error(EACCES)),Ok(())].into(),..State::default()});
-    rollback_created_files(&["/first".into(),"/second".into(),"/third".into()]);
+    rollback_created_files(&[("/first".into(),1),("/second".into(),2),("/third".into(),3)]);
     STATE.with_borrow(|s|{
         assert_eq!(s.events,["remove:/third","remove:/second","remove:/first"]);
         assert_eq!(s.diagnostics.len(),1);assert!(s.diagnostics[0].contains("path=/second"));
@@ -202,4 +250,9 @@ fn rollback_ignores_only_already_absent_files() {
 #[test]
 fn only_absent_install_record_is_a_new_install() {
     run("owner");
+}
+
+#[test]
+fn cleanup_only_follows_exclusive_creation_and_close() {
+    run("file_failures");
 }

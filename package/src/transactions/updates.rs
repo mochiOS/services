@@ -99,7 +99,7 @@ pub(super) fn save(id: &str, uid: u32, enabled: bool) -> Result<(), Error> {
     let (digest, _, _) = base(id)?.ok_or_else(denied)?;
     let bytes = receipt(uid, digest, enabled)?;
     clear(id)?;
-    write_file(&path(id), &bytes, 0o600)
+    write_file(&path(id), &bytes, 0o600).map(|_| ())
 }
 pub(super) fn state(id: &str, uid: u32, digest: [u8; 32]) -> Result<bool, Error> {
     trusted_directory(ROOT, true)?;
