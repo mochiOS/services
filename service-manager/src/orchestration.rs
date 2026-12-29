@@ -300,9 +300,9 @@ pub(crate) fn orchestrate<O: BootstrapOperations>(
     // Optional services must not contend with authentication and the first frame.
     children.linux = operations.spawn_user_session(FixedService::Linux, identity, session_id);
     children.network = operations.spawn_network();
-    if children.network.is_some() {
-        children.update = operations.spawn_update();
-    }
+    // Trial confirmation needs the local boot disk even if network startup
+    // failed. Keep it after Binder readiness and before waiting for the link.
+    children.update = operations.spawn_update();
     // The desktop is usable before any downloads begin. This is a normal
     // unprivileged Store process in the authenticated session, not a new service
     // or an installer-media job. Failure never prevents login.
@@ -860,6 +860,27 @@ mod tests {
         assert_eq!(outcome.reason, StopReason::Running);
         assert_eq!(outcome.children.linux, None);
         assert_eq!(outcome.children.binder, Some(17));
+    }
+
+    #[test]
+    fn local_boot_confirmation_survives_network_spawn_failure() {
+        let mut operations = FakeOperations::new(Failure::Spawn(FixedService::Network));
+        let outcome = orchestrate(&mut operations);
+        assert_eq!(outcome.reason, StopReason::Running);
+        assert_eq!(outcome.children.network, None);
+        assert_eq!(outcome.children.update, Some(18));
+        assert!(!operations.events.contains(&Event::WaitNetwork));
+    }
+
+    #[test]
+    fn failed_desktop_start_never_launches_boot_confirmation() {
+        for failure in [Failure::BinderReady, Failure::BinderUnconfirmedExit] {
+            let mut operations = FakeOperations::new(failure);
+            let outcome = orchestrate(&mut operations);
+            assert_eq!(outcome.reason, StopReason::BinderReadyFailed);
+            assert_eq!(outcome.children.update, None);
+            assert!(!operations.events.contains(&Event::Spawn(FixedService::Update)));
+        }
     }
 
     #[test]
