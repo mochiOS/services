@@ -37,7 +37,7 @@ pub fn run() -> ! {
         mochi_user_platform::logger::init(endpoint);
     }
     mochi_user_platform::logln!("update.service: start");
-    service::run()
+    service::run(std::env::args().skip(2).any(|arg| arg == "--desktop-verified"))
 }
 
 #[cfg(not(target_os = "mochios"))]

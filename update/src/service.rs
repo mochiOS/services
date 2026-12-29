@@ -11,20 +11,18 @@ use mochios_boot_selection::Slot;
 
 const INITIALIZATION_RETRY_MS: u64 = 60_000;
 const MAX_IDLE_SLEEP_MS: u64 = 60_000;
-const TRIAL_CONFIRMATION_DELAY_MS: u64 = 30_000;
 
-pub fn run() -> ! {
+pub fn run(desktop_verified: bool) -> ! {
     let (boot_slot, running_slot) = match mochi_user_platform::boot::system_slot() {
         Ok(slot) if slot == u64::from(mochi_user_platform::boot::BOOT_SYSTEM_SLOT_LEGACY) => ("legacy", None),
         Ok(slot) if slot == u64::from(mochi_user_platform::boot::BOOT_SYSTEM_SLOT_A) => ("A", Some(Slot::A)),
         Ok(slot) if slot == u64::from(mochi_user_platform::boot::BOOT_SYSTEM_SLOT_B) => ("B", Some(Slot::B)),
         _ => ("unavailable", None),
     };
+    // Only the supervisor owns the original desktop process handles.
+    // Keep certificate synchronization available after an unhealthy boot.
+    let running_slot = running_slot.filter(|_| desktop_verified);
     if let Some(slot) = running_slot {
-        // Reaching update.service is necessary but not sufficient evidence of a
-        // healthy boot. Give the mounted System/Data filesystems and the core
-        // service set time to settle before making the trial permanent.
-        sleep(TRIAL_CONFIRMATION_DELAY_MS);
         confirm_trial(slot, boot_slot);
     } else {
         let _ = mochi_user_platform::logger::write_status_fmt(format_args!(

@@ -207,10 +207,14 @@ pub(crate) fn spawn_user_service(
 }
 
 pub(crate) fn spawn_update_service(
+    desktop_verified: bool,
     logger_endpoint: u64,
     posix_endpoint: platform::handle::Handle,
 ) -> Result<NativeProcess, mochi_user_syscall::SysError> {
     let mut arguments = fixed_service_arguments(FixedService::Update, logger_endpoint, None);
+    if desktop_verified {
+        arguments.push(alloc::string::String::from("--desktop-verified"));
+    }
     let update = platform::block::Relay::receive(&[platform::storage::UPDATE])?;
     update.append(&mut arguments, INHERITED_HANDLE_PREFIX, false);
     append_posix_handle(&mut arguments, Some(posix_endpoint));

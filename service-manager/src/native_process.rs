@@ -85,6 +85,12 @@ impl NativeProcess {
         })
     }
 
+    // A failed status query proves neither liveness nor exit.
+    pub(crate) fn running(&self) -> bool {
+        platform::process::handle_status(self.handle)
+            .is_ok_and(|status| status.state == platform::process::PROCESS_STATE_RUNNING)
+    }
+
     pub(crate) fn exited(&self) -> bool {
         platform::process::handle_status(self.handle)
             .is_ok_and(|status| status.state == platform::process::PROCESS_STATE_EXITED)

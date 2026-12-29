@@ -46,6 +46,7 @@ struct Runtime {
     session_processes: alloc::collections::BTreeMap<u64, NativeProcess>,
     consent_domain: Option<crate::consent_session::LaunchDomain>,
     unpublished_session_roots: alloc::vec::Vec<u64>,
+    trial: Option<crate::shell_recovery::TrialWindow>,
     failed_session_cleanup: Option<PendingSessionCleanup>,
 }
 
@@ -66,6 +67,22 @@ struct PendingLogout {
 }
 
 impl Runtime {
+    fn launch_update(&mut self, desktop_verified: bool) -> Option<NativeProcess> {
+        match service_launcher::spawn_update_service(desktop_verified, self.logger_endpoint, self.posix_endpoint?) {
+            Ok(process) => {
+                boot_status!("service-manager.service: update.service native process created");
+                Some(process)
+            }
+            Err(error) => {
+                boot_status!(
+                    "service-manager.service: update.service native spawn failed errno={}",
+                    errno(error)
+                );
+                None
+            }
+        }
+    }
+
     fn prepare_consent_session(
         &self,
         epoch: &mut crate::consent_session::Epoch,
@@ -234,6 +251,7 @@ impl Runtime {
             session_processes: alloc::collections::BTreeMap::new(),
             consent_domain: None,
             unpublished_session_roots: alloc::vec::Vec::new(),
+            trial: None,
             failed_session_cleanup: None,
         })
     }
@@ -477,19 +495,16 @@ impl BootstrapOperations for Runtime {
     }
 
     fn spawn_update(&mut self) -> Option<Self::UpdateProcess> {
-        match service_launcher::spawn_update_service(self.logger_endpoint, self.posix_endpoint?) {
-            Ok(process) => {
-                boot_status!("service-manager.service: update.service native process created");
-                Some(process)
-            }
-            Err(error) => {
-                boot_status!(
-                    "service-manager.service: update.service native spawn failed errno={}",
-                    errno(error)
-                );
-                None
-            }
+        use platform::boot::{BOOT_SYSTEM_SLOT_A, BOOT_SYSTEM_SLOT_B};
+        if platform::boot::system_slot().is_ok_and(|slot| {
+            slot == u64::from(BOOT_SYSTEM_SLOT_A) || slot == u64::from(BOOT_SYSTEM_SLOT_B)
+        }) {
+            self.trial = Some(crate::shell_recovery::TrialWindow::new(
+                platform::time::monotonic_milliseconds().ok(),
+            ));
+            return None;
         }
+        self.launch_update(false)
     }
 
     fn spawn_user(&mut self) -> Option<Self::UserProcess> {
@@ -1263,7 +1278,7 @@ fn log_ready_error(service: ReadyService, error: ReadyError) {
 }
 
 fn resident(
-    outcome: BootstrapOutcome<
+    mut outcome: BootstrapOutcome<
         NativeProcess,
         NativeProcess,
         NativeProcess,
@@ -1341,6 +1356,7 @@ fn resident(
             runtime.schedule_failed_session_cleanup();
         }
     }
+    let boot_session = active_session.filter(|_| initial_publication.is_ok());
     let mut recovery = crate::shell_recovery::ShellRecovery::default();
     let mut pending_logout: Option<PendingLogout> = None;
     boot_status!("service-manager.service: resident requests enabled");
@@ -1353,6 +1369,26 @@ fn resident(
         service_launcher::retry_failed_launch_cleanup();
         if let Some(runtime) = runtime.as_mut() {
             runtime.retry_failed_session_cleanup();
+            // Leave the one-shot storage relay intact while a failed launch
+            // is still being reclaimed. Recheck the desktop when it clears.
+            if let Some(window) = &runtime.trial
+                && !service_launcher::has_failed_launch_cleanup()
+            {
+                let same_session = boot_session.is_some() && active_session == boot_session
+                    && pending_logout.is_none();
+                if let Some(verified) = window.poll(
+                    platform::time::monotonic_milliseconds().ok(),
+                    same_session,
+                    || boot_session.is_some_and(|session| {
+                        [session.binder_pid, session.workspace_pid].iter().all(|pid| {
+                            runtime.session_processes.get(pid).is_some_and(NativeProcess::running)
+                        })
+                    }),
+                ) {
+                    runtime.trial = None;
+                    outcome.children.update = runtime.launch_update(verified);
+                }
+            }
             if pending_logout.is_none()
                 && let Some(session) = active_session.as_mut()
                 && let Ok(now) = platform::time::monotonic_milliseconds()
