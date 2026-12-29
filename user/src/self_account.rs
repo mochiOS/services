@@ -29,13 +29,30 @@ pub fn capture(
             return Err(-13);
         }
     }
+    // The measured reference is wait-only. Pass POSIX a wait-only copy
+    // made from a transferable reference to the same process.
+    let process = p::execution_peer::ProcessReference(
+        p::process::open_handle_for_endpoint(
+            sender,
+            p::handle::HANDLE_RIGHT_WAIT | p::handle::HANDLE_RIGHT_TRANSFER,
+        )
+        .map_err(|_| -13)?,
+    );
+    if !p::handle::same_object(peer.process.0, process.0).map_err(|_| -13)? {
+        return Err(-13);
+    }
     let session = client
         .process_session_info(ObjectHandleAttachment {
-            handle: peer.process.0,
+            handle: process.0,
             rights: p::handle::HANDLE_RIGHT_WAIT,
         })
         .map_err(|_| -13)?;
-    if session.real_uid != session.effective_uid {
+    let current = p::execution_peer::capture(sender).map_err(|_| -13)?;
+    if session.real_uid != session.effective_uid
+        || current.context != peer.context
+        || current.image != peer.image
+        || !p::handle::same_object(current.process.0, peer.process.0).map_err(|_| -13)?
+    {
         return Err(-13);
     }
     Ok(Caller {
