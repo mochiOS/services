@@ -65,15 +65,21 @@ pub(crate) fn request(
             "/",
         )?;
         let mut owned = Owned(directory.handle);
+        // A dirty Data volume may be mounted read-only after a crash.
+        // Walk the existing private namespace without provisioning it.
+        let read_only = client.volume_status(directory)?.flags
+            & mochios_filesystem_protocol::volume_status::READ_ONLY != 0;
         for (i, part) in parts.iter().enumerate() {
             let last = i == parts.len() - 1;
-            match client.mkdir_at(
-                OpenAtBase::Directory(directory),
-                if last { 0o700 } else { 0o755 },
-                part,
-            ) {
-                Ok(()) | Err(ClientError::Remote(-17)) => {}
-                Err(error) => return Err(error),
+            if !read_only {
+                match client.mkdir_at(
+                    OpenAtBase::Directory(directory),
+                    if last { 0o700 } else { 0o755 },
+                    part,
+                ) {
+                    Ok(()) | Err(ClientError::Remote(-17)) => {}
+                    Err(error) => return Err(error),
+                }
             }
             let flags = posix::OPEN_READ
                 | posix::OPEN_DIRECTORY
@@ -87,27 +93,28 @@ pub(crate) fn request(
             let child = client.open_at(OpenAtBase::Directory(directory), flags, 0, part)?;
             let child_owner = Owned(child.handle);
             let metadata = client.fstat(child)?;
-            if metadata.mode & 0o170000 != 0o040000
-                || metadata.uid != if last { session.effective_uid } else { 0 }
-            {
-                // A newly created final directory is still owned by this root
-                // broker; it may be published only after ownership is fixed.
-                if !last || metadata.uid != 0 {
-                    return Err(ClientError::Remote(-13));
-                }
-            }
-            if last {
-                client.fchmod(child, 0o700)?;
-                client.fchown(child, session.effective_uid, session.effective_gid)?;
-            } else if metadata.mode & 0o022 != 0 {
+            if !crate::application_data_identity::valid_directory(
+                metadata.mode,
+                metadata.uid,
+                session.effective_uid,
+                last,
+                read_only,
+            ) {
                 return Err(ClientError::Remote(-13));
             }
-            client.fsync(child)?;
-            client.fsync(directory)?;
+            if !read_only {
+                if last {
+                    client.fchmod(child, 0o700)?;
+                    client.fchown(child, session.effective_uid, session.effective_gid)?;
+                }
+                client.fsync(child)?;
+                client.fsync(directory)?;
+            }
             directory = child;
             owned = child_owner;
         }
-        if native.provenance == 1
+        if !read_only
+            && native.provenance == 1
             && native.subject_key_id == [0; 32]
             && native.developer_id.get(..native.developer_id_len as usize)
                 == Some(b"org.mochios.system")

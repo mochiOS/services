@@ -39,9 +39,43 @@ pub fn namespace(
         format!("{}-{key}-{developer}", context.provenance),
     ])
 }
+/// Ancestors must be trusted. On writable volumes a root-owned leaf can
+/// still be provisioned; recovery must never hand out that unfinished leaf.
+pub fn valid_directory(mode: u32, owner: u32, uid: u32, leaf: bool, read_only: bool) -> bool {
+    if mode & 0o170000 != 0o040000 {
+        return false;
+    }
+    if !leaf {
+        return owner == 0 && mode & 0o022 == 0;
+    }
+    if read_only {
+        return owner == uid && mode & 0o7777 == 0o700;
+    }
+    owner == uid || owner == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_requires_a_completed_private_directory() {
+        assert!(valid_directory(0o40700, 501, 501, true, true));
+        assert!(valid_directory(0o40700, 0, 501, true, false));
+        assert!(!valid_directory(0o40700, 0, 501, true, true));
+        for mode in [0o40755, 0o40710, 0o44700, 0o40600] {
+            assert!(!valid_directory(mode, 501, 501, true, true));
+        }
+        for read_only in [true, false] {
+            assert!(!valid_directory(0o40700, 502, 501, true, read_only));
+            assert!(!valid_directory(0o100700, 0, 501, true, read_only));
+            assert!(!valid_directory(0o120700, 501, 501, true, read_only));
+            assert!(!valid_directory(0o40755, 501, 501, false, read_only));
+            assert!(!valid_directory(0o40775, 0, 501, false, read_only));
+            assert!(!valid_directory(0o40757, 0, 501, false, read_only));
+            assert!(valid_directory(0o40755, 0, 501, false, read_only));
+        }
+    }
+
     fn identity() -> ThreadSecurityContext {
         let mut context = ThreadSecurityContext::default();
         let package = b"org.example.editor";
