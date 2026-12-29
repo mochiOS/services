@@ -131,9 +131,25 @@ fn production_default_cache_serializes_creation_and_retirement_cannot_remove_a_n
     let mut program = String::from(
         r#"
 #![allow(dead_code)]
-use std::{collections::BTreeMap,sync::{Mutex as StdMutex,atomic::{AtomicU64,Ordering}}};
-struct Mutex<T>(StdMutex<T>);
-impl<T>Mutex<T>{const fn new(value:T)->Self{Self(StdMutex::new(value))}fn lock(&self)->std::sync::MutexGuard<'_,T>{self.0.lock().unwrap()}}
+use std::{collections::BTreeMap,sync::atomic::{AtomicU64,Ordering}};
+mod arch {
+    pub mod interrupts {
+        use std::cell::Cell;
+        thread_local! { static ENABLED: Cell<bool> = const { Cell::new(true) }; }
+        pub fn are_enabled() -> bool { ENABLED.with(Cell::get) }
+        pub fn disable() { ENABLED.with(|flag| flag.set(false)) }
+        pub fn enable() { ENABLED.with(|flag| flag.set(true)) }
+    }
+}
+mod mem { pub mod tlb_shootdown { pub fn service_pending() {} } }
+mod spinlock {
+"#,
+    );
+    program.push_str(include_str!("../../../core/src/interrupt/spinlock.rs"));
+    program.push_str(
+        r#"
+}
+use spinlock::SpinLock;
 #[derive(Clone,Copy,Debug)]struct EndpointRights;
 #[derive(Clone,Copy)]struct IpcEndpoint{thread_id:u64,slot:u16,generation:u64}
 static CURRENT:AtomicU64=AtomicU64::new(71);
@@ -142,6 +158,14 @@ fn endpoint_is_valid(endpoint:IpcEndpoint)->bool{endpoint.thread_id==7&&endpoint
 fn endpoint_rights_for_thread(_:u64)->EndpointRights{EndpointRights}
 "#,
     );
+    // Exercise the worker registry consulted on IPC sends, with inert payloads.
+    let worker = include_str!("../../../core/src/cext/worker.rs");
+    program.push_str("use std::sync::Arc; struct Channel; type Exchange = u64;\n");
+    program.push_str("mod mnu_abi { pub mod domain { pub const DEVICE_SLOTS: usize = 2; } }\n");
+    program.push_str(probe::between(worker, "static WORKERS:", "pub(crate) fn install("));
+    program.push_str(probe::between(worker, "static DEVICES:", "pub fn bind_device("));
+    program.push_str(&probe::definition(worker, "fn owns("));
+    program.push('\n');
     program.push_str(probe::between(
         source,
         "#[derive(Clone, Copy, Debug)]\npub(crate) struct EndpointRecord",
@@ -191,6 +215,36 @@ fn endpoint_rights_for_thread(_:u64)->EndpointRights{EndpointRights}
     );
     program.push_str(r#"
 fn main(){
+ use arch::interrupts;
+ for enabled in [true, false] {
+     if enabled { interrupts::enable(); } else { interrupts::disable(); }
+     {
+         let _workers = WORKERS.lock();
+         assert!(!interrupts::are_enabled());
+     }
+     assert_eq!(interrupts::are_enabled(), enabled);
+     {
+         let _devices = DEVICES.lock();
+         assert!(!interrupts::are_enabled());
+     }
+     assert_eq!(interrupts::are_enabled(), enabled);
+     let receiver = endpoint_for_thread(7).unwrap();
+     assert!(!owns(receiver));
+     assert!(WORKERS.lock().insert(receiver.thread_id, Arc::new(Channel)).is_none());
+     assert!(owns(receiver));
+     assert!(WORKERS.lock().remove(&receiver.thread_id).is_some());
+     assert!(!owns(receiver));
+     assert_eq!(interrupts::are_enabled(), enabled);
+     with_endpoints_mut(|_| assert!(!interrupts::are_enabled()));
+     assert_eq!(interrupts::are_enabled(), enabled);
+     with_default_endpoints_mut(|_| {
+         assert!(!interrupts::are_enabled());
+         with_endpoints_mut(|_| assert!(!interrupts::are_enabled()));
+         assert!(!interrupts::are_enabled());
+     });
+     assert_eq!(interrupts::are_enabled(), enabled);
+ }
+ interrupts::enable();
  let old=endpoint_for_thread(7).unwrap();
  let workers:Vec<_>=(0..24).map(|_|std::thread::spawn(||ensure_endpoint_for_thread(7).unwrap())).collect();
  let handles:Vec<_>=workers.into_iter().map(|worker|worker.join().unwrap()).collect();
