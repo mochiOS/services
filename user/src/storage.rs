@@ -78,36 +78,37 @@ pub fn save_bytes(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
     })?;
     fs::create_dir_all(parent).map_err(|error| SaveError::new("create-parent", error))?;
 
-    let temporary = temporary_path(path);
-    let backup = backup_path(path);
-    remove_if_present(&temporary).map_err(|error| SaveError::new("remove-temporary", error))?;
-    write_synced(&temporary, bytes)?;
-    remove_if_present(&backup).map_err(|error| SaveError::new("remove-backup", error))?;
-    let had_database = match fs::rename(path, &backup) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => {
-            remove_if_present(&temporary)
-                .map_err(|cleanup| SaveError::new("cleanup-temporary", cleanup))?;
-            return Err(SaveError::new("backup-database", error));
-        }
-    };
-    if let Err(error) = fs::rename(&temporary, path) {
-        if had_database {
-            let _ = fs::rename(&backup, path);
-        }
-        return Err(SaveError::new("install-database", error));
-    }
-    fs::File::open(parent)
-        .and_then(|file| file.sync_all())
+    // Legacy .new and .backup may be the only committed data left after
+    // interruption. Never reuse either path to stage the next transaction.
+    let pending = path.with_extension("db.pending");
+    remove_if_present(&pending).map_err(|error| SaveError::new("remove-pending", error))?;
+    write_synced(&pending, bytes)?;
+    fs::rename(&pending, path).map_err(|error| SaveError::new("install-database", error))?;
+    let directory = fs::File::open(parent)
+        .and_then(|file| file.sync_all().map(|_| file))
         .map_err(|error| SaveError::new("sync-installed-database", error))?;
-    if had_database {
-        remove_if_present(&backup).map_err(|error| SaveError::new("remove-backup", error))?;
+
+    // The primary is durable. Cleanup errors cannot make the in-memory
+    // account snapshot disagree with the newly committed database.
+    let mut removed = false;
+    for obsolete in [temporary_path(path), backup_path(path)] {
+        match fs::remove_file(obsolete) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => report_cleanup_error(error),
+        }
     }
-    fs::File::open(parent)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| SaveError::new("sync-backup-removal", error))?;
+    if removed && let Err(error) = directory.sync_all() {
+        report_cleanup_error(error);
+    }
     Ok(())
+}
+
+fn report_cleanup_error(error: io::Error) {
+    let _ = writeln!(
+        io::stderr(),
+        "user.service: legacy database cleanup failed: {error}"
+    );
 }
 
 fn parse(bytes: &[u8]) -> io::Result<UserDatabase> {
@@ -172,5 +173,71 @@ mod tests {
         write_synced(&backup_path(&path), &database.encode().unwrap()).unwrap();
         assert_eq!(load(&path).unwrap(), database);
         fs::remove_file(backup_path(&path)).unwrap();
+    }
+
+    #[test]
+    fn interrupted_resave_preserves_the_only_recoverable_copy() {
+        for recovery in [temporary_path, backup_path] {
+            let path = test_path("resave");
+            let source = recovery(&path);
+            let pending = path.with_extension("db.pending");
+            write_synced(&source, b"previous").unwrap();
+            assert_eq!(load_bytes(&path).unwrap().unwrap(), b"previous");
+            // Failure to create the staging file must leave recovery intact.
+            fs::create_dir(&pending).unwrap();
+            assert!(save_bytes(&path, b"next").is_err());
+            assert_eq!(load_bytes(&path).unwrap().unwrap(), b"previous");
+            fs::remove_dir(pending).unwrap();
+            save_bytes(&path, b"next").unwrap();
+            assert_eq!(load_bytes(&path).unwrap().unwrap(), b"next");
+            assert!(!source.exists());
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn uncommitted_data_never_becomes_a_recovery_source() {
+        let path = test_path("interrupted");
+        let pending = path.with_extension("db.pending");
+        write_synced(&pending, b"partial").unwrap();
+        assert!(load_bytes(&path).unwrap().is_none());
+        write_synced(&backup_path(&path), b"old").unwrap();
+        write_synced(&temporary_path(&path), b"legacy").unwrap();
+        assert_eq!(load_bytes(&path).unwrap().unwrap(), b"legacy");
+        save_bytes(&path, b"committed").unwrap();
+        assert!(!pending.exists());
+        assert!(!temporary_path(&path).exists());
+        assert!(!backup_path(&path).exists());
+        write_synced(&pending, b"next").unwrap();
+        assert_eq!(load_bytes(&path).unwrap().unwrap(), b"committed");
+        save_bytes(&path, b"replacement").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn obsolete_file_cleanup_cannot_reverse_a_committed_update() {
+        let path = test_path("cleanup");
+        let obsolete = backup_path(&path);
+        write_synced(&path, b"old").unwrap();
+        fs::create_dir(&obsolete).unwrap();
+        save_bytes(&path, b"next").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        fs::remove_dir(obsolete).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_primary_never_reactivates_old_accounts() {
+        let path = test_path("invalid");
+        write_synced(
+            &backup_path(&path),
+            &UserDatabase::with_root().encode().unwrap(),
+        )
+        .unwrap();
+        write_synced(&path, b"corrupt").unwrap();
+        assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(backup_path(&path)).unwrap();
+        fs::remove_file(path).unwrap();
     }
 }
