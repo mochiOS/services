@@ -315,7 +315,6 @@ fn mounted_disk(disk_id: u32) -> Result<(Vec<Item>, BTreeMap<Backing, u64>), i32
     use crate::platform_storage::MountedRegion;
     let mut partitions = Vec::new();
     let mut generation = None;
-    let mut end = 0;
     for (key, name) in [(block::SYSTEM, "System"), (block::DATA, "Data")] {
         let volume = MountedRegion::open(handle::inherited(key).map_err(|_| 5)?, key == block::SYSTEM)
             .map_err(|_| 5)?;
@@ -327,39 +326,47 @@ fn mounted_disk(disk_id: u32) -> Result<(Vec<Item>, BTreeMap<Backing, u64>), i32
             range: crate::partition::PartitionRange { first_lba, sector_count: count },
             name: name.into(),
         });
-        end = end.max(first_lba + count);
     }
+    mounted_regions(disk_id, generation.ok_or(5)?, partitions)
+}
+
+// Mounted handles prove only their own bounds. Other partitions, including
+// boot media, can occupy any gap. Zero denotes an unknown disk capacity.
+#[cfg(any(test, target_os = "mochios"))]
+fn mounted_regions(
+    disk_id: u32,
+    generation: u64,
+    mut partitions: Vec<crate::partition::PartitionInfo>,
+) -> Result<(Vec<Item>, BTreeMap<Backing, u64>), i32> {
     partitions.sort_by_key(|part| part.range.first_lba);
-    let table = crate::partition::Table {
-        guid: u128::from(generation.ok_or(5)?).to_le_bytes(),
-        sectors: end,
-        partitions,
-    };
+    let guid = u128::from(generation).to_le_bytes();
     let disk = Item {
         kind: wire::DISK,
-        id: identity(wire::DISK, &table.guid),
+        id: identity(wire::DISK, &guid),
         parent: 0,
-        capacity: table.sectors * 512,
+        capacity: 0,
         used: 0,
         flags: 0,
         start: 0,
         sector_bytes: 512,
         name: format!("Disk {disk_id}"),
-        format: "Volume".into(),
+        format: String::new(),
         mount: String::new(),
     };
     let mut items = vec![disk.clone()];
     let mut parents = BTreeMap::new();
     let mut position = 0;
-    for (ordinal, part) in table.partitions.into_iter().enumerate() {
-        let mut key = table.guid.to_vec();
+    for (ordinal, part) in partitions.into_iter().enumerate() {
+        let mut key = guid.to_vec();
         key.extend_from_slice(&part.guid);
         let id = identity(wire::PARTITION, &key);
         let start = part.range.first_lba;
         let count = part.range.sector_count;
-        if start > position {
-            items.push(outside(&disk, position, start - position));
+        if count == 0 || start < position {
+            return Err(22);
         }
+        position = start.checked_add(count).ok_or(75)?;
+        position.checked_mul(512).ok_or(75)?;
         let mut name = if part.name.is_empty() {
             format!("Partition {}", ordinal + 1)
         } else {
@@ -382,10 +389,6 @@ fn mounted_disk(disk_id: u32) -> Result<(Vec<Item>, BTreeMap<Backing, u64>), i32
             mount: String::new(),
         });
         parents.insert((disk_id, start, count), id);
-        position = start + count;
-    }
-    if position > 0 && position < table.sectors {
-        items.push(outside(&disk, position, table.sectors - position));
     }
     Ok((items, parents))
 }
@@ -546,9 +549,7 @@ impl FilesystemService {
         // Never merge separate device namespaces without a stable hardware identity.
         #[cfg(target_os = "mochios")]
         let legacy_inventory = items.is_empty();
-        // The active legacy block session can reject mDriver inspection. The
-        // owner may still read the validated GPT of disks it already mounted.
-        // No guessed device IDs or probes of arbitrary raw disks are used.
+        // Mounted handles do not expose the complete partition table.
         #[cfg(target_os = "mochios")]
         for disk in self
             .storage_inventory
@@ -567,6 +568,7 @@ impl FilesystemService {
                     }
                 }
                 partitions.extend(parents);
+                if warning == 0 { warning = 95; }
             }
         }
         // Keep the mounted system disk first when opening Disk Utility.
@@ -796,6 +798,29 @@ mod tests {
             values,
         }
     }
+    #[test]
+    fn mounted_handles_never_imply_free_space_or_disk_capacity() {
+        let part = |first_lba, sector_count| crate::partition::PartitionInfo {
+            guid: u128::from(first_lba).to_le_bytes(),
+            range: crate::partition::PartitionRange { first_lba, sector_count },
+            name: String::new(),
+        };
+        let (items, parents) = mounted_regions(0, 7, vec![part(90, 10), part(20, 50)]).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].capacity, 0);
+        assert!(items[0].format.is_empty());
+        for (item, (start, count)) in items[1..].iter().zip([(20, 50), (90, 10)]) {
+            assert_eq!(item.kind, wire::PARTITION);
+            assert_eq!(item.parent, items[0].id);
+            assert_eq!(item.capacity, count * 512);
+            assert_eq!(parents[&(0, start, count)], item.id);
+        }
+        assert!(mounted_regions(0, 7, vec![part(20, 50), part(60, 10)]).is_err());
+        assert!(mounted_regions(0, 7, vec![part(u64::MAX, 1)]).is_err());
+        assert!(mounted_regions(0, 7, vec![part(0, u64::MAX)]).is_err());
+        assert!(mounted_regions(0, 7, vec![part(1, 0)]).is_err());
+    }
+
     #[test]
     fn ranges_gaps_and_backing_identity_are_checked() {
         let (items, parents, warning, _) = physical(|op, disk, args| {
