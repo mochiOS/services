@@ -4,6 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 struct Memory {
     files: Rc<RefCell<BTreeMap<u32, Vec<u8>>>>,
     fail: Rc<std::cell::Cell<bool>>,
+    fail_after_replace: Rc<std::cell::Cell<bool>>,
 }
 impl Storage for Memory {
     fn load(&mut self, u: u32) -> Result<Option<Vec<u8>>> {
@@ -14,6 +15,9 @@ impl Storage for Memory {
             return Err(Error::Storage);
         }
         self.files.borrow_mut().insert(u, b.to_vec());
+        if self.fail_after_replace.get() {
+            return Err(Error::Storage);
+        }
         Ok(())
     }
 }
@@ -858,4 +862,53 @@ fn login_creation_never_persists_a_fallback_key_when_entropy_fails() {
         assert!(mem.files.borrow().is_empty());
         assert!(s.pending_logins.is_empty());
     }
+}
+
+#[test]
+fn failed_password_consolidation_keeps_vault_locked_until_writable_login() {
+    check_failed_consolidation(false);
+}
+
+#[test]
+fn directory_sync_failure_keeps_replaced_vault_locked_until_verified_login() {
+    check_failed_consolidation(true);
+}
+
+fn check_failed_consolidation(after_replace: bool) {
+    let mem = Memory::default();
+    let mut s = Service::session_controlled(mem.clone(), Rng(100)).unwrap();
+    let uid = 1000;
+    let admin = peer("org.mochios.keychain", uid, true);
+    login(&mut s, uid, [1; 32], b"old login password");
+    let Reply::Id(id) = s.execute(&admin, put()).unwrap() else {
+        panic!()
+    };
+    s.execute(
+        &broker(),
+        Request::PrepareLoginPassword {
+            uid,
+            epoch: s.session_epoch,
+            current_tag: [1; 32],
+            next_tag: [2; 32],
+            password: Secret::new(b"new login password".to_vec()),
+        },
+    )
+    .unwrap();
+    drop(s);
+
+    let before = mem.files.borrow()[&uid].clone();
+    mem.fail.set(!after_replace);
+    mem.fail_after_replace.set(after_replace);
+    let mut s = Service::session_controlled(mem.clone(), Rng(50)).unwrap();
+    login(&mut s, uid, [2; 32], b"new login password");
+    assert_eq!(s.session_user, Some(uid));
+    assert!(s.pending_logins.is_empty());
+    assert!(matches!(s.execute(&admin, Request::Get { id }), Err(Error::Locked)));
+    assert_eq!(before != mem.files.borrow()[&uid], after_replace);
+
+    mem.fail.set(false);
+    mem.fail_after_replace.set(false);
+    login(&mut s, uid, [2; 32], b"new login password");
+    assert!(s.execute(&admin, Request::Get { id }).is_ok());
+    assert_ne!(before, mem.files.borrow()[&uid]);
 }

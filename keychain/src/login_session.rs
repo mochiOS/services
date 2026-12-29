@@ -130,7 +130,15 @@ impl<S: Storage, R: Random> Service<S, R> {
                     let blob = self.storage.load(uid)?.ok_or(Error::Corrupt)?;
                     vault.verify_publication(&blob)?;
                     if login_vault::consolidate(&mut vault, tag)? {
-                        self.publish_login(uid, &mut vault)?;
+                        match self.publish_login(uid, &mut vault) {
+                            Ok(()) => {}
+                            // Session ownership has already changed. A protected
+                            // volume cannot persist the password transition.
+                            // Drop the staged vault and require a fresh verified
+                            // login before attempting to unlock it again.
+                            Err(Error::Storage) => return Ok(()),
+                            Err(error) => return Err(error),
+                        }
                     }
                     self.unlocked.insert(uid, vault);
                 }
