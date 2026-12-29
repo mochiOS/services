@@ -585,11 +585,7 @@ fn perform_account(bytes: &[u8]) -> Result<(), SysError> {
     if bytes.starts_with(&wire::CREATE_ACCOUNT) {
         let (add, password) = wire::decode_create_account(bytes).map_err(|_| invalid())?;
         let user = managed_user(add, password)?;
-        account_call(add)?;
-        // Keep a failed creation locked and assigned to this UID. Removing
-        // the account here could hand an already-created home to a reused UID.
-        // An administrator can retry the password operation or delete it.
-        create_home(&user)?;
+        provision_account(&user, add)?;
         return account_call(password);
     }
     if bytes.starts_with(&wire::AUTO_LOGIN) {
@@ -636,14 +632,14 @@ fn perform_account(bytes: &[u8]) -> Result<(), SysError> {
     }
     account_call(bytes)
 }
-fn create_home(user: &mochios_user_database::UserRecord) -> Result<(), SysError> {
-    use mochios_posix_client::{ClientError, OpenAtBase};
+fn provision_account(user: &mochios_user_database::UserRecord, add: &[u8]) -> Result<(), SysError> {
+    use mochios_posix_client::{ClientError, OpenAtBase, StatAtBase};
     use mochios_posix_protocol as posix;
 
-    // Use the broker's registered POSIX session, just as for private app data.
-    // Only directories created exclusively by this request may change owner.
-    crate::persistent_grant::with_client(|client| {
-        let flags = posix::OPEN_READ | posix::OPEN_DIRECTORY | posix::OPEN_NOFOLLOW;
+    // Deleted accounts leave private data behind. Check both names before
+    // reserving a UID and keep the verified parents pinned across registration.
+    let flags = posix::OPEN_READ | posix::OPEN_DIRECTORY | posix::OPEN_NOFOLLOW;
+    let ((homes, _homes), (users, _users)) = crate::persistent_grant::with_client(|client| {
         let root = client.open_at(OpenAtBase::ProcessRoot, flags, 0, "/")?;
         let _root = Reference(root.handle);
         let parent = |base, name: &str| {
@@ -657,9 +653,23 @@ fn create_home(user: &mochios_user_database::UserRecord) -> Result<(), SysError>
             }
             Ok((dir, owner))
         };
-        let (homes, _homes) = parent(root, "home")?;
+        let homes = parent(root, "home")?;
         let (libraries, _libraries) = parent(root, "libraries")?;
-        let (users, _users) = parent(libraries, "users")?;
+        let users = parent(libraries, "users")?;
+        for base in [homes.0, users.0] {
+            match client.stat_at(StatAtBase::Directory(base), posix::STAT_NOFOLLOW, &user.name) {
+                Err(ClientError::Remote(-2)) => {}
+                Ok(_) => return Err(ClientError::Remote(-17)),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((homes, users))
+    })?;
+
+    // Keep an interrupted creation locked and assigned to this UID. A
+    // successful preflight never authorizes adoption of a raced directory.
+    account_call(add)?;
+    crate::persistent_grant::with_client(|client| {
         let create = |base, name: &str| {
             client.mkdir_at(OpenAtBase::Directory(base), 0o700, name)?;
             let dir = client.open_at(
