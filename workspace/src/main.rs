@@ -536,20 +536,20 @@ impl WorkspaceService {
         }
 
         let id = self.next_notification_id.max(1);
-        self.next_notification_id = id.saturating_add(1).max(1);
-        self.notifications.push(NotificationRecord {
+        let record = NotificationRecord {
             id,
             created_at: platform::time::ticks().unwrap_or(0),
             read: false,
             bundle_id: notification.bundle_id.to_owned(),
             title: notification.title.to_owned(),
             body: notification.body.to_owned(),
+        };
+        let result = update_notifications(&self.notification_path, &mut self.notifications, |items| {
+            items.push(record);
+            let excess = items.len().saturating_sub(protocol::MAX_NOTIFICATIONS);
+            items.drain(..excess);
         });
-        if self.notifications.len() > protocol::MAX_NOTIFICATIONS {
-            let excess = self.notifications.len() - protocol::MAX_NOTIFICATIONS;
-            self.notifications.drain(..excess);
-        }
-        if save_notifications(&self.notification_path, &self.notifications).is_err() {
+        if result.is_err() {
             self.reply_status(
                 sender,
                 request.request_id,
@@ -558,6 +558,7 @@ impl WorkspaceService {
             );
             return;
         }
+        self.next_notification_id = id.saturating_add(1);
         self.reply_status(sender, request.request_id, 0, id);
     }
 
@@ -616,10 +617,11 @@ impl WorkspaceService {
             );
             return;
         }
-        for notification in &mut self.notifications {
-            notification.read = true;
-        }
-        self.finish_notification_mutation(sender, request.request_id);
+        self.mutate_notifications(sender, request.request_id, |items| {
+            for notification in items {
+                notification.read = true;
+            }
+        });
     }
 
     fn notification_remove(&mut self, sender: u64, request: protocol::Message<'_>) {
@@ -633,9 +635,9 @@ impl WorkspaceService {
             return;
         };
         let id = u64::from_le_bytes(bytes);
-        self.notifications
-            .retain(|notification| notification.id != id);
-        self.finish_notification_mutation(sender, request.request_id);
+        self.mutate_notifications(sender, request.request_id, |items| {
+            items.retain(|notification| notification.id != id);
+        });
     }
 
     fn notification_clear(&mut self, sender: u64, request: protocol::Message<'_>) {
@@ -648,8 +650,7 @@ impl WorkspaceService {
             );
             return;
         }
-        self.notifications.clear();
-        self.finish_notification_mutation(sender, request.request_id);
+        self.mutate_notifications(sender, request.request_id, Vec::clear);
     }
 
     fn notification_settings_snapshot(&self, sender: u64, request: protocol::Message<'_>) {
@@ -776,8 +777,14 @@ impl WorkspaceService {
         persist_private_file(&self.notification_settings_path, &bytes[..length])
     }
 
-    fn finish_notification_mutation(&self, sender: u64, request_id: u64) {
-        let status = if save_notifications(&self.notification_path, &self.notifications).is_ok() {
+    fn mutate_notifications(
+        &mut self,
+        sender: u64,
+        request_id: u64,
+        update: impl FnOnce(&mut Vec<NotificationRecord>),
+    ) {
+        let result = update_notifications(&self.notification_path, &mut self.notifications, update);
+        let status = if result.is_ok() {
             0
         } else {
             mochi_user_syscall::EIO as i32
@@ -2573,6 +2580,20 @@ fn decode_notifications(bytes: &[u8]) -> io::Result<Vec<NotificationRecord>> {
     Ok(notifications)
 }
 
+fn update_notifications(
+    path: &Path,
+    current: &mut Vec<NotificationRecord>,
+    update: impl FnOnce(&mut Vec<NotificationRecord>),
+) -> io::Result<()> {
+    let mut next = current.clone();
+    update(&mut next);
+    if next != *current {
+        save_notifications(path, &next)?;
+        *current = next;
+    }
+    Ok(())
+}
+
 fn save_notifications(path: &Path, notifications: &[NotificationRecord]) -> io::Result<()> {
     let bytes = encode_notifications(notifications)?;
     persist_private_file(path, &bytes)
@@ -2791,6 +2812,25 @@ refresh = "background"
         }];
         let encoded = encode_notifications(&notifications).unwrap();
         assert_eq!(decode_notifications(&encoded).unwrap(), notifications);
+    }
+
+    #[test]
+    fn failed_notification_write_preserves_the_snapshot_for_retry() {
+        let record = NotificationRecord {
+            id: 1,
+            created_at: 99,
+            read: false,
+            bundle_id: "org.mochios.edit".into(),
+            title: "Saved".into(),
+            body: String::new(),
+        };
+        let mut items = vec![record.clone()];
+        let invalid = Path::new("/");
+        assert!(update_notifications(invalid, &mut items, Vec::clear).is_err());
+        assert!(update_notifications(invalid, &mut items, |v| v[0].read = true).is_err());
+        assert!(update_notifications(invalid, &mut items, |v| v.push(record.clone())).is_err());
+        assert_eq!(items, [record]);
+        update_notifications(invalid, &mut items, |v| v.retain(|item| item.id != 2)).unwrap();
     }
 
     fn application(
