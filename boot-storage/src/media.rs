@@ -19,6 +19,11 @@ impl Link for Connection {
 }
 
 trait Backend: Send + Sync {
+    // Delegated partition handles alone cannot establish the medium's size.
+    fn disk_sectors(&self) -> Option<u64> {
+        None
+    }
+
     fn exchange(
         &self,
         link: &dyn Link,
@@ -69,6 +74,10 @@ impl Media {
             return Err(Failure::Invalid);
         }
         Ok(count)
+    }
+
+    pub(super) fn disk_sectors(&self) -> Option<u64> {
+        self.backend.disk_sectors()
     }
 
     pub(super) fn maximum(&self) -> usize {

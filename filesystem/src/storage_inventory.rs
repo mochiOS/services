@@ -327,7 +327,32 @@ fn mounted_disk(disk_id: u32) -> Result<(Vec<Item>, BTreeMap<Backing, u64>), i32
             name: name.into(),
         });
     }
-    mounted_regions(disk_id, generation.ok_or(5)?, partitions)
+    let generation = generation.ok_or(5)?;
+    let (mut items, parents) = mounted_regions(disk_id, generation, partitions)?;
+    // The catalogue can be older than the volume service. Failure must not hide mounts.
+    if let Ok(response) = mochi_user_platform::storage::control(mnu_abi::DeviceControlRequest {
+        operation: mnu_abi::STORAGE_CONTROL_INSPECT,
+        arguments: [mnu_abi::STORAGE_QUERY_BOOT_CAPACITY, 0, 0, 0],
+        ..Default::default()
+    }) {
+        apply_boot_capacity(&mut items, generation, response);
+    }
+    Ok((items, parents))
+}
+
+#[cfg(any(test, target_os = "mochios"))]
+fn apply_boot_capacity(items: &mut [Item], generation: u64, response: DeviceControlResponse) {
+    let [epoch, sectors, 0, 0] = response.values else { return };
+    if response.status != mnu_abi::STORAGE_STATUS_OK || response.device_id != 0
+        || generation == 0 || epoch != generation || sectors == 0
+    {
+        return;
+    }
+    let Some((disk, partitions)) = items.split_first_mut() else { return };
+    let Some(bytes) = sectors.checked_mul(512) else { return };
+    if partitions.iter().all(|part| part.start.checked_add(part.capacity / 512).is_some_and(|end| end <= sectors)) {
+        disk.capacity = bytes;
+    }
 }
 
 // Mounted handles prove only their own bounds. Other partitions, including
@@ -798,6 +823,24 @@ mod tests {
             values,
         }
     }
+    #[test]
+    fn measured_boot_size_never_invents_free_space_or_write_authority() {
+        let part = crate::partition::PartitionInfo {
+            guid: [1; 16],
+            range: crate::partition::PartitionRange { first_lba: 20, sector_count: 80 },
+            name: String::new(),
+        };
+        let (mut items, _) = mounted_regions(0, 7, vec![part]).unwrap();
+        for values in [[8, 128, 0, 0], [7, 99, 0, 0], [7, u64::MAX, 0, 0], [7, 128, 1, 0]] {
+            apply_boot_capacity(&mut items, 7, DeviceControlResponse { values, ..Default::default() });
+            assert_eq!(items[0].capacity, 0);
+        }
+        apply_boot_capacity(&mut items, 7, DeviceControlResponse { values: [7, 128, 0, 0], ..Default::default() });
+        assert_eq!(items[0].capacity, 128 * 512);
+        assert_eq!(items[0].flags, 0);
+        assert_eq!(items.len(), 2);
+    }
+
     #[test]
     fn mounted_handles_never_imply_free_space_or_disk_capacity() {
         let part = |first_lba, sector_count| crate::partition::PartitionInfo {

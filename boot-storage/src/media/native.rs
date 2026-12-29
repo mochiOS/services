@@ -111,6 +111,10 @@ impl<D: BootDisk> Native<D> {
 }
 
 impl<D: BootDisk> Backend for Native<D> {
+    fn disk_sectors(&self) -> Option<u64> {
+        Some(self.disk.sectors())
+    }
+
     fn exchange(
         &self,
         link: &dyn Link,

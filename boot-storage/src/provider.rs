@@ -77,7 +77,12 @@ impl Backend {
                     VolumeRequest::Transfer(op) => op,
                 }
             }
-            Role::Catalog if catalogue_permits(op, argument, data) => op,
+            Role::Catalog if catalogue_permits(op, argument, data) => {
+                if op == wire::CONTROL && boot_capacity(data, self.link.generation(), self.link.disk_sectors())? {
+                    return Ok(0);
+                }
+                op
+            }
             Role::Catalog => return Err(Failure::Invalid),
             Role::Registration if data.is_empty() => {
                 return self.claim(sender, op, argument);
@@ -190,6 +195,25 @@ fn volume(
     Ok(VolumeRequest::Transfer(command))
 }
 
+fn boot_capacity(frame: &mut [u8], generation: u64, sectors: Option<u64>) -> Result<bool, Failure> {
+    let request = DeviceControlRequest::decode(frame).ok_or(Failure::Invalid)?;
+    if request.operation != mnu_abi::STORAGE_CONTROL_INSPECT
+        || request.arguments[0] != mnu_abi::STORAGE_QUERY_BOOT_CAPACITY
+    {
+        return Ok(false);
+    }
+    if request.device_id != 0 || request.arguments[1..] != [0; 3] {
+        return Err(Failure::Invalid);
+    }
+    let response = mnu_abi::DeviceControlResponse {
+        status: if sectors.is_some() { mnu_abi::STORAGE_STATUS_OK } else { mnu_abi::STORAGE_STATUS_END },
+        device_id: 0,
+        values: [generation, sectors.unwrap_or_default(), 0, 0],
+    };
+    frame.copy_from_slice(&response.encode());
+    Ok(true)
+}
+
 fn catalogue_permits(op: u64, argument: u64, data: &[u8]) -> bool {
     if op == wire::CONTROL && argument == 0 {
         return DeviceControlRequest::decode(data).is_some_and(|request| {
@@ -236,6 +260,26 @@ mod tests {
     fn a_partial_start_consumes_the_single_boot_connection() {
         assert_eq!(claim_start(), Ok(()));
         assert_eq!(claim_start(), Err(Failure::Invalid));
+    }
+
+    #[test]
+    fn boot_capacity_is_scoped_to_the_selected_medium() {
+        let request = DeviceControlRequest {
+            operation: mnu_abi::STORAGE_CONTROL_INSPECT,
+            arguments: [mnu_abi::STORAGE_QUERY_BOOT_CAPACITY, 0, 0, 0],
+            ..Default::default()
+        };
+        let mut frame = request.encode().unwrap();
+        assert!(catalogue_permits(wire::CONTROL, 0, &frame));
+        assert_eq!(boot_capacity(&mut frame, 7, Some(8192)), Ok(true));
+        let response = mnu_abi::DeviceControlResponse::decode(&frame).unwrap();
+        assert_eq!(response.status, mnu_abi::STORAGE_STATUS_OK);
+        assert_eq!(response.values, [7, 8192, 0, 0]);
+        let mut frame = request.encode().unwrap();
+        assert_eq!(boot_capacity(&mut frame, 7, None), Ok(true));
+        assert_eq!(mnu_abi::DeviceControlResponse::decode(&frame).unwrap().status, mnu_abi::STORAGE_STATUS_END);
+        let mut other = DeviceControlRequest { device_id: 1, ..request }.encode().unwrap();
+        assert_eq!(boot_capacity(&mut other, 7, Some(8192)), Err(Failure::Invalid));
     }
 
     #[test]
