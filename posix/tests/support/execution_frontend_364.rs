@@ -21,6 +21,7 @@ fn route() -> InputRoute {
     }
 }
 struct NativeObservations {
+    extra_terminal: Option<Instance>,
     text: bool,
     foreground: bool,
     trusted: bool,
@@ -36,6 +37,7 @@ struct NativeObservations {
 impl Default for NativeObservations {
     fn default() -> Self {
         Self {
+            extra_terminal: None,
             text: false,
             foreground: true,
             trusted: true,
@@ -56,7 +58,8 @@ fn error(error: NativeError) -> SysError {
 impl Authority for NativeObservations {
     fn presenter(&self, peer: &consent_peer::Peer, kind: Kind) -> Result<(), SysError> {
         if self.trusted
-            && peer.instance == approvals::instance(2)
+            && (peer.instance == approvals::instance(2)
+                || (kind == Kind::Text && self.extra_terminal == Some(peer.instance)))
             && (kind == Kind::Graphical || self.text && kind == Kind::Text)
         {
             Ok(())
@@ -65,7 +68,7 @@ impl Authority for NativeObservations {
         }
     }
     fn requester_kind(&self, _: &consent_peer::Peer) -> Result<Kind, SysError> {
-        Ok(Kind::Graphical)
+        Ok(if self.text { Kind::Text } else { Kind::Graphical })
     }
     fn text_matches(&self, master: u32, requester: &consent_peer::Peer) -> Result<bool, SysError> {
         Ok(self.text
@@ -860,6 +863,64 @@ fn text_offer_is_bound_to_its_controller_and_requires_matching_physical_choice()
         assert_eq!(state.grant_writes, 1);
         assert_eq!(state.issued_caps[0], b"net.connect\0");
     });
+
+    // The authorized child may ask for its own confirmation before the
+    // Terminal polls again. Only the routing registration may survive.
+    let next = begin_at(&mut frontends, &mut registry, &mut controller, &mut authority, 110);
+    assert_ne!(next.correlation, offer.correlation);
+    assert_eq!(
+        frontends
+            .poll_text(renderer(), consent_peer::ProcessReference(401), &authority)
+            .unwrap(),
+        Some(next.correlation)
+    );
+    for stale_or_unarmed in [offer, next] {
+        assert!(command(
+            &mut frontends,
+            &mut registry,
+            &mut controller,
+            &mut authority,
+            stale_or_unarmed,
+            Command::Decide(Choice::AllowOnce),
+            3,
+            &mut replies,
+        ).is_err());
+    }
+    frontends.release_text(
+        &mut registry, &mut controller, &renderer(), 401, &mut authority,
+        |reply| replies.push(reply),
+    ).unwrap();
+    assert_eq!(replies.len(), 2);
+    assert!(replies[1].result.is_err());
+    assert_eq!(registry.len(), 0);
+    STATE.with_borrow(|state| assert_eq!(state.issue_calls, 1));
+}
+
+#[test]
+fn active_terminal_counts_toward_the_registration_limit_until_release() {
+    let (mut frontends, mut registry, mut controller, mut authority) = initialized();
+    authority.text = true;
+    frontends.poll_text(renderer(), consent_peer::ProcessReference(401), &authority).unwrap();
+    begin(&mut frontends, &mut registry, &mut controller, &mut authority);
+
+    let register = |frontends: &mut Frontends, authority: &mut NativeObservations, handle: u32| {
+        let mut peer = renderer();
+        peer.instance.endpoint = u64::from(handle);
+        authority.extra_terminal = Some(peer.instance);
+        frontends.poll_text(peer, consent_peer::ProcessReference(handle), authority)
+    };
+    for handle in 402..=416 {
+        assert_eq!(register(&mut frontends, &mut authority, handle).unwrap(), None);
+    }
+    assert_eq!(
+        register(&mut frontends, &mut authority, 417).unwrap_err().native_error(),
+        Some(NativeError::NotReady)
+    );
+    frontends.release_text(
+        &mut registry, &mut controller, &renderer(), 401, &mut authority,
+        |reply| assert!(reply.result.is_err()),
+    ).unwrap();
+    assert_eq!(register(&mut frontends, &mut authority, 417).unwrap(), None);
 }
 
 #[test]

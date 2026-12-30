@@ -72,6 +72,8 @@ struct Active {
     terminal: Option<crate::consent_peer::ProcessReference>,
     text_input: crate::text_evidence::Evidence,
 }
+const MAX_TEXT_PRESENTERS: usize = 16;
+
 struct TextWaiter {
     peer: Peer,
     master: crate::consent_peer::ProcessReference,
@@ -146,11 +148,13 @@ impl Frontends {
                 };
             }
         }
-        if self.text.len() == 16 {
+        // A presenting Terminal still owns its registration until release.
+        let presenting = usize::from(self.active.as_ref().is_some_and(|a| a.terminal.is_some()));
+        if self.text.len() + presenting >= MAX_TEXT_PRESENTERS {
             return Err(busy());
         }
         self.text
-            .try_reserve(1)
+            .try_reserve(1 + presenting)
             .map_err(|_| error(NativeError::ResourceUnavailable))?;
         self.text.push(TextWaiter { peer, master });
         Ok(None)
@@ -561,6 +565,13 @@ impl Frontends {
                 return Err(reason);
             }
         };
+        // A child started by this decision can request another prompt before
+        // the next Terminal poll. Restore only the registered route. begin()
+        // rechecks the foreground process and creates fresh presentation and
+        // input state. Cancellation and explicit release never take this path.
+        if let Some(master) = active.terminal {
+            self.text.push(TextWaiter { peer: active.peer, master });
+        }
         let result = reply.result.map(|_| ());
         emit(reply);
         // Completion errors belong to the requester. This question has been
