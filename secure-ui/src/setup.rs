@@ -202,6 +202,73 @@ impl AccountSetup {
     fn network_page(&self) -> Box<dyn View + 'static> {
         let host = self.wifi_status.get();
         let networks = self.wifi_networks.get();
+        let refresh_host = self.wifi_status.clone();
+        let refresh_networks = self.wifi_networks.clone();
+        let refresh_message = self.network_message.clone();
+        let refresh_started_at = self.wifi_connect_started_at.clone();
+        let refresh_selected = self.wifi_selected.clone();
+        let refresh_password = self.wifi_password.clone();
+        let scan = Button::new(if networks.is_empty() && host.connected {
+            "Scan Again"
+        } else if networks.is_empty() {
+            "Try Again"
+        } else {
+            "Scan"
+        })
+        .style(ButtonStyle::Standard)
+        .on_click(move || {
+            refresh_started_at.set(None);
+            refresh_selected.set(0);
+            refresh_password.clear();
+            refresh_password.set_focused(false);
+            refresh_wifi(&refresh_host, &refresh_networks, &refresh_message);
+        });
+
+        let page = self.page.clone();
+        let full_name = self.full_name.clone();
+        let continue_started_at = self.wifi_connect_started_at.clone();
+        let next = Button::new(if host.connected {
+            "Continue"
+        } else {
+            "Continue Without Wi-Fi"
+        })
+        .style(ButtonStyle::Accent)
+        .size(ButtonSize::Large)
+        .on_click(move || {
+            continue_started_at.set(None);
+            page.set(3);
+            full_name.set_focused(true);
+        })
+        .width(CONTENT_WIDTH);
+        if networks.is_empty() {
+            let title = if host.connected {
+                "Wi-Fi Connected"
+            } else if host.available {
+                "Wi-Fi Setup"
+            } else {
+                "Wi-Fi Unavailable"
+            };
+            let detail = self.network_message.get();
+            return Box::new(
+                VStack::new()
+                    .alignment(StackAlignment::Center)
+                    .gap(StackGap::Small)
+                    .child(Self::page_header(
+                        title,
+                        "You can configure Wi-Fi later in Settings.",
+                    ))
+                    .child(
+                        Text::styled(detail, TextRole::Caption)
+                            .alignment(TextAlignment::Center)
+                            .color(Color::WHITE)
+                            .frame(CONTENT_WIDTH, 32.0),
+                    )
+                    .child(next)
+                    .child(scan.width(CONTENT_WIDTH))
+                    .child(self.progress()),
+            );
+        }
+
         let selected_index = self
             .wifi_selected
             .get()
@@ -211,73 +278,45 @@ impl AccountSetup {
         let mut rows = VStack::new()
             .alignment(StackAlignment::Stretch)
             .gap(StackGap::ExtraSmall);
-        if networks.is_empty() {
+        for (index, network) in networks.iter().enumerate() {
+            let selection = self.wifi_selected.clone();
+            let password = self.wifi_password.clone();
+            let connect_started_at = self.wifi_connect_started_at.clone();
+            let secured = network.secured;
             rows = rows.child(
-                Text::styled(
-                    if host.available {
-                        "No Wi-Fi networks found. Select Scan to try again."
+                Button::new(network.ssid.clone())
+                    .content(
+                        HStack::new()
+                            .alignment(StackAlignment::Center)
+                            .distribution(StackDistribution::SpaceBetween)
+                            .child(Text::styled(network.ssid.clone(), TextRole::Label))
+                            .child(
+                                Text::styled(
+                                    format!(
+                                        "{} · {} dBm",
+                                        if network.secured { "Secured" } else { "Open" },
+                                        network.signal
+                                    ),
+                                    TextRole::Caption,
+                                )
+                                .tone(TextTone::Secondary),
+                            ),
+                    )
+                    .style(if index == selected_index {
+                        ButtonStyle::Standard
                     } else {
-                        "Wi-Fi is unavailable. You can continue using Ethernet or configure it later."
-                    },
-                    TextRole::Caption,
-                )
-                .alignment(TextAlignment::Center)
-                .color(Color::rgba(255, 255, 255, 216))
-                .frame(CONTENT_WIDTH, 72.0),
+                        ButtonStyle::Ghost
+                    })
+                    .alignment(ZStackAlignment::Leading)
+                    .on_click(move || {
+                        selection.set(index);
+                        connect_started_at.set(None);
+                        password.clear();
+                        password.set_focused(secured);
+                    })
+                    .height(40.0),
             );
-        } else {
-            for (index, network) in networks.iter().enumerate() {
-                let selection = self.wifi_selected.clone();
-                let password = self.wifi_password.clone();
-                let connect_started_at = self.wifi_connect_started_at.clone();
-                let secured = network.secured;
-                rows = rows.child(
-                    Button::new(network.ssid.clone())
-                        .content(
-                            HStack::new()
-                                .alignment(StackAlignment::Center)
-                                .distribution(StackDistribution::SpaceBetween)
-                                .child(Text::styled(network.ssid.clone(), TextRole::Label))
-                                .child(
-                                    Text::styled(
-                                        format!(
-                                            "{} · {} dBm",
-                                            if network.secured { "Secured" } else { "Open" },
-                                            network.signal
-                                        ),
-                                        TextRole::Caption,
-                                    )
-                                    .tone(TextTone::Secondary),
-                                ),
-                        )
-                        .style(if index == selected_index {
-                            ButtonStyle::Standard
-                        } else {
-                            ButtonStyle::Ghost
-                        })
-                        .alignment(ZStackAlignment::Leading)
-                        .on_click(move || {
-                            selection.set(index);
-                            connect_started_at.set(None);
-                            password.clear();
-                            password.set_focused(secured);
-                        })
-                        .height(40.0),
-                );
-            }
         }
-
-        let refresh_host = self.wifi_status.clone();
-        let refresh_networks = self.wifi_networks.clone();
-        let refresh_message = self.network_message.clone();
-        let refresh_started_at = self.wifi_connect_started_at.clone();
-        let scan = Button::new("Scan")
-            .style(ButtonStyle::Standard)
-            .on_click(move || {
-                refresh_started_at.set(None);
-                refresh_wifi(&refresh_host, &refresh_networks, &refresh_message);
-            })
-            .frame(76.0, 36.0);
 
         let connect_networks = self.wifi_networks.clone();
         let connect_selection = self.wifi_selected.clone();
@@ -318,15 +357,10 @@ impl AccountSetup {
             })
             .frame(96.0, 36.0);
 
-        let page = self.page.clone();
-        let full_name = self.full_name.clone();
-        let continue_started_at = self.wifi_connect_started_at.clone();
         let status_summary = if host.connected {
             format!("Connected to {}", host.ssid)
-        } else if host.available {
-            "Choose a Wi-Fi network or continue without one.".to_owned()
         } else {
-            "No Wi-Fi adapter found. You can set up Wi-Fi later.".to_owned()
+            "Choose a Wi-Fi network or continue without one.".to_owned()
         };
 
         Box::new(
@@ -372,7 +406,7 @@ impl AccountSetup {
                                 )
                                 .frame(240.0, 36.0),
                         )
-                        .child(scan)
+                        .child(scan.frame(76.0, 36.0))
                         .child(connect)
                         .frame(CONTENT_WIDTH, 36.0),
                 )
@@ -384,21 +418,7 @@ impl AccountSetup {
                     )
                     .frame(CONTENT_WIDTH, 22.0),
                 )
-                .child(
-                    Button::new(if host.connected {
-                        "Continue"
-                    } else {
-                        "Continue Without Network"
-                    })
-                    .style(ButtonStyle::Accent)
-                    .size(ButtonSize::Large)
-                    .on_click(move || {
-                        continue_started_at.set(None);
-                        page.set(3);
-                        full_name.set_focused(true);
-                    })
-                    .width(CONTENT_WIDTH),
-                )
+                .child(next)
                 .child(self.progress()),
         )
     }
@@ -654,23 +674,24 @@ fn refresh_wifi(
 ) {
     let mut current = match wifi::status() {
         Ok(current) => current,
-        Err(error) => {
+        Err(_) => {
+            status.set(WifiStatus::default());
             networks.set(Vec::new());
-            message.set(format!("Wi-Fi setup is unavailable: {error}"));
+            message.set("Could not check Wi-Fi status.".to_owned());
             return;
         }
     };
     if !current.available {
         status.set(current);
         networks.set(Vec::new());
-        message.set("No supported wireless adapter was detected.".to_owned());
+        message.set("No supported Wi-Fi adapter was detected.".to_owned());
         return;
     }
     if !current.enabled {
-        if let Err(error) = wifi::set_enabled(true) {
+        if wifi::set_enabled(true).is_err() {
             status.set(current);
             networks.set(Vec::new());
-            message.set(format!("Unable to enable Wi-Fi: {error}"));
+            message.set("Could not turn on Wi-Fi. Try again.".to_owned());
             return;
         }
         if let Ok(updated) = wifi::status() {
@@ -683,14 +704,14 @@ fn refresh_wifi(
             let count = found.len();
             networks.set(found);
             message.set(if count == 0 {
-                "No Wi-Fi networks were found.".to_owned()
+                "No networks found. Try moving closer to your router.".to_owned()
             } else {
                 format!("Found {count} Wi-Fi networks.")
             });
         }
-        Err(error) => {
+        Err(_) => {
             networks.set(Vec::new());
-            message.set(format!("Unable to scan for Wi-Fi: {error}"));
+            message.set("Could not scan for networks. Try again.".to_owned());
         }
     }
 }
