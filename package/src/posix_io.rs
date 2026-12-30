@@ -253,3 +253,54 @@ pub fn read_mpkg_range(
         Err(error) => Err(error),
     }
 }
+
+pub fn regular_revision(
+    path: &str,
+) -> Result<mochios_posix_client::FileRevision, mochi_user_syscall::SysError> {
+    let status = with_client(|client| {
+        client.stat_at(StatAtBase::ProcessRoot, posix::STAT_NOFOLLOW, path)
+    })?;
+    mochios_posix_client::file_revision(status).ok_or_else(|| sys_error(mochi_user_syscall::EINVAL))
+}
+
+pub fn link_backup(target: &str, backup: &str) -> Result<(), mochi_user_syscall::SysError> {
+    with_client(|client| {
+        client.link_at(StatAtBase::ProcessRoot, target, StatAtBase::ProcessRoot, backup, 0)
+    })
+}
+
+pub(super) fn replacement_guard(
+    source: mochios_posix_client::FileRevision,
+    source_node: u64,
+    destination: mochios_posix_client::FileRevision,
+    target_node: u64,
+) -> Result<mochios_posix_client::RenameGuard, mochi_user_syscall::SysError> {
+    if source.node_id != source_node || destination.node_id != target_node || source_node == target_node {
+        return Err(sys_error(mochi_user_syscall::EAGAIN));
+    }
+    Ok(mochios_posix_client::RenameGuard {
+        source,
+        destination: Some(destination),
+    })
+}
+
+pub fn replace_regular(
+    from: &str,
+    source_node: u64,
+    to: &str,
+    target_node: u64,
+) -> Result<(), mochi_user_syscall::SysError> {
+    // Linking the backup can change ctime. Read both guards after linking.
+    let source = regular_revision(from)?;
+    let destination = regular_revision(to)?;
+    let guard = replacement_guard(source, source_node, destination, target_node)?;
+    with_client(|client| {
+        client.rename_at_checked(
+            StatAtBase::ProcessRoot,
+            from,
+            StatAtBase::ProcessRoot,
+            to,
+            Some(guard),
+        )
+    }).map(|_| ())
+}

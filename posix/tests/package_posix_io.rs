@@ -27,3 +27,28 @@ fn metadata_uses_the_open_handle_and_only_its_existing_transfer_authority() {
     assert!(!source.contains("handle::seek"));
     assert!(!source.contains("handle::duplicate"));
 }
+
+#[test]
+fn update_and_rollback_require_both_expected_regular_files() {
+    let file = |node_id| mochios_posix_client::FileRevision {
+        node_id,
+        size: 99,
+        modified: (10, 1),
+        changed: (11, 2),
+    };
+    for (from, to) in [(1, 2), (2, 1)] {
+        let guard = posix_io::replacement_guard(file(from), from, file(to), to).unwrap();
+        assert_eq!(guard.source, file(from));
+        assert_eq!(guard.destination, Some(file(to)));
+        assert!(posix_io::replacement_guard(file(3), from, file(to), to).is_err());
+        assert!(posix_io::replacement_guard(file(from), from, file(3), to).is_err());
+    }
+    assert!(posix_io::replacement_guard(file(1), 1, file(1), 1).is_err());
+}
+
+#[test]
+fn package_replacement_requires_the_posix_endpoint() {
+    let expected = mochi_user_syscall::EAGAIN as i64;
+    assert_eq!(posix_io::link_backup("/a", "/b").unwrap_err().raw(), expected);
+    assert_eq!(posix_io::replace_regular("/a", 1, "/b", 2).unwrap_err().raw(), expected);
+}

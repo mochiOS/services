@@ -389,6 +389,7 @@ struct StagedUpdate {
     temporary: String,
     node: u64,
     backup: String,
+    original: u64,
 }
 
 fn manifest_physical_targets(
@@ -418,15 +419,19 @@ fn manifest_physical_targets(
     Ok(targets)
 }
 
-fn rollback_update(staged: &[StagedUpdate], committed: usize) {
-    for entry in staged[..committed].iter().rev() {
-        if let Err(error) = posix_io::remove_created(&entry.target, entry.node) {
-            if error.raw() != mochi_user_syscall::ENOENT as i64 {
-                diagnostic(&alloc::format!("package.service: preserving update backup {}", entry.backup));
-                continue;
+fn rollback_update(staged: &[StagedUpdate], linked: usize) {
+    for entry in staged[..linked].iter().rev() {
+        // A failed reply does not prove that the rename was not applied.
+        let restored = posix_io::regular_revision(&entry.target).and_then(|current| {
+            if current.node_id == entry.original {
+                posix_io::remove_created(&entry.backup, entry.original)
+            } else {
+                posix_io::replace_regular(
+                    &entry.backup, entry.original, &entry.target, entry.node,
+                )
             }
-        }
-        if let Err(error) = posix_io::rename(&entry.backup, &entry.target) {
+        });
+        if let Err(error) = restored {
             diagnostic(&alloc::format!(
                 "package.service: update restore failed path={} errno={}",
                 entry.target,
@@ -434,7 +439,7 @@ fn rollback_update(staged: &[StagedUpdate], committed: usize) {
             ));
         }
     }
-    for entry in &staged[committed..] {
+    for entry in staged {
         remove_created_file(&entry.temporary, entry.node);
     }
 }
@@ -494,26 +499,28 @@ fn update_package_files(
         stage_update_file(&mut staged, &path, manifest_bytes, FILE_MODE_644)?;
     }
 
-    let mut committed = 0usize;
+    // Reserve every backup before replacing any live name.
+    for (linked, entry) in staged.iter().enumerate() {
+        if let Err(error) = posix_io::link_backup(&entry.target, &entry.backup) {
+            rollback_update(&staged, linked);
+            return Err(error);
+        }
+    }
     for entry in &staged {
-        if let Err(error) = posix_io::rename(&entry.target, &entry.backup) {
-            rollback_update(&staged, committed);
+        if let Err(error) = posix_io::replace_regular(
+            &entry.temporary, entry.node, &entry.target, entry.original,
+        ) {
+            rollback_update(&staged, staged.len());
             return Err(error);
         }
-        if let Err(error) = posix_io::rename(&entry.temporary, &entry.target) {
-            let _ = posix_io::rename(&entry.backup, &entry.target);
-            rollback_update(&staged, committed);
-            return Err(error);
-        }
-        committed += 1;
     }
     if let Err(error) = notify_package_index_changed() {
-        rollback_update(&staged, committed);
+        rollback_update(&staged, staged.len());
         let _ = notify_package_index_changed();
         return Err(error);
     }
     for entry in &staged {
-        let _ = posix_io::remove(&entry.backup);
+        remove_created_file(&entry.backup, entry.original);
     }
     Ok(())
 }
@@ -533,16 +540,17 @@ fn stage_update_file(
         ));
     }
     let preparation = (|| {
-        require_path_present(target)?;
+        let original = posix_io::regular_revision(target)?.node_id;
         require_path_absent(&temporary)?;
         require_path_absent(&backup)?;
-        write_file(&temporary, data, mode)
+        write_file(&temporary, data, mode).map(|node| (node, original))
     })();
-    let node = preparation.inspect_err(|_| rollback_update(staged, 0))?;
+    let (node, original) = preparation.inspect_err(|_| rollback_update(staged, 0))?;
     staged.push(StagedUpdate {
         target: target.to_string(),
         temporary,
         node,
+        original,
         backup,
     });
     Ok(())
