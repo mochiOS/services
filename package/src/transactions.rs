@@ -374,6 +374,7 @@ impl Registry {
         }
         self.next = self.next.checked_add(1).ok_or_else(invalid_request)?;
         let transaction = self.next;
+        recovery::recover()?;
         self.recover_snapshots()?;
         use wire::Mutation::{EnableUpdates, DisableUpdates, AutomaticUpdate, Remove};
         if matches!(mutation, EnableUpdates | DisableUpdates | AutomaticUpdate) && !updates::store(&owner) {
@@ -599,6 +600,7 @@ impl Registry {
                             sender,
                             entry.owner.process.0,
                         )?;
+                        recovery::recover()?;
                         let previous = base(&entry.manifest.package_id)?
                             .map(|v| v.0)
                             .unwrap_or([0; 32]);
@@ -640,7 +642,6 @@ impl Registry {
                                 updates::save(id, uid, entry.mutation == EnableUpdates)?;
                             }
                             None => {
-                                updates::clear(id)?;
                                 remove_package(id)?;
                             }
                         }

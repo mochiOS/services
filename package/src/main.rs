@@ -375,21 +375,10 @@ fn require_path_absent(path: &str) -> Result<(), mochi_user_syscall::SysError> {
     }
 }
 
-fn require_path_present(path: &str) -> Result<(), mochi_user_syscall::SysError> {
-    if posix_io::path_exists(path)? {
-        Ok(())
-    } else {
-        Err(mochi_user_syscall::SysError::from_raw(
-            mochi_user_syscall::ENOENT as i64,
-        ))
-    }
-}
-
 struct StagedUpdate {
     target: String,
     temporary: String,
     node: u64,
-    backup: String,
     original: u64,
 }
 
@@ -1036,20 +1025,7 @@ fn reply_package_list(sender: u64, request_id: u64) -> Result<(), mochi_user_sys
     platform::ipc::reply(sender, &reply[..length]).map(|_| ())
 }
 
-fn rollback_removal(staged: &[(String, String)]) {
-    for (target, backup) in staged.iter().rev() {
-        if let Err(error) = posix_io::rename(backup, target) {
-            diagnostic(&alloc::format!(
-                "package.service: remove rollback failed path={} errno={}",
-                target,
-                error.errno().unwrap_or(0)
-            ));
-        }
-    }
-}
-
 fn remove_package(package_id: &str) -> Result<(), mochi_user_syscall::SysError> {
-    recovery::recover()?;
     let package_root = alloc::format!("/var/lib/packages/{package_id}");
     let manifest_path = alloc::format!("{package_root}/manifest.toml");
     let verification_path = alloc::format!("{package_root}/verification.bin");
@@ -1084,41 +1060,10 @@ fn remove_package(package_id: &str) -> Result<(), mochi_user_syscall::SysError> 
     targets.push(manifest_path);
     targets.sort();
     targets.dedup();
-    let mut staged = Vec::new();
-    for target in targets {
-        let backup = alloc::format!("{target}.mochi-remove");
-        if backup.len() >= 256 {
-            rollback_removal(&staged);
-            return Err(mochi_user_syscall::SysError::from_raw(
-                i64::from(mochios_posix_protocol::STATUS_ERANGE),
-            ));
-        }
-        if let Err(error) = require_path_absent(&backup)
-            .and_then(|_| require_path_present(&target))
-            .and_then(|_| posix_io::rename(&target, &backup))
-        {
-            rollback_removal(&staged);
-            return Err(error);
-        }
-        staged.push((target, backup));
-    }
-    if let Err(error) = notify_package_index_changed() {
-        rollback_removal(&staged);
-        let _ = notify_package_index_changed();
-        return Err(error);
-    }
-    for (_, backup) in &staged {
-        if let Err(error) = posix_io::remove(backup) {
-            diagnostic(&alloc::format!(
-                "package.service: removed package cleanup failed path={} errno={}",
-                backup,
-                error.errno().unwrap_or(0)
-            ));
-        }
-    }
+    let count = targets.len();
+    recovery::remove(package_id, targets)?;
     diagnostic(&alloc::format!(
-        "package.service: removed id={package_id} files={}",
-        staged.len()
+        "package.service: removed id={package_id} files={count}"
     ));
     Ok(())
 }

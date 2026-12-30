@@ -76,7 +76,7 @@ fn inspect(entry: &Entry, i: usize, committed: bool) -> Result<Action, Error> {
 
 fn replay(record: &str, committed: bool, at_boot: bool) -> Result<(), Error> {
     let _ = platform::logger::write_status_fmt(format_args!(
-        "package.service: verifying update journal\n"
+        "package.service: verifying transaction journal\n"
     ));
     let revision = posix_io::regular_revision(record)?;
     if revision.size > journal::LIMIT as u64 {
@@ -99,9 +99,12 @@ fn replay(record: &str, committed: bool, at_boot: bool) -> Result<(), Error> {
     for (i, (entry, action)) in entries.iter().zip(actions).enumerate().rev() {
         let backup = old_path(i);
         match action {
-            Action::Restore => {
-                posix_io::replace_regular(&backup, entry.old.node, &entry.target, entry.new.node)?
-            }
+            Action::Restore => posix_io::replace_regular(
+                &backup,
+                entry.old.node,
+                &entry.target,
+                entry.new.ok_or_else(denied)?.node,
+            )?,
             Action::Relink => posix_io::link_backup(&backup, &entry.target)?,
             Action::Keep => {}
         }
@@ -116,7 +119,9 @@ fn replay(record: &str, committed: bool, at_boot: bool) -> Result<(), Error> {
 
 fn cleanup(record: &str, node: u64, committed: bool, entries: &[Entry]) -> Result<(), Error> {
     for (i, entry) in entries.iter().enumerate() {
-        for (path, node) in [(old_path(i), entry.old.node), (new_path(i), entry.new.node)] {
+        for (path, node) in core::iter::once((old_path(i), entry.old.node))
+            .chain(entry.new.map(|new| (new_path(i), new.node)))
+        {
             if regular(&path)?.is_some() {
                 posix_io::remove_created(&path, node)?;
             }
@@ -214,12 +219,11 @@ pub(crate) fn stage(
         temporary,
         original,
         node,
-        backup: old_path(staged.len()),
     });
     Ok(())
 }
 
-fn publish(staged: &[StagedUpdate]) -> Result<(), Error> {
+fn replacements(staged: &[StagedUpdate]) -> Result<Vec<Entry>, Error> {
     let mut entries = Vec::new();
     for s in staged {
         for (index, _) in s.target.match_indices('/').skip(1) {
@@ -233,25 +237,35 @@ fn publish(staged: &[StagedUpdate]) -> Result<(), Error> {
         entries.push(Entry {
             target: s.target.clone(),
             old,
-            new,
+            new: Some(new),
         });
     }
-    let data = journal::encode(&entries).ok_or_else(denied)?;
-    if journal::decode(&data).as_ref() != Some(&entries) {
+    Ok(entries)
+}
+
+fn publish(entries: &[Entry]) -> Result<(), Error> {
+    let data = journal::encode(entries).ok_or_else(denied)?;
+    if journal::decode(&data).as_deref() != Some(entries) {
         return Err(denied());
     }
     write_file(DRAFT, &data, 0o600)?;
     posix_io::link_backup(DRAFT, PENDING)?;
     barrier(DRAFT)?;
-    for s in staged {
-        posix_io::link_backup(&s.target, &s.backup)?;
-        if posix_io::regular_revision(&s.backup)?.node_id != s.original {
+    for (i, entry) in entries.iter().enumerate() {
+        let backup = old_path(i);
+        posix_io::link_backup(&entry.target, &backup)?;
+        if posix_io::regular_revision(&backup)?.node_id != entry.old.node {
             return Err(denied());
         }
     }
     barrier(DRAFT)?;
-    for s in staged {
-        posix_io::replace_regular(&s.temporary, s.node, &s.target, s.original)?;
+    for (i, entry) in entries.iter().enumerate() {
+        match entry.new {
+            Some(new) => {
+                posix_io::replace_regular(&new_path(i), new.node, &entry.target, entry.old.node)?
+            }
+            None => posix_io::remove_created(&entry.target, entry.old.node)?,
+        }
     }
     barrier(DRAFT)?;
     notify_package_index_changed()?;
@@ -264,10 +278,37 @@ pub(crate) fn update(
 ) -> Result<(), Error> {
     begin()?;
     let mut staged = Vec::new();
-    let result = prepare(&mut staged).and_then(|_| publish(&staged));
+    finish(prepare(&mut staged).and_then(|_| replacements(&staged)))
+}
+
+pub(crate) fn remove(id: &str, mut targets: Vec<String>) -> Result<(), Error> {
+    begin()?;
+    let receipt = updates::path(id);
+    if regular(&receipt)?.is_some() {
+        targets.push(receipt);
+    }
+    let entries = targets
+        .into_iter()
+        .map(|target| {
+            for (index, _) in target.match_indices('/').skip(1) {
+                trusted_directory(&target[..index], false)?;
+            }
+            let old = identify(&target)?.ok_or_else(denied)?;
+            Ok(Entry {
+                target,
+                old,
+                new: None,
+            })
+        })
+        .collect();
+    finish(entries)
+}
+
+fn finish(entries: Result<Vec<Entry>, Error>) -> Result<(), Error> {
+    let result = entries.and_then(|entries| publish(&entries));
     journal::finish_update(result, recover, |error| {
         let _ = platform::logger::write_status_fmt(format_args!(
-            "package.service: update cleanup deferred errno={}\n",
+            "package.service: transaction cleanup deferred errno={}\n",
             error.raw()
         ));
     })

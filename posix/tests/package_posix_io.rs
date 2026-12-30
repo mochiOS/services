@@ -75,7 +75,7 @@ fn update_entry() -> journal::Entry {
     journal::Entry {
         target: "/bin/hello".into(),
         old: id(42),
-        new: id(43),
+        new: Some(id(43)),
     }
 }
 
@@ -112,7 +112,7 @@ fn replay_all_swap_and_cleanup_boundaries_including_repeated_restarts() {
     use journal::Action::*;
     let e = update_entry();
     let old = Some(e.old);
-    let new = Some(e.new);
+    let new = e.new;
     assert_eq!(e.action(false, old, None, new), Some(Keep));
     assert_eq!(e.action(false, old, old, new), Some(Keep));
     assert_eq!(e.action(false, new, old, None), Some(Restore));
@@ -187,4 +187,62 @@ fn cleanup_runs_on_prepare_failure_and_cannot_undo_a_durable_commit() {
     assert_eq!(deferred, Some("cleanup"));
     let result = journal::finish_update(Err("publish"), || Err("rollback"), |_| panic!());
     assert_eq!(result, Err("rollback"));
+}
+
+#[test]
+fn removal_restores_only_before_commit_and_rejects_mismatched_files() {
+    use journal::Action::*;
+    let mut e = update_entry();
+    let other = e.new.take();
+    let old = Some(e.old);
+    let bytes = journal::encode(core::slice::from_ref(&e)).unwrap();
+    assert!(bytes.starts_with(b"MPKGRM01"));
+    assert_eq!(
+        journal::decode(&bytes).unwrap().as_slice(),
+        core::slice::from_ref(&e)
+    );
+    for end in 0..bytes.len() {
+        assert!(journal::decode(&bytes[..end]).is_none());
+    }
+    assert_eq!(e.action(false, old, None, None), Some(Keep));
+    assert_eq!(e.action(false, old, old, None), Some(Keep));
+    assert_eq!(e.action(false, None, old, None), Some(Relink));
+    assert_eq!(e.action(false, None, None, None), None);
+    assert_eq!(e.action(true, None, old, None), Some(Keep));
+    assert_eq!(e.action(true, None, None, None), Some(Keep));
+    assert_eq!(e.action(true, old, old, None), None);
+    for committed in [false, true] {
+        assert_eq!(e.action(committed, other, old, None), None);
+        assert_eq!(e.action(committed, None, other, None), None);
+        assert_eq!(e.action(committed, None, old, other), None);
+    }
+    assert!(journal::encode(&[update_entry(), e]).is_none());
+}
+
+#[test]
+fn receipt_removal_requires_its_own_package_manifest() {
+    let entry = |target: &str| journal::Entry {
+        target: target.into(),
+        new: None,
+        ..update_entry()
+    };
+    let path = "/var/lib/package-transactions/store-app";
+    let accepts =
+        |entries: &[journal::Entry]| journal::decode(&journal::encode(entries).unwrap()).is_some();
+    assert!(accepts(&[
+        entry(path),
+        entry("/var/lib/packages/app/manifest.toml")
+    ]));
+    assert!(!accepts(&[
+        entry(path),
+        entry("/var/lib/packages/other/manifest.toml")
+    ]));
+    assert!(!accepts(&[
+        entry("/var/lib/package-transactions/store-app/child"),
+        entry("/var/lib/packages/app/child/manifest.toml")
+    ]));
+    assert!(!accepts(&[journal::Entry {
+        target: path.into(),
+        ..update_entry()
+    }]));
 }

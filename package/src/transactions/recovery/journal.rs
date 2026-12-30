@@ -3,7 +3,9 @@
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8] = b"MPKGUP01";
+const UPDATE: &[u8] = b"MPKGUP01";
+const STORE: &str = "/var/lib/package-transactions/store-";
+const REMOVE: &[u8] = b"MPKGRM01";
 pub const LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -19,7 +21,7 @@ pub struct Identity {
 pub struct Entry {
     pub target: String,
     pub old: Identity,
-    pub new: Identity,
+    pub new: Option<Identity>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,15 +39,15 @@ impl Entry {
         backup: Option<Identity>,
         staged: Option<Identity>,
     ) -> Option<Action> {
-        if backup.is_some_and(|b| b != self.old) || staged.is_some_and(|s| s != self.new) {
+        if backup.is_some_and(|b| b != self.old) || staged.is_some_and(|s| Some(s) != self.new) {
             return None;
         }
         if committed {
-            return (live == Some(self.new)).then_some(Action::Keep);
+            return (live == self.new).then_some(Action::Keep);
         }
         match live {
             Some(id) if id == self.old => Some(Action::Keep),
-            Some(id) if id == self.new && backup.is_some() => Some(Action::Restore),
+            Some(id) if Some(id) == self.new && backup.is_some() => Some(Action::Restore),
             None if backup.is_some() => Some(Action::Relink),
             _ => None,
         }
@@ -53,11 +55,15 @@ impl Entry {
 }
 
 pub fn encode(entries: &[Entry]) -> Option<Vec<u8>> {
-    let mut data = MAGIC.to_vec();
+    let removal = entries.first()?.new.is_none();
+    let mut data = if removal { REMOVE } else { UPDATE }.to_vec();
     for entry in entries {
+        if removal != entry.new.is_none() {
+            return None;
+        }
         data.extend_from_slice(&u16::try_from(entry.target.len()).ok()?.to_le_bytes());
         data.extend_from_slice(entry.target.as_bytes());
-        for id in [entry.old, entry.new] {
+        for id in core::iter::once(entry.old).chain(entry.new) {
             data.extend_from_slice(&id.node.to_le_bytes());
             data.extend_from_slice(&id.mode.to_le_bytes());
             data.extend_from_slice(&id.group.to_le_bytes());
@@ -96,7 +102,8 @@ pub fn decode(data: &[u8]) -> Option<Vec<Entry>> {
     if &Sha256::digest(body)[..] != checksum {
         return None;
     }
-    let mut input = body.strip_prefix(MAGIC)?;
+    let removal = body.starts_with(REMOVE);
+    let mut input = body.strip_prefix(if removal { REMOVE } else { UPDATE })?;
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
     while !input.is_empty() {
@@ -104,16 +111,23 @@ pub fn decode(data: &[u8]) -> Option<Vec<Entry>> {
         let (path, tail) = input.split_at_checked(length)?;
         input = tail;
         let target = core::str::from_utf8(path).ok()?;
-        if ![
-            "/bin/",
-            "/applications/",
-            "/libraries/",
-            "/binary/resources/",
-            "/binary/services/",
-            "/var/lib/packages/",
-        ]
-        .iter()
-        .any(|prefix| target.starts_with(prefix))
+        let receipt = target.strip_prefix(STORE);
+        if let Some(id) = receipt {
+            if !removal || id.is_empty() || id.contains('/') {
+                return None;
+            }
+        }
+        if (receipt.is_none()
+            && ![
+                "/bin/",
+                "/applications/",
+                "/libraries/",
+                "/binary/resources/",
+                "/binary/services/",
+                "/var/lib/packages/",
+            ]
+            .iter()
+            .any(|prefix| target.starts_with(prefix)))
             || target.contains(['\\', '\0'])
             || target[1..]
                 .split('/')
@@ -123,8 +137,12 @@ pub fn decode(data: &[u8]) -> Option<Vec<Entry>> {
             return None;
         }
         let old = identity(&mut input)?;
-        let new = identity(&mut input)?;
-        if old.node == new.node || old.node >> 32 != new.node >> 32 {
+        let new = if removal {
+            None
+        } else {
+            Some(identity(&mut input)?)
+        };
+        if new.is_some_and(|id| old.node == id.node || old.node >> 32 != id.node >> 32) {
             return None;
         }
         entries.push(Entry {
@@ -132,6 +150,12 @@ pub fn decode(data: &[u8]) -> Option<Vec<Entry>> {
             old,
             new,
         });
+    }
+    for id in seen.iter().filter_map(|path| path.strip_prefix(STORE)) {
+        let manifest = alloc::format!("/var/lib/packages/{id}/manifest.toml");
+        if !seen.contains(manifest.as_str()) {
+            return None;
+        }
     }
     (!entries.is_empty()).then_some(entries)
 }

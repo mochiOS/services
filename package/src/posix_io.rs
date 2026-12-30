@@ -134,17 +134,6 @@ pub fn remove(path: &str) -> Result<(), mochi_user_syscall::SysError> {
     with_client(|client| client.unlink_at(StatAtBase::ProcessRoot, 0, path))
 }
 
-pub fn rename(old_path: &str, new_path: &str) -> Result<(), mochi_user_syscall::SysError> {
-    with_client(|client| {
-        client.rename_at(
-            StatAtBase::ProcessRoot,
-            old_path,
-            StatAtBase::ProcessRoot,
-            new_path,
-        )
-    })
-}
-
 pub fn path_exists(path: &str) -> Result<bool, mochi_user_syscall::SysError> {
     match with_client(|client| client.stat_at(StatAtBase::ProcessRoot, 0, path)) {
         Ok(_) => Ok(true),
