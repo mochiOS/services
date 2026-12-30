@@ -227,3 +227,6 @@ fn real_pty_children_receive_input_signals_pipeline_and_stop_resume_without_shel
     master.write_all(b"exit\n").unwrap();
     assert!(child.0.wait().unwrap().success());
 }
+
+#[path = "../../../applications/terminal/src/protected.rs"]
+mod protected;
