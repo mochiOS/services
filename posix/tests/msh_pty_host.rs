@@ -32,14 +32,9 @@ fn parse_external_options(args: &[String]) -> io::Result<(Policy, &[String])> {
 fn resolve_command_path(path: &str) -> io::Result<String> {
     Ok(path.to_owned())
 }
-fn apply_redirects(_: &mut Command, redirects: &[syntax::Redirect]) -> io::Result<()> {
-    assert!(redirects.is_empty());
-    Ok(())
-}
-fn builtin_output(redirects: &[syntax::Redirect]) -> io::Result<Box<dyn Write>> {
-    assert!(redirects.is_empty());
-    Ok(Box::new(io::stdout()))
-}
+#[path = "../../../binaries/msh/src/redirect.rs"]
+mod redirect;
+use redirect::{apply_redirects, builtin_output};
 fn drain_terminal_feedback() -> io::Result<()> {
     Ok(())
 }
@@ -155,6 +150,24 @@ fn real_pty_children_receive_input_signals_pipeline_and_stop_resume_without_shel
         .unwrap();
     let output = until(&mut master, "msh311$ ");
     assert!(output.contains("\r\npipeline311\r\n"), "{output}");
+    let dir = std::env::temp_dir().join(format!("msh-pty-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let out = dir.join("out");
+    let err = dir.join("err");
+    std::fs::write(&err, "stale").unwrap();
+    writeln!(master, "/bin/sh -c 'echo ok; echo first >&2; exit 7' > '{}' 2>'{}'",
+        out.display(), err.display()).unwrap();
+    until(&mut master, "msh311$ ");
+    master.write_all(b"echo status=$?\n").unwrap();
+    assert!(until(&mut master, "msh311$ ").contains("\r\nstatus=7\r\n"));
+    writeln!(master, "/bin/sh -c 'echo second >&2' 2>> '{}' | /bin/cat", err.display()).unwrap();
+    until(&mut master, "msh311$ ");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "ok\n");
+    assert_eq!(std::fs::read_to_string(&err).unwrap(), "first\nsecond\n");
+    std::fs::remove_file(out).unwrap();
+    std::fs::remove_file(err).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+
     for (command, expected) in [
         ("/bin/false", 1),
         ("/bin/false | /bin/true", 0),
