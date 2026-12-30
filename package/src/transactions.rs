@@ -118,6 +118,7 @@ fn directory() -> Result<(), Error> {
     }
     trusted_directory(ROOT, true)
 }
+
 fn capture(input: u32, id: u64) -> Result<Snapshot, Error> {
     let stat = posix_io::with_client(|c| c.fstat(reference(input)))?;
     let length = u64::try_from(stat.size).map_err(|_| invalid_request())?;
@@ -138,7 +139,7 @@ fn capture(input: u32, id: u64) -> Result<Snapshot, Error> {
         O_WRONLY | O_CREAT | O_EXCL,
         0o600,
     )?);
-    let mut buffer = [0; 16384];
+    let mut buffer = posix_io::transfer_buffer(length)?;
     let mut offset = 0;
     let mut digest = Sha256::new();
     while offset < length {
@@ -165,23 +166,14 @@ fn capture(input: u32, id: u64) -> Result<Snapshot, Error> {
     snapshot.digest = digest.finalize().into();
     Ok(snapshot)
 }
-fn hash_file(path: &str) -> Result<[u8; 32], Error> {
+fn hash_file(path: &str, size: u64) -> Result<[u8; 32], Error> {
     let input = Reference(posix_io::open_path(path, 0, 0)?);
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 16384];
-    let mut offset = 0;
-    loop {
-        let n = platform::handle::read_at(input.0, &mut buffer, offset)?;
-        if n == 0 {
-            break;
-        }
-        offset += n as u64;
-        if n > buffer.len() || offset > wire::MAX_PACKAGE_BYTES {
-            return Err(invalid_request());
-        }
-        hash.update(&buffer[..n]);
+    if size > wire::MAX_PACKAGE_BYTES {
+        return Err(invalid_request());
     }
-    Ok(hash.finalize().into())
+    posix_io::hash_exact(size, |offset, buffer| {
+        platform::handle::read_at(input.0, buffer, offset)
+    })
 }
 fn base(id: &str) -> Result<Option<([u8; 32], platform::package::PackageManifest, String)>, Error> {
     let root = alloc::format!("/var/lib/packages/{id}");
@@ -613,7 +605,7 @@ impl Registry {
                         let automatic = entry.mutation == AutomaticUpdate;
                         match entry.snapshot.as_ref() {
                             Some(snapshot) => {
-                                if hash_file(&snapshot.path)? != snapshot.digest {
+                                if hash_file(&snapshot.path, snapshot.size)? != snapshot.digest {
                                     return Err(denied());
                                 }
                                 if automatic {

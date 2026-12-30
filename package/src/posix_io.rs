@@ -293,3 +293,39 @@ pub fn replace_regular(
         )
     }).map(|_| ())
 }
+
+// Limit scratch space to one shared provider transfer, off the service stack.
+pub(super) fn transfer_buffer(size: u64) -> Result<Vec<u8>, mochi_user_syscall::SysError> {
+    let len = size.min(mnu_abi::provider::MAX_SHARED_READ_LEN as u64) as usize;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| sys_error(mochi_user_syscall::ENOMEM))?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+pub(super) fn hash_exact(
+    size: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, mochi_user_syscall::SysError>,
+) -> Result<[u8; 32], mochi_user_syscall::SysError> {
+    use sha2::{Digest, Sha256};
+
+    let mut buffer = transfer_buffer(size)?;
+    let mut hash = Sha256::new();
+    let mut offset = 0;
+    while offset < size {
+        let wanted = (size - offset).min(buffer.len() as u64) as usize;
+        let count = read(offset, &mut buffer[..wanted])?;
+        if count == 0 || count > wanted {
+            return Err(sys_error(mochi_user_syscall::EIO));
+        }
+        hash.update(&buffer[..count]);
+        offset += count as u64;
+    }
+    // Never accept a valid prefix of a longer file, including an empty prefix.
+    if read(offset, &mut [0])? != 0 {
+        return Err(sys_error(mochi_user_syscall::EIO));
+    }
+    Ok(hash.finalize().into())
+}

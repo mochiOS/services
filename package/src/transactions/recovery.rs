@@ -32,26 +32,18 @@ fn identify(path: &str) -> Result<Option<Identity>, Error> {
     };
     let revision = mochios_posix_client::file_revision(stat).ok_or_else(denied)?;
     let file = Reference(posix_io::open_path(path, 0, 0)?);
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 16384];
-    let mut size = 0;
-    loop {
-        let len = platform::handle::read(file.0, &mut buffer)?;
-        if len == 0 {
-            break;
-        }
-        hash.update(&buffer[..len]);
-        size += len as u64;
-    }
-    if size != revision.size || posix_io::regular_revision(path)? != revision {
+    let digest = posix_io::hash_exact(revision.size, |_, buffer| {
+        platform::handle::read(file.0, buffer)
+    })?;
+    if posix_io::regular_revision(path)? != revision {
         return Err(denied());
     }
     Ok(Some(Identity {
         node: revision.node_id,
-        size,
+        size: revision.size,
         group: stat.gid,
         mode: stat.mode,
-        digest: hash.finalize().into(),
+        digest,
     }))
 }
 
@@ -214,6 +206,18 @@ pub(crate) struct Staging {
 
 impl Staging {
     pub(crate) fn file(&mut self, target: &str, data: &[u8], mode: u64) -> Result<(), Error> {
+        self.file_with_digest(target, data, mode, Sha256::digest(data).into())
+    }
+
+    // Payloads already have a verified manifest digest. Compare the independent
+    // disk readback with it directly, without hashing the same input twice.
+    pub(crate) fn file_with_digest(
+        &mut self,
+        target: &str,
+        data: &[u8],
+        mode: u64,
+        expected: [u8; 32],
+    ) -> Result<(), Error> {
         // Preserve the standard creation mask for existing packages.
         let mode = if self.mutation == PackageMutation::Install {
             mode & !0o022
@@ -246,10 +250,7 @@ impl Staging {
         let temporary = new_path(self.entries.len());
         let node = write_file(&temporary, data, mode)?;
         let new = identify(&temporary)?.ok_or_else(denied)?;
-        if new.node != node
-            || new.size != data.len() as u64
-            || new.digest[..] != Sha256::digest(data)[..]
-        {
+        if new.node != node || new.size != data.len() as u64 || new.digest != expected {
             return Err(denied());
         }
         self.entries.push(Entry {

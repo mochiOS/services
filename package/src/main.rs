@@ -401,7 +401,7 @@ fn verified_payload(
     offset: u64,
     size: u64,
     digest: &str,
-) -> Result<Vec<u8>, mochi_user_syscall::SysError> {
+) -> Result<(Vec<u8>, [u8; 32]), mochi_user_syscall::SysError> {
     let expected = decode_sha256_digest(digest).ok_or_else(|| {
         mochi_user_syscall::SysError::from_raw(mochi_user_syscall::EINVAL as i64)
     })?;
@@ -411,7 +411,7 @@ fn verified_payload(
             i64::from(package_protocol::STATUS_PAYLOAD_MISMATCH),
         ));
     }
-    Ok(data)
+    Ok((data, expected))
 }
 
 fn validate_update_targets(
@@ -719,8 +719,8 @@ fn install_package(
         mutation,
         |staged| {
             for (target, offset, size, mode, digest) in install_files {
-                let data = verified_payload(mpkg_path, offset, size, &digest)?;
-                staged.file(&target, &data, mode)?;
+                let (data, expected) = verified_payload(mpkg_path, offset, size, &digest)?;
+                staged.file_with_digest(&target, &data, mode, expected)?;
             }
             staged.file(&verification_path, &verification_bytes, FILE_MODE_644)?;
             staged.file(&manifest_path, &index.manifest, FILE_MODE_644)?;

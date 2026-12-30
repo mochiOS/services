@@ -367,3 +367,38 @@ fn replay_checks_all_targets_then_resumes_reverse_cleanup_after_io_error() {
         }
     }
 }
+
+#[test]
+fn package_hash_bounds_provider_reads_and_probes_eof() {
+    use sha2::{Digest, Sha256};
+
+    let window = mnu_abi::provider::MAX_SHARED_READ_LEN;
+    for size in [0, 1, window - 1, window, window + 1] {
+        let data = vec![42u8; size];
+        let mut position = 0;
+        let mut probes = 0;
+        let digest = posix_io::hash_exact(size as u64, |offset, buffer| {
+            assert_eq!(offset as usize, position);
+            if position == size {
+                assert_eq!(buffer.len(), 1);
+                probes += 1;
+                return Ok(0);
+            }
+            assert_eq!(buffer.len(), (size - position).min(window));
+            let count = buffer.len().min(8191);
+            buffer[..count].copy_from_slice(&data[position..position + count]);
+            position += count;
+            Ok(count)
+        }).unwrap();
+        assert_eq!(digest[..], Sha256::digest(&data)[..]);
+        assert_eq!(probes, 1);
+    }
+}
+
+#[test]
+fn package_hash_rejects_short_long_and_invalid_reads() {
+    assert!(posix_io::hash_exact(1, |_, _| Ok(0)).is_err());
+    assert!(posix_io::hash_exact(0, |_, _| Ok(1)).is_err());
+    assert!(posix_io::hash_exact(1, |_, _| Ok(1)).is_err());
+    assert!(posix_io::hash_exact(1, |_, _| Ok(2)).is_err());
+}
