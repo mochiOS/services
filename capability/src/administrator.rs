@@ -166,6 +166,7 @@ impl Request {
                 matched = Some((path, record));
             }
         }
+        let binding = matched.map(|(path, _)| path.as_str());
         let (identity, mut capabilities, catalog) = if let Some((path, record)) = matched {
             let verified = crate::resolver::verified_manifest(
                 &record.manifest_path,
@@ -206,33 +207,46 @@ impl Request {
             )?;
             (identity.clone(), capabilities.to_vec(), catalog)
         };
-        // sudo assigns a POSIX administrator filesystem scope. It does not
-        // turn arbitrary code into a native policy/device/security broker.
-        for cap in &capabilities {
-            let safe = mnu_abi::capability::metadata(cap).is_some_and(|m| m.user_grantable)
-                || matches!(
-                    cap.as_str(),
-                    "fs.read.all"
-                        | "fs.write.all"
-                        | "fs.read.applications"
-                        | "ipc.client"
-                        | "ipc.server"
-                        | "process.spawn"
-                        | "system.random.read"
-                        | "system.time.read"
-                        | "account.other.read"
-                        | "account.other.modify"
-                        | "package.install"
-                        | "package.remove"
-                        | "package.update"
-                );
-            if !safe {
+        if capabilities.iter().any(|cap| cap == "package.inspect") {
+            if !crate::package_inspection::allowed(
+                identity.provenance,
+                &identity.package_id,
+                binding,
+                request.path,
+                request.arguments.iter(),
+            ) {
                 return Err(denied());
             }
-        }
-        for name in ["fs.read.all", "fs.write.all", "ipc.client", "process.spawn"] {
-            if !capabilities.iter().any(|cap| cap == name) {
-                capabilities.push(name.into());
+            capabilities.retain(|cap| crate::package_inspection::required(cap));
+        } else {
+            // sudo assigns a POSIX administrator filesystem scope. It does not
+            // turn arbitrary code into a native policy/device/security broker.
+            for cap in &capabilities {
+                let safe = mnu_abi::capability::metadata(cap).is_some_and(|m| m.user_grantable)
+                    || matches!(
+                        cap.as_str(),
+                        "fs.read.all"
+                            | "fs.write.all"
+                            | "fs.read.applications"
+                            | "ipc.client"
+                            | "ipc.server"
+                            | "process.spawn"
+                            | "system.random.read"
+                            | "system.time.read"
+                            | "account.other.read"
+                            | "account.other.modify"
+                            | "package.install"
+                            | "package.remove"
+                            | "package.update"
+                    );
+                if !safe {
+                    return Err(denied());
+                }
+            }
+            for name in ["fs.read.all", "fs.write.all", "ipc.client", "process.spawn"] {
+                if !capabilities.iter().any(|cap| cap == name) {
+                    capabilities.push(name.into());
+                }
             }
         }
         catalog.validate(
