@@ -50,6 +50,7 @@ fn package_reply_preserves_native_failures_in_both_wire_formats() {
         for legacy in [true, false] {
             for (raw, expected) in [
                 (0, 0), (-13, 13), (13, 13),
+                (i64::from(package_protocol::STATUS_PAYLOAD_MISMATCH), 74),
                 (i64::from(STATUS_ERANGE), 34),
                 (Error::LimitExceeded.into_raw() as i64, 75),
                 (Error::InvalidAddress.into_raw() as i64, 14),

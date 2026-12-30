@@ -451,7 +451,7 @@ fn verified_payload(
     let data = posix_io::read_mpkg_range(path, offset, size)?;
     if Sha256::digest(&data).as_slice() != expected {
         return Err(mochi_user_syscall::SysError::from_raw(
-            mochi_user_syscall::EACCES as i64,
+            i64::from(package_protocol::STATUS_PAYLOAD_MISMATCH),
         ));
     }
     Ok(data)
