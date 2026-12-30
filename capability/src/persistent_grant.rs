@@ -248,6 +248,23 @@ pub(crate) fn read_dir_names(path: &str) -> Result<Vec<String>, mochi_user_sysca
     result.and_then(|names| closed.map(|_| names))
 }
 
+pub(crate) fn package_recovery_pending() -> Result<bool, mochi_user_syscall::SysError> {
+    let root = StatAtBase::ProcessRoot;
+    let status = with_client(|client| client.volume_status_at(root, "/"))?;
+    if status.flags & mochios_filesystem_protocol::volume_status::READ_ONLY != 0 {
+        for marker in ["pending", "committed"] {
+            let path = alloc::format!("/var/lib/package-transactions/update/{marker}");
+            match with_client(|client| {
+                client.stat_at(StatAtBase::ProcessRoot, mochios_posix_protocol::STAT_NOFOLLOW, &path)
+            }) {
+                Err(error) if error.raw() == mochi_user_syscall::ENOENT as i64 => {}
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn path_exists(path: &str) -> Result<bool, mochi_user_syscall::SysError> {
     match with_client(|client| client.stat_at(StatAtBase::ProcessRoot, 0, path)) {
         Ok(_) => Ok(true),

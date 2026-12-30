@@ -978,9 +978,11 @@ impl BootstrapOperations for Runtime {
                     self.logger_endpoint,
                 ) {
                     boot_status(format_args!(
-                        "service-manager.service: capability POSIX endpoint install failed errno={}",
+                        "service-manager.service: early POSIX endpoint install failed errno={}",
                         crate::spawn_support::errno(error)
                     ));
+                    // Failure here prevents the normal desktop-ready flush.
+                    let _ = platform::logger::flush_pending();
                     return false;
                 }
                 self.posix_endpoint = Some(endpoint);

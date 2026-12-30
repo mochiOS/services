@@ -49,6 +49,142 @@ fn update_and_rollback_require_both_expected_regular_files() {
 #[test]
 fn package_replacement_requires_the_posix_endpoint() {
     let expected = mochi_user_syscall::EAGAIN as i64;
-    assert_eq!(posix_io::link_backup("/a", "/b").unwrap_err().raw(), expected);
-    assert_eq!(posix_io::replace_regular("/a", 1, "/b", 2).unwrap_err().raw(), expected);
+    assert_eq!(
+        posix_io::link_backup("/a", "/b").unwrap_err().raw(),
+        expected
+    );
+    assert_eq!(
+        posix_io::replace_regular("/a", 1, "/b", 2)
+            .unwrap_err()
+            .raw(),
+        expected
+    );
+}
+
+#[path = "../../package/src/transactions/recovery/journal.rs"]
+mod journal;
+
+fn update_entry() -> journal::Entry {
+    let id = |node| journal::Identity {
+        node,
+        mode: 0o100755,
+        group: 0,
+        size: 10,
+        digest: [node as u8; 32],
+    };
+    journal::Entry {
+        target: "/bin/hello".into(),
+        old: id(42),
+        new: id(43),
+    }
+}
+
+#[test]
+fn reject_partial_records_collisions_and_out_of_scope_paths() {
+    let bytes = journal::encode(&[update_entry()]).unwrap();
+    assert_eq!(journal::decode(&bytes).unwrap(), [update_entry()]);
+    for end in 0..bytes.len() {
+        assert!(journal::decode(&bytes[..end]).is_none());
+    }
+    for index in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        damaged[index] ^= 1;
+        assert!(journal::decode(&damaged).is_none());
+    }
+    for name in [
+        "/bin/../etc/config",
+        "/etc/config",
+        "/bin//x",
+        "/bin/.",
+        "/bin/",
+    ] {
+        let mut e = update_entry();
+        e.target = name.into();
+        assert!(journal::decode(&journal::encode(&[e]).unwrap()).is_none());
+    }
+    assert!(
+        journal::decode(&journal::encode(&[update_entry(), update_entry()]).unwrap()).is_none()
+    );
+}
+
+#[test]
+fn replay_all_swap_and_cleanup_boundaries_including_repeated_restarts() {
+    use journal::Action::*;
+    let e = update_entry();
+    let old = Some(e.old);
+    let new = Some(e.new);
+    assert_eq!(e.action(false, old, None, new), Some(Keep));
+    assert_eq!(e.action(false, old, old, new), Some(Keep));
+    assert_eq!(e.action(false, new, old, None), Some(Restore));
+    assert_eq!(e.action(false, None, old, None), Some(Relink));
+    assert_eq!(e.action(false, old, None, None), Some(Keep));
+    assert_eq!(e.action(true, new, old, None), Some(Keep));
+    assert_eq!(e.action(true, new, None, None), Some(Keep));
+    assert_eq!(e.action(true, old, old, None), None);
+    assert_eq!(e.action(false, new, None, None), None);
+    let other = Some(journal::Identity {
+        digest: [0; 32],
+        ..e.old
+    });
+    assert_eq!(e.action(false, other, old, None), None);
+    assert_eq!(e.action(false, new, other, None), None);
+    assert_eq!(e.action(false, old, None, other), None);
+}
+
+#[test]
+fn journal_links_must_identify_one_draft_even_during_cleanup() {
+    let id = Some(73);
+    assert_eq!(journal::committed(id, id, None), Some(false));
+    assert_eq!(journal::committed(id, id, id), Some(true));
+    assert_eq!(journal::committed(id, None, id), Some(true));
+    assert_eq!(journal::committed(id, None, None), None);
+    assert_eq!(journal::committed(None, id, id), None);
+    assert_eq!(journal::committed(id, Some(74), id), None);
+    assert_eq!(journal::committed(id, id, Some(74)), None);
+}
+
+#[test]
+fn rollback_keeps_the_marker_until_refresh_succeeds() {
+    let mut pending = true;
+    for response in [Err("offline"), Ok(())] {
+        assert!(pending);
+        let result = journal::finish_replay(
+            false,
+            false,
+            || response,
+            || {
+                pending = false;
+                Ok(())
+            },
+        );
+        assert_eq!(result, response);
+    }
+    assert!(!pending);
+    for (committed, boot) in [(true, false), (false, true)] {
+        assert_eq!(
+            journal::finish_replay(committed, boot, || panic!(), || Ok::<_, ()>(())),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn cleanup_runs_on_prepare_failure_and_cannot_undo_a_durable_commit() {
+    let mut cleaned = false;
+    let result = journal::finish_update(
+        Err("prepare"),
+        || {
+            cleaned = true;
+            Ok(())
+        },
+        |_| panic!(),
+    );
+    assert!(cleaned);
+    assert_eq!(result, Err("prepare"));
+    let mut deferred = None;
+    let result = journal::finish_update(Ok(()), || Err("cleanup"), |e| deferred = Some(e));
+    assert_eq!(result, Ok(()));
+    assert_eq!(deferred, Some("cleanup"));
+    let result = journal::finish_update(Err("publish"), || Err("rollback"), |_| panic!());
+    assert_eq!(result, Err("rollback"));
 }

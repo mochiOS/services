@@ -1,0 +1,274 @@
+//! One synchronous writer. All side files live on the protected Data volume.
+//! Publishing a hard link to the flushed draft starts the rollback window.
+//! A second link commits it after the live names and resolver have switched.
+use super::*;
+mod journal;
+use journal::{Action, Entry, Identity};
+
+const DIR: &str = "/var/lib/package-transactions/update";
+const DRAFT: &str = "/var/lib/package-transactions/update/draft";
+const PENDING: &str = "/var/lib/package-transactions/update/pending";
+const COMMITTED: &str = "/var/lib/package-transactions/update/committed";
+
+fn new_path(i: usize) -> String {
+    alloc::format!("{DIR}/new-{i}")
+}
+fn old_path(i: usize) -> String {
+    alloc::format!("{DIR}/old-{i}")
+}
+
+fn regular(path: &str) -> Result<Option<posix::FileStatus>, Error> {
+    match posix_io::with_client(|c| c.stat_at(StatAtBase::ProcessRoot, posix::STAT_NOFOLLOW, path))
+    {
+        Ok(s) if s.uid == 0 && s.mode & 0o170022 == 0o100000 => Ok(Some(s)),
+        Err(e) if e.raw() == -2 => Ok(None),
+        _ => Err(denied()),
+    }
+}
+
+fn identify(path: &str) -> Result<Option<Identity>, Error> {
+    let Some(stat) = regular(path)? else {
+        return Ok(None);
+    };
+    let revision = mochios_posix_client::file_revision(stat).ok_or_else(denied)?;
+    let file = Reference(posix_io::open_path(path, 0, 0)?);
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16384];
+    let mut size = 0;
+    loop {
+        let len = platform::handle::read(file.0, &mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        hash.update(&buffer[..len]);
+        size += len as u64;
+    }
+    if size != revision.size || posix_io::regular_revision(path)? != revision {
+        return Err(denied());
+    }
+    Ok(Some(Identity {
+        node: revision.node_id,
+        size,
+        group: stat.gid,
+        mode: stat.mode,
+        digest: hash.finalize().into(),
+    }))
+}
+
+fn barrier(path: &str) -> Result<(), Error> {
+    let file = Reference(posix_io::open_path(path, 0, 0)?);
+    posix_io::sync(file.0)
+}
+
+fn inspect(entry: &Entry, i: usize, committed: bool) -> Result<Action, Error> {
+    for (index, _) in entry.target.match_indices('/').skip(1) {
+        trusted_directory(&entry.target[..index], false)?;
+    }
+    entry
+        .action(
+            committed,
+            identify(&entry.target)?,
+            identify(&old_path(i))?,
+            identify(&new_path(i))?,
+        )
+        .ok_or_else(denied)
+}
+
+fn replay(record: &str, committed: bool, at_boot: bool) -> Result<(), Error> {
+    let _ = platform::logger::write_status_fmt(format_args!(
+        "package.service: verifying update journal\n"
+    ));
+    let revision = posix_io::regular_revision(record)?;
+    if revision.size > journal::LIMIT as u64 {
+        return Err(denied());
+    }
+    let entries = journal::decode(&posix_io::read_to_end_path(record)?).ok_or_else(denied)?;
+    // Reject any unexpected file before starting recovery, including links.
+    let _ = platform::logger::write_status_fmt(format_args!(
+        "package.service: checking {} changed files\n",
+        entries.len()
+    ));
+    let actions = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| inspect(e, i, committed))
+        .collect::<Result<Vec<_>, _>>()?;
+    let _ = platform::logger::write_status_fmt(format_args!(
+        "package.service: applying journal decisions\n"
+    ));
+    for (i, (entry, action)) in entries.iter().zip(actions).enumerate().rev() {
+        let backup = old_path(i);
+        match action {
+            Action::Restore => {
+                posix_io::replace_regular(&backup, entry.old.node, &entry.target, entry.new.node)?
+            }
+            Action::Relink => posix_io::link_backup(&backup, &entry.target)?,
+            Action::Keep => {}
+        }
+    }
+    barrier(record)?;
+    // Keep the pending marker until the live resolver acknowledges rollback.
+    // During boot the resolver receives its endpoint only after this replay.
+    journal::finish_replay(committed, at_boot, notify_package_index_changed, || {
+        cleanup(record, revision.node_id, committed, &entries)
+    })
+}
+
+fn cleanup(record: &str, node: u64, committed: bool, entries: &[Entry]) -> Result<(), Error> {
+    for (i, entry) in entries.iter().enumerate() {
+        for (path, node) in [(old_path(i), entry.old.node), (new_path(i), entry.new.node)] {
+            if regular(&path)?.is_some() {
+                posix_io::remove_created(&path, node)?;
+            }
+        }
+    }
+    barrier(record)?;
+    if committed && regular(PENDING)?.is_some() {
+        posix_io::remove_created(PENDING, node)?;
+        barrier(record)?;
+    }
+    posix_io::remove_created(record, node)?;
+    barrier(DRAFT)
+}
+
+pub(crate) fn recover_at_boot() -> Result<(), Error> {
+    let status = posix_io::with_client(|c| c.volume_status_at(StatAtBase::ProcessRoot, "/"))?;
+    if status.flags & mochios_filesystem_protocol::volume_status::READ_ONLY != 0 {
+        // Never repair a protected mount. Capability keeps the built-in
+        // generation while the pending transaction awaits offline repair.
+        return Ok(());
+    }
+    recover_inner(true)
+}
+
+pub(crate) fn recover() -> Result<(), Error> {
+    recover_inner(false)
+}
+
+fn recover_inner(at_boot: bool) -> Result<(), Error> {
+    match trusted_directory(DIR, true) {
+        Err(e) if e.raw() == -2 => return Ok(()),
+        result => result?,
+    }
+    for path in ["/", "/var", "/var/lib"] {
+        trusted_directory(path, false)?;
+    }
+    trusted_directory(ROOT, true)?;
+    let marker = |path| -> Result<_, Error> {
+        regular(path)?
+            .map(|stat| {
+                mochios_posix_client::file_revision(stat)
+                    .map(|r| r.node_id)
+                    .ok_or_else(denied)
+            })
+            .transpose()
+    };
+    let pending = marker(PENDING)?;
+    let committed = marker(COMMITTED)?;
+    if pending.is_some() || committed.is_some() {
+        let keep = journal::committed(marker(DRAFT)?, pending, committed).ok_or_else(denied)?;
+        replay(if keep { COMMITTED } else { PENDING }, keep, at_boot)?;
+    }
+    // Before pending is published no live path can have changed.
+    for name in posix_io::read_dir_names(DIR)? {
+        if name == "." || name == ".." {
+            continue;
+        }
+        if name != "draft"
+            && !name
+                .strip_prefix("new-")
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+        {
+            return Err(denied());
+        }
+        let path = alloc::format!("{DIR}/{name}");
+        trusted_record(&path)?;
+        posix_io::remove_created(&path, posix_io::regular_revision(&path)?.node_id)?;
+    }
+    Ok(())
+}
+
+fn begin() -> Result<(), Error> {
+    directory()?;
+    match posix_io::create_dir(DIR, 0o700) {
+        Err(e) if e.raw() == -17 => {}
+        result => result?,
+    }
+    trusted_directory(DIR, true)
+}
+
+pub(crate) fn stage(
+    staged: &mut Vec<StagedUpdate>,
+    target: &str,
+    data: &[u8],
+    mode: u64,
+) -> Result<(), Error> {
+    if mode & 0o022 != 0 {
+        return Err(denied());
+    }
+    let temporary = new_path(staged.len());
+    let original = posix_io::regular_revision(target)?.node_id;
+    let node = write_file(&temporary, data, mode)?;
+    staged.push(StagedUpdate {
+        target: target.into(),
+        temporary,
+        original,
+        node,
+        backup: old_path(staged.len()),
+    });
+    Ok(())
+}
+
+fn publish(staged: &[StagedUpdate]) -> Result<(), Error> {
+    let mut entries = Vec::new();
+    for s in staged {
+        for (index, _) in s.target.match_indices('/').skip(1) {
+            trusted_directory(&s.target[..index], false)?;
+        }
+        let old = identify(&s.target)?.ok_or_else(denied)?;
+        let new = identify(&s.temporary)?.ok_or_else(denied)?;
+        if old.node != s.original || new.node != s.node {
+            return Err(denied());
+        }
+        entries.push(Entry {
+            target: s.target.clone(),
+            old,
+            new,
+        });
+    }
+    let data = journal::encode(&entries).ok_or_else(denied)?;
+    if journal::decode(&data).as_ref() != Some(&entries) {
+        return Err(denied());
+    }
+    write_file(DRAFT, &data, 0o600)?;
+    posix_io::link_backup(DRAFT, PENDING)?;
+    barrier(DRAFT)?;
+    for s in staged {
+        posix_io::link_backup(&s.target, &s.backup)?;
+        if posix_io::regular_revision(&s.backup)?.node_id != s.original {
+            return Err(denied());
+        }
+    }
+    barrier(DRAFT)?;
+    for s in staged {
+        posix_io::replace_regular(&s.temporary, s.node, &s.target, s.original)?;
+    }
+    barrier(DRAFT)?;
+    notify_package_index_changed()?;
+    posix_io::link_backup(DRAFT, COMMITTED)?;
+    barrier(DRAFT)
+}
+
+pub(crate) fn update(
+    prepare: impl FnOnce(&mut Vec<StagedUpdate>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    begin()?;
+    let mut staged = Vec::new();
+    let result = prepare(&mut staged).and_then(|_| publish(&staged));
+    journal::finish_update(result, recover, |error| {
+        let _ = platform::logger::write_status_fmt(format_args!(
+            "package.service: update cleanup deferred errno={}\n",
+            error.raw()
+        ));
+    })
+}

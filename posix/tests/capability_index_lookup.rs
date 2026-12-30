@@ -4,17 +4,24 @@ use mochi_user_platform::syscall::{self, SysError};
 use std::cell::Cell;
 
 thread_local! {
+    static RECOVERY_PENDING: Cell<bool> = const { Cell::new(false) };
     static IO_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 mod persistent_grant {
     use super::*;
+    pub(crate) fn package_recovery_pending() -> Result<bool, SysError> {
+        Ok(RECOVERY_PENDING.get())
+    }
     pub(crate) fn read_dir_names(path: &str) -> Result<Vec<String>, SysError> {
         IO_CALLS.set(IO_CALLS.get() + 1);
         match path {
             "/system/packages" => Ok(vec!["test".into()]),
             "/system/packages/test" => Ok(vec!["manifest.toml".into()]),
-            "/var/lib/packages" => Err(SysError::from_raw(syscall::ENOENT as i64)),
+            "/var/lib/packages" => {
+                assert!(!RECOVERY_PENDING.get());
+                Err(SysError::from_raw(syscall::ENOENT as i64))
+            }
             _ => panic!("unexpected lookup {path}"),
         }
     }
@@ -78,4 +85,12 @@ fn bootstrap_traversal_and_reads_propagate_errors_instead_of_skipping_them() {
     assert!(source.contains("bootstrap_manifest_paths(crate::bootstrap_file::read_dir_names)?"));
     assert!(source.contains("crate::bootstrap_file::read_file(&manifest_path)?"));
     assert!(!source.contains("platform::file::"));
+}
+
+#[test]
+fn pending_recovery_keeps_builtins_without_reading_data_manifests() {
+    RECOVERY_PENDING.set(true);
+    let index = package_index::build_runtime_package_index().unwrap();
+    RECOVERY_PENDING.set(false);
+    assert!(!index.by_package.is_empty());
 }

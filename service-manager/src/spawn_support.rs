@@ -116,6 +116,20 @@ pub(crate) fn install_early_posix_endpoints(
     endpoint: platform::handle::Handle,
     logger_endpoint: u64,
 ) -> Result<(), mochi_user_syscall::SysError> {
+    // Make recovery failures visible even if indexing cannot start.
+    install_posix_endpoint_at(
+        logger_endpoint,
+        platform::logger::INSTALL_POSIX_ENDPOINT_OPCODE,
+        endpoint,
+        platform::handle::HANDLE_RIGHT_SEND,
+    )?;
+    // Recover Data before capability.service indexes installed manifests.
+    install_posix_endpoint_for(
+        PACKAGE_SERVICE_NAME,
+        mochios_package_protocol::INSTALL_POSIX_ENDPOINT_OPCODE,
+        endpoint,
+        platform::handle::HANDLE_RIGHT_SEND,
+    )?;
     install_posix_endpoint_for(
         CAPABILITY_SERVICE_NAME,
         platform::capability::INSTALL_POSIX_ENDPOINT_OPCODE,
@@ -125,20 +139,8 @@ pub(crate) fn install_early_posix_endpoints(
             | platform::handle::HANDLE_RIGHT_TRANSFER,
     )?;
     install_posix_endpoint_for(
-        PACKAGE_SERVICE_NAME,
-        mochios_package_protocol::INSTALL_POSIX_ENDPOINT_OPCODE,
-        endpoint,
-        platform::handle::HANDLE_RIGHT_SEND,
-    )?;
-    install_posix_endpoint_for(
         SIGNATURE_SERVICE_NAME,
         mochios_signature_protocol::INSTALL_POSIX_ENDPOINT_OPCODE,
-        endpoint,
-        platform::handle::HANDLE_RIGHT_SEND,
-    )?;
-    install_posix_endpoint_at(
-        logger_endpoint,
-        platform::logger::INSTALL_POSIX_ENDPOINT_OPCODE,
         endpoint,
         platform::handle::HANDLE_RIGHT_SEND,
     )

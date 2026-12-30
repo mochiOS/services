@@ -31,6 +31,11 @@ pub(crate) fn build_package_index() -> Result<PackageIndex, platform::syscall::S
 }
 
 pub(crate) fn build_runtime_package_index() -> Result<PackageIndex, platform::syscall::SysError> {
+    // A power cut can leave Data read-only with mixed generations.
+    // Keep the immutable index until the writable boot has replayed it.
+    if crate::persistent_grant::package_recovery_pending()? {
+        return build_package_index();
+    }
     let paths = crate::package_walk::manifest_paths(crate::persistent_grant::read_dir_names)?;
     let mut manifests = Vec::new();
     for path in paths {

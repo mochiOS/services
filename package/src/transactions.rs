@@ -2,6 +2,7 @@
 //! Only the common broker can authorize one; COMMIT consumes that authorization
 //! before touching installation paths. No UID-zero or capability-only bypass.
 use super::*;
+pub(super) mod recovery;
 mod updates;
 pub(super) use updates::flags as store_flags;
 use mochios_posix_client::{ObjectHandleAttachment, StatAtBase};

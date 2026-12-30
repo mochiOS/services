@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 mod posix_io;
 mod transactions;
+use transactions::recovery;
 
 const SIG_SERVICE_NAME: &str = "signature.service";
 const LINUX_SERVICE_NAME: &str = "linux.service";
@@ -419,31 +420,6 @@ fn manifest_physical_targets(
     Ok(targets)
 }
 
-fn rollback_update(staged: &[StagedUpdate], linked: usize) {
-    for entry in staged[..linked].iter().rev() {
-        // A failed reply does not prove that the rename was not applied.
-        let restored = posix_io::regular_revision(&entry.target).and_then(|current| {
-            if current.node_id == entry.original {
-                posix_io::remove_created(&entry.backup, entry.original)
-            } else {
-                posix_io::replace_regular(
-                    &entry.backup, entry.original, &entry.target, entry.node,
-                )
-            }
-        });
-        if let Err(error) = restored {
-            diagnostic(&alloc::format!(
-                "package.service: update restore failed path={} errno={}",
-                entry.target,
-                error.errno().unwrap_or(0)
-            ));
-        }
-    }
-    for entry in staged {
-        remove_created_file(&entry.temporary, entry.node);
-    }
-}
-
 fn verified_payload(
     path: &str,
     offset: u64,
@@ -482,78 +458,23 @@ fn update_package_files(
         ));
     }
 
-    let mut staged = Vec::new();
-    for (target, offset, size, mode, digest) in install_files {
-        let data = verified_payload(mpkg_path, offset, size, &digest)
-            .inspect_err(|_| rollback_update(&staged, 0))?;
-        stage_update_file(&mut staged, &target, &data, mode)?;
-    }
-    stage_update_file(
-        &mut staged,
-        verification_path,
-        verification_bytes,
-        FILE_MODE_644,
-    )?;
-    stage_update_file(&mut staged, manifest_path, manifest_bytes, FILE_MODE_644)?;
-    if let Some(path) = application_manifest_path(manifest) {
-        stage_update_file(&mut staged, &path, manifest_bytes, FILE_MODE_644)?;
-    }
-
-    // Reserve every backup before replacing any live name.
-    for (linked, entry) in staged.iter().enumerate() {
-        if let Err(error) = posix_io::link_backup(&entry.target, &entry.backup) {
-            rollback_update(&staged, linked);
-            return Err(error);
+    recovery::update(|staged| {
+        for (target, offset, size, mode, digest) in install_files {
+            let data = verified_payload(mpkg_path, offset, size, &digest)?;
+            recovery::stage(staged, &target, &data, mode)?;
         }
-    }
-    for entry in &staged {
-        if let Err(error) = posix_io::replace_regular(
-            &entry.temporary, entry.node, &entry.target, entry.original,
-        ) {
-            rollback_update(&staged, staged.len());
-            return Err(error);
+        recovery::stage(
+            staged,
+            verification_path,
+            verification_bytes,
+            FILE_MODE_644,
+        )?;
+        recovery::stage(staged, manifest_path, manifest_bytes, FILE_MODE_644)?;
+        if let Some(path) = application_manifest_path(manifest) {
+            recovery::stage(staged, &path, manifest_bytes, FILE_MODE_644)?;
         }
-    }
-    if let Err(error) = notify_package_index_changed() {
-        rollback_update(&staged, staged.len());
-        let _ = notify_package_index_changed();
-        return Err(error);
-    }
-    for entry in &staged {
-        remove_created_file(&entry.backup, entry.original);
-    }
-    Ok(())
-}
-
-fn stage_update_file(
-    staged: &mut Vec<StagedUpdate>,
-    target: &str,
-    data: &[u8],
-    mode: u64,
-) -> Result<(), mochi_user_syscall::SysError> {
-    let temporary = alloc::format!("{target}.mochi-new");
-    let backup = alloc::format!("{target}.mochi-old");
-    if temporary.len() >= 256 || backup.len() >= 256 {
-        rollback_update(staged, 0);
-        return Err(mochi_user_syscall::SysError::from_raw(
-            i64::from(mochios_posix_protocol::STATUS_ERANGE),
-        ));
-    }
-    let preparation = (|| {
-        let original = posix_io::regular_revision(target)?.node_id;
-        require_path_absent(&temporary)?;
-        require_path_absent(&backup)?;
-        write_file(&temporary, data, mode).map(|node| (node, original))
-    })();
-    let (node, original) = preparation.inspect_err(|_| rollback_update(staged, 0))?;
-    staged.push(StagedUpdate {
-        target: target.to_string(),
-        temporary,
-        node,
-        original,
-        backup,
-    });
-    Ok(())
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -600,6 +521,7 @@ fn install_package(
     mpkg_path: &str,
     mutation: PackageMutation,
 ) -> Result<(), mochi_user_syscall::SysError> {
+    recovery::recover()?;
     diagnostic(&alloc::format!(
         "package.service: package read start path={}",
         mpkg_path
@@ -1127,6 +1049,7 @@ fn rollback_removal(staged: &[(String, String)]) {
 }
 
 fn remove_package(package_id: &str) -> Result<(), mochi_user_syscall::SysError> {
+    recovery::recover()?;
     let package_root = alloc::format!("/var/lib/packages/{package_id}");
     let manifest_path = alloc::format!("{package_root}/manifest.toml");
     let verification_path = alloc::format!("{package_root}/verification.bin");
@@ -1254,7 +1177,7 @@ fn run_server() -> ! {
             } else {
                 let posix_endpoint = attached.handles[0].handle;
                 attached.handles[0].handle = 0;
-                posix_io::install_endpoint(posix_endpoint)
+                posix_io::install_endpoint(posix_endpoint).and_then(|_| recovery::recover_at_boot())
             };
             let status = reply_errno(result);
             for handle in attached.handles.iter().take(attached.count as usize) {
