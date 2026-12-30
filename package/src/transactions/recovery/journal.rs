@@ -3,6 +3,7 @@
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use sha2::{Digest, Sha256};
 
+const INSTALL: &[u8] = b"MPKGIN01";
 const UPDATE: &[u8] = b"MPKGUP01";
 const STORE: &str = "/var/lib/package-transactions/store-";
 const REMOVE: &[u8] = b"MPKGRM01";
@@ -20,7 +21,7 @@ pub struct Identity {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub target: String,
-    pub old: Identity,
+    pub old: Option<Identity>,
     pub new: Option<Identity>,
 }
 
@@ -29,6 +30,7 @@ pub enum Action {
     Keep,
     Restore,
     Relink,
+    Unpublish,
 }
 
 impl Entry {
@@ -39,14 +41,19 @@ impl Entry {
         backup: Option<Identity>,
         staged: Option<Identity>,
     ) -> Option<Action> {
-        if backup.is_some_and(|b| b != self.old) || staged.is_some_and(|s| Some(s) != self.new) {
+        if backup.is_some_and(|b| Some(b) != self.old)
+            || staged.is_some_and(|s| Some(s) != self.new)
+        {
             return None;
         }
         if committed {
             return (live == self.new).then_some(Action::Keep);
         }
+        if live == self.old {
+            return Some(Action::Keep);
+        }
         match live {
-            Some(id) if id == self.old => Some(Action::Keep),
+            Some(id) if self.old.is_none() && staged == Some(id) => Some(Action::Unpublish),
             Some(id) if Some(id) == self.new && backup.is_some() => Some(Action::Restore),
             None if backup.is_some() => Some(Action::Relink),
             _ => None,
@@ -54,16 +61,25 @@ impl Entry {
     }
 }
 
+fn format(entry: &Entry) -> Option<&'static [u8]> {
+    match (entry.old, entry.new) {
+        (None, Some(_)) => Some(INSTALL),
+        (Some(_), None) => Some(REMOVE),
+        (Some(_), Some(_)) => Some(UPDATE),
+        (None, None) => None,
+    }
+}
+
 pub fn encode(entries: &[Entry]) -> Option<Vec<u8>> {
-    let removal = entries.first()?.new.is_none();
-    let mut data = if removal { REMOVE } else { UPDATE }.to_vec();
+    let magic = format(entries.first()?)?;
+    let mut data = magic.to_vec();
     for entry in entries {
-        if removal != entry.new.is_none() {
+        if format(entry)? != magic {
             return None;
         }
         data.extend_from_slice(&u16::try_from(entry.target.len()).ok()?.to_le_bytes());
         data.extend_from_slice(entry.target.as_bytes());
-        for id in core::iter::once(entry.old).chain(entry.new) {
+        for id in entry.old.into_iter().chain(entry.new) {
             data.extend_from_slice(&id.node.to_le_bytes());
             data.extend_from_slice(&id.mode.to_le_bytes());
             data.extend_from_slice(&id.group.to_le_bytes());
@@ -94,6 +110,20 @@ fn identity(input: &mut &[u8]) -> Option<Identity> {
     })
 }
 
+pub fn disjoint_targets<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
+    let mut names = BTreeSet::new();
+    for path in paths {
+        if !names.insert(path) {
+            return false;
+        }
+    }
+    !names.iter().any(|path| {
+        path.match_indices('/')
+            .skip(1)
+            .any(|(index, _)| names.contains(&path[..index]))
+    })
+}
+
 pub fn decode(data: &[u8]) -> Option<Vec<Entry>> {
     if data.len() > LIMIT {
         return None;
@@ -102,10 +132,13 @@ pub fn decode(data: &[u8]) -> Option<Vec<Entry>> {
     if &Sha256::digest(body)[..] != checksum {
         return None;
     }
-    let removal = body.starts_with(REMOVE);
-    let mut input = body.strip_prefix(if removal { REMOVE } else { UPDATE })?;
+    let magic = [INSTALL, UPDATE, REMOVE]
+        .into_iter()
+        .find(|m| body.starts_with(m))?;
+    let mut input = body.strip_prefix(magic)?;
+    let removal = magic == REMOVE;
     let mut entries = Vec::new();
-    let mut seen = BTreeSet::new();
+
     while !input.is_empty() {
         let length = u16::from_le_bytes(take(&mut input)?) as usize;
         let (path, tail) = input.split_at_checked(length)?;
@@ -132,17 +165,23 @@ pub fn decode(data: &[u8]) -> Option<Vec<Entry>> {
             || target[1..]
                 .split('/')
                 .any(|part| matches!(part, "" | "." | ".."))
-            || !seen.insert(target)
         {
             return None;
         }
-        let old = identity(&mut input)?;
+        let old = if magic == INSTALL {
+            None
+        } else {
+            Some(identity(&mut input)?)
+        };
         let new = if removal {
             None
         } else {
             Some(identity(&mut input)?)
         };
-        if new.is_some_and(|id| old.node == id.node || old.node >> 32 != id.node >> 32) {
+        if old
+            .zip(new)
+            .is_some_and(|(a, b)| a.node == b.node || a.node >> 32 != b.node >> 32)
+        {
             return None;
         }
         entries.push(Entry {
@@ -151,9 +190,13 @@ pub fn decode(data: &[u8]) -> Option<Vec<Entry>> {
             new,
         });
     }
-    for id in seen.iter().filter_map(|path| path.strip_prefix(STORE)) {
+    if !disjoint_targets(entries.iter().map(|e| e.target.as_str())) {
+        return None;
+    }
+    let mut receipts = entries.iter().filter_map(|e| e.target.strip_prefix(STORE));
+    if let Some(id) = receipts.next() {
         let manifest = alloc::format!("/var/lib/packages/{id}/manifest.toml");
-        if !seen.contains(manifest.as_str()) {
+        if receipts.next().is_some() || !entries.iter().any(|e| e.target == manifest) {
             return None;
         }
     }
@@ -181,17 +224,41 @@ pub fn finish_replay<E>(
     cleanup()
 }
 
+// Validate all entries before touching the first live name. On interruption
+// the caller must retain the journal and run inspection again from scratch.
+pub fn replay_files<E>(
+    entries: &[Entry],
+    mut inspect: impl FnMut(&Entry, usize) -> Result<Action, E>,
+    mut apply: impl FnMut(&Entry, usize, Action) -> Result<(), E>,
+) -> Result<(), E> {
+    let actions = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| inspect(e, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (i, (entry, action)) in entries.iter().zip(actions).enumerate().rev() {
+        apply(entry, i, action)?;
+    }
+    Ok(())
+}
+
 pub fn finish_update<E>(
     published: Result<(), E>,
+    sync_commit: impl FnOnce() -> Result<(), E>,
     recover: impl FnOnce() -> Result<(), E>,
     deferred: impl FnOnce(E),
 ) -> Result<(), E> {
+    if let Err(error) = published {
+        recover()?;
+        return Err(error);
+    }
+    // The commit link exists. Replay verifies the published files and
+    // synchronizes the record again before cleaning up either marker.
+    if sync_commit().is_err() {
+        return recover();
+    }
     if let Err(error) = recover() {
-        if published.is_err() {
-            return Err(error);
-        }
-        // The commit is already durable. Never ask the caller to republish it.
         deferred(error);
     }
-    published
+    Ok(())
 }

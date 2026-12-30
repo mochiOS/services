@@ -74,7 +74,7 @@ fn update_entry() -> journal::Entry {
     };
     journal::Entry {
         target: "/bin/hello".into(),
-        old: id(42),
+        old: Some(id(42)),
         new: Some(id(43)),
     }
 }
@@ -111,7 +111,7 @@ fn reject_partial_records_collisions_and_out_of_scope_paths() {
 fn replay_all_swap_and_cleanup_boundaries_including_repeated_restarts() {
     use journal::Action::*;
     let e = update_entry();
-    let old = Some(e.old);
+    let old = e.old;
     let new = e.new;
     assert_eq!(e.action(false, old, None, new), Some(Keep));
     assert_eq!(e.action(false, old, old, new), Some(Keep));
@@ -124,7 +124,7 @@ fn replay_all_swap_and_cleanup_boundaries_including_repeated_restarts() {
     assert_eq!(e.action(false, new, None, None), None);
     let other = Some(journal::Identity {
         digest: [0; 32],
-        ..e.old
+        ..e.old.unwrap()
     });
     assert_eq!(e.action(false, other, old, None), None);
     assert_eq!(e.action(false, new, other, None), None);
@@ -173,6 +173,7 @@ fn cleanup_runs_on_prepare_failure_and_cannot_undo_a_durable_commit() {
     let mut cleaned = false;
     let result = journal::finish_update(
         Err("prepare"),
+        || panic!(),
         || {
             cleaned = true;
             Ok(())
@@ -182,10 +183,16 @@ fn cleanup_runs_on_prepare_failure_and_cannot_undo_a_durable_commit() {
     assert!(cleaned);
     assert_eq!(result, Err("prepare"));
     let mut deferred = None;
-    let result = journal::finish_update(Ok(()), || Err("cleanup"), |e| deferred = Some(e));
+    let result =
+        journal::finish_update(Ok(()), || Ok(()), || Err("cleanup"), |e| deferred = Some(e));
     assert_eq!(result, Ok(()));
     assert_eq!(deferred, Some("cleanup"));
-    let result = journal::finish_update(Err("publish"), || Err("rollback"), |_| panic!());
+    let result = journal::finish_update(
+        Err("publish"),
+        || panic!(),
+        || Err("rollback"),
+        |_| panic!(),
+    );
     assert_eq!(result, Err("rollback"));
 }
 
@@ -194,7 +201,7 @@ fn removal_restores_only_before_commit_and_rejects_mismatched_files() {
     use journal::Action::*;
     let mut e = update_entry();
     let other = e.new.take();
-    let old = Some(e.old);
+    let old = e.old;
     let bytes = journal::encode(core::slice::from_ref(&e)).unwrap();
     assert!(bytes.starts_with(b"MPKGRM01"));
     assert_eq!(
@@ -245,4 +252,118 @@ fn receipt_removal_requires_its_own_package_manifest() {
         target: path.into(),
         ..update_entry()
     }]));
+}
+
+#[test]
+fn install_replay_requires_the_exact_staged_link_before_unpublishing() {
+    use journal::Action::*;
+    let mut e = update_entry();
+    let foreign = e.old.take();
+    let new = e.new;
+    let bytes = journal::encode(core::slice::from_ref(&e)).unwrap();
+    assert!(bytes.starts_with(b"MPKGIN01"));
+    assert_eq!(
+        journal::decode(&bytes).unwrap().as_slice(),
+        core::slice::from_ref(&e)
+    );
+    for end in 0..bytes.len() {
+        assert!(journal::decode(&bytes[..end]).is_none());
+    }
+    assert_eq!(e.action(false, None, None, new), Some(Keep));
+    assert_eq!(e.action(false, new, None, new), Some(Unpublish));
+    assert_eq!(e.action(false, None, None, None), Some(Keep));
+    assert_eq!(e.action(false, new, None, None), None);
+    assert_eq!(e.action(true, None, None, new), None);
+    assert_eq!(e.action(true, new, None, new), Some(Keep));
+    assert_eq!(e.action(true, new, None, None), Some(Keep));
+    for committed in [false, true] {
+        assert_eq!(e.action(committed, foreign, None, new), None);
+        assert_eq!(e.action(committed, new, foreign, new), None);
+        assert_eq!(e.action(committed, new, None, foreign), None);
+    }
+    assert!(journal::encode(&[update_entry(), e]).is_none());
+    let mut empty = update_entry();
+    empty.old = None;
+    empty.new = None;
+    assert!(journal::encode(&[empty]).is_none());
+}
+
+#[test]
+fn install_rejects_a_file_as_an_ancestor_even_when_not_adjacent() {
+    let entry = |target: &str| journal::Entry {
+        old: None,
+        target: target.into(),
+        ..update_entry()
+    };
+    for paths in [
+        ["/bin/x", "/bin/x-", "/bin/x/y"],
+        ["/bin/x/y/z", "/bin/x-", "/bin/x"],
+        ["/bin/x", "/bin/x-", "/bin/x"],
+    ] {
+        assert!(!journal::disjoint_targets(paths.into_iter()));
+        assert!(journal::decode(&journal::encode(&paths.map(entry)).unwrap()).is_none());
+    }
+    assert!(journal::disjoint_targets(
+        ["/bin/x", "/bin/x-/y"].into_iter()
+    ));
+}
+
+#[test]
+fn commit_link_sync_failure_requires_successful_recovery() {
+    for replay in [Ok(()), Err("sync failed again")] {
+        assert_eq!(
+            journal::finish_update(Ok(()), || Err("sync"), || replay, |_| panic!()),
+            replay
+        );
+    }
+}
+
+#[test]
+fn replay_checks_all_targets_then_resumes_reverse_cleanup_after_io_error() {
+    use journal::Action::*;
+    use std::cell::Cell;
+    let entries = ["run", "verification", "manifest"].map(|name| journal::Entry {
+        old: None,
+        target: format!("/bin/{name}"),
+        ..update_entry()
+    });
+    let live = [Cell::new(true), Cell::new(true), Cell::new(true)];
+    let inspect = |e: &journal::Entry, i: usize| {
+        e.action(false, if live[i].get() { e.new } else { None }, None, e.new)
+            .ok_or("identity")
+    };
+    assert_eq!(
+        journal::replay_files(
+            &entries,
+            |e, i| if i == 2 {
+                Err("unexpected")
+            } else {
+                inspect(e, i)
+            },
+            |_, _, _| panic!()
+        ),
+        Err("unexpected")
+    );
+    let mut removed = Vec::new();
+    for attempt in 0..2 {
+        let result = journal::replay_files(&entries, inspect, |_, i, action| {
+            if action == Unpublish {
+                if attempt == 0 && i == 1 {
+                    return Err("io");
+                }
+                assert!(live[i].replace(false));
+                removed.push(i);
+            } else {
+                assert_eq!(action, Keep);
+            }
+            Ok(())
+        });
+        if attempt == 0 {
+            assert_eq!(result, Err("io"));
+            assert_eq!(removed, [2]);
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(removed, [2, 1, 0]);
+        }
+    }
 }

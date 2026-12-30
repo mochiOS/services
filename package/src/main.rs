@@ -338,12 +338,6 @@ fn remove_created_file(path: &str, node: u64) {
     }
 }
 
-fn rollback_created_files(paths: &[(String, u64)]) {
-    for (path, node) in paths.iter().rev() {
-        remove_created_file(path, *node);
-    }
-}
-
 fn notify_package_index_changed() -> Result<(), mochi_user_syscall::SysError> {
     let service = platform::process::find_by_name(CAPABILITY_SERVICE_NAME)?;
     if service == 0 {
@@ -373,13 +367,6 @@ fn require_path_absent(path: &str) -> Result<(), mochi_user_syscall::SysError> {
         )),
         false => Ok(()),
     }
-}
-
-struct StagedUpdate {
-    target: String,
-    temporary: String,
-    node: u64,
-    original: u64,
 }
 
 fn manifest_physical_targets(
@@ -427,14 +414,9 @@ fn verified_payload(
     Ok(data)
 }
 
-fn update_package_files(
-    mpkg_path: &str,
+fn validate_update_targets(
     manifest: &platform::package::PackageManifest,
-    install_files: Vec<(String, u64, u64, u64, String)>,
-    verification_path: &str,
-    verification_bytes: &[u8],
     manifest_path: &str,
-    manifest_bytes: &[u8],
 ) -> Result<(), mochi_user_syscall::SysError> {
     let existing_manifest_bytes = posix_io::read_to_end_path(manifest_path)?;
     let existing_manifest_text = core::str::from_utf8(&existing_manifest_bytes)
@@ -447,23 +429,7 @@ fn update_package_files(
         ));
     }
 
-    recovery::update(|staged| {
-        for (target, offset, size, mode, digest) in install_files {
-            let data = verified_payload(mpkg_path, offset, size, &digest)?;
-            recovery::stage(staged, &target, &data, mode)?;
-        }
-        recovery::stage(
-            staged,
-            verification_path,
-            verification_bytes,
-            FILE_MODE_644,
-        )?;
-        recovery::stage(staged, manifest_path, manifest_bytes, FILE_MODE_644)?;
-        if let Some(path) = application_manifest_path(manifest) {
-            recovery::stage(staged, &path, manifest_bytes, FILE_MODE_644)?;
-        }
-        Ok(())
-    })
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -734,66 +700,42 @@ fn install_package(
                 mochi_user_syscall::NativeError::Unsupported.into_raw() as i64,
             ));
         }
-        return update_package_files(
-            mpkg_path,
-            &manifest,
-            install_files,
-            &verification_path,
-            &verification_bytes,
-            &manifest_path,
-            &index.manifest,
-        );
-    }
-    for target in &install_targets {
-        require_path_absent(target)?;
-    }
-    if let Some(path) = bundle_manifest_path.as_deref() {
-        require_path_absent(path)?;
-    }
-    require_path_absent(&verification_path)?;
-    require_path_absent(&manifest_path)?;
-    let mut created_paths = Vec::new();
-    let publication = (|| {
-        let mut publish = |path: String, bytes: &[u8], mode| {
-            let node = write_file(&path, bytes, mode)?;
-            created_paths.push((path, node));
-            Ok::<_, mochi_user_syscall::SysError>(())
-        };
-        for (target, offset, size, mode, digest) in install_files {
-            let data = verified_payload(mpkg_path, offset, size, &digest)?;
-            publish(target, &data, mode)?;
+        validate_update_targets(&manifest, &manifest_path)?;
+    } else {
+        install_targets.extend(bundle_manifest_path.iter().cloned());
+        install_targets.push(verification_path.clone());
+        install_targets.push(manifest_path.clone());
+        if !recovery::disjoint_targets(install_targets.iter().map(String::as_str)) {
+            return Err(invalid_request());
         }
-        publish(verification_path.clone(), &verification_bytes, FILE_MODE_644)?;
-        publish(manifest_path.clone(), &index.manifest, FILE_MODE_644)?;
-        if let Some(path) = bundle_manifest_path {
-            publish(path, &index.manifest, FILE_MODE_644)?;
+        for target in &install_targets {
+            if !is_valid_abs_path(target) {
+                return Err(invalid_request());
+            }
+            require_path_absent(target)?;
         }
-        Ok::<_, mochi_user_syscall::SysError>(())
-    })();
-    publication.inspect_err(|_| rollback_created_files(&created_paths))?;
-    if let Some((offset, size, digest)) = linux_stage
-        && let Err(error) =
-            prepare_linux_bundle(&manifest.package_id, mpkg_path, offset, size, &digest)
-    {
-        rollback_created_files(&created_paths);
-        diagnostic(&alloc::format!(
-            "package.service: Linux bundle staging failed id={} errno={}",
-            manifest.package_id,
-            error.errno().unwrap_or(0)
-        ));
-        return Err(error);
     }
-    if let Err(error) = notify_package_index_changed() {
-        rollback_created_files(&created_paths);
-        let _ = notify_package_index_changed();
-        diagnostic(&alloc::format!(
-            "package.service: package index refresh failed id={} errno={}",
-            manifest.package_id,
-            error.errno().unwrap_or(0)
-        ));
-        return Err(error);
-    }
-    Ok(())
+    recovery::install(
+        mutation,
+        |staged| {
+            for (target, offset, size, mode, digest) in install_files {
+                let data = verified_payload(mpkg_path, offset, size, &digest)?;
+                staged.file(&target, &data, mode)?;
+            }
+            staged.file(&verification_path, &verification_bytes, FILE_MODE_644)?;
+            staged.file(&manifest_path, &index.manifest, FILE_MODE_644)?;
+            if let Some(path) = bundle_manifest_path {
+                staged.file(&path, &index.manifest, FILE_MODE_644)?;
+            }
+            Ok(())
+        },
+        || {
+            if let Some((offset, size, digest)) = linux_stage {
+                prepare_linux_bundle(&manifest.package_id, mpkg_path, offset, size, &digest)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn prepare_linux_bundle(

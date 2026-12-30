@@ -197,11 +197,12 @@ fn file_failures(){
         });
     }
 }
-fn rollback(){
+fn cleanup_failure(){
     STATE.set(State{remove:vec![Err(error(ENOENT)),Err(error(EACCES)),Ok(())].into(),..State::default()});
-    rollback_created_files(&[("/first".into(),1),("/second".into(),2),("/third".into(),3)]);
+    remove_created_file("/first",1);
+    remove_created_file("/second",2);
+    remove_created_file("/third",3);
     STATE.with_borrow(|s|{
-        assert_eq!(s.events,["remove:/third","remove:/second","remove:/first"]);
         assert_eq!(s.diagnostics.len(),1);assert!(s.diagnostics[0].contains("path=/second"));
     });
 }
@@ -244,8 +245,8 @@ fn existing_parents_do_not_prevent_exclusive_file_creation() {
     run("parents");
 }
 #[test]
-fn rollback_ignores_only_already_absent_files() {
-    run("rollback");
+fn single_file_cleanup_reports_only_unexpected_errors() {
+    run("cleanup_failure");
 }
 #[test]
 fn only_absent_install_record_is_a_new_install() {

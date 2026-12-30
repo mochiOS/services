@@ -88,27 +88,27 @@ fn replay(record: &str, committed: bool, at_boot: bool) -> Result<(), Error> {
         "package.service: checking {} changed files\n",
         entries.len()
     ));
-    let actions = entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| inspect(e, i, committed))
-        .collect::<Result<Vec<_>, _>>()?;
-    let _ = platform::logger::write_status_fmt(format_args!(
-        "package.service: applying journal decisions\n"
-    ));
-    for (i, (entry, action)) in entries.iter().zip(actions).enumerate().rev() {
-        let backup = old_path(i);
-        match action {
-            Action::Restore => posix_io::replace_regular(
-                &backup,
-                entry.old.node,
-                &entry.target,
-                entry.new.ok_or_else(denied)?.node,
-            )?,
-            Action::Relink => posix_io::link_backup(&backup, &entry.target)?,
-            Action::Keep => {}
-        }
-    }
+    journal::replay_files(
+        &entries,
+        |e, i| inspect(e, i, committed),
+        |entry, i, action| {
+            let backup = old_path(i);
+            match action {
+                Action::Restore => posix_io::replace_regular(
+                    &backup,
+                    entry.old.ok_or_else(denied)?.node,
+                    &entry.target,
+                    entry.new.ok_or_else(denied)?.node,
+                )?,
+                Action::Relink => posix_io::link_backup(&backup, &entry.target)?,
+                Action::Unpublish => {
+                    posix_io::remove_created(&entry.target, entry.new.ok_or_else(denied)?.node)?
+                }
+                Action::Keep => {}
+            }
+            Ok::<_, Error>(())
+        },
+    )?;
     barrier(record)?;
     // Keep the pending marker until the live resolver acknowledges rollback.
     // During boot the resolver receives its endpoint only after this replay.
@@ -119,7 +119,10 @@ fn replay(record: &str, committed: bool, at_boot: bool) -> Result<(), Error> {
 
 fn cleanup(record: &str, node: u64, committed: bool, entries: &[Entry]) -> Result<(), Error> {
     for (i, entry) in entries.iter().enumerate() {
-        for (path, node) in core::iter::once((old_path(i), entry.old.node))
+        for (path, node) in entry
+            .old
+            .map(|old| (old_path(i), old.node))
+            .into_iter()
             .chain(entry.new.map(|new| (new_path(i), new.node)))
         {
             if regular(&path)?.is_some() {
@@ -202,83 +205,119 @@ fn begin() -> Result<(), Error> {
     trusted_directory(DIR, true)
 }
 
-pub(crate) fn stage(
-    staged: &mut Vec<StagedUpdate>,
-    target: &str,
-    data: &[u8],
-    mode: u64,
-) -> Result<(), Error> {
-    if mode & 0o022 != 0 {
-        return Err(denied());
-    }
-    let temporary = new_path(staged.len());
-    let original = posix_io::regular_revision(target)?.node_id;
-    let node = write_file(&temporary, data, mode)?;
-    staged.push(StagedUpdate {
-        target: target.into(),
-        temporary,
-        original,
-        node,
-    });
-    Ok(())
+pub(crate) use journal::disjoint_targets;
+
+pub(crate) struct Staging {
+    mutation: PackageMutation,
+    entries: Vec<Entry>,
 }
 
-fn replacements(staged: &[StagedUpdate]) -> Result<Vec<Entry>, Error> {
-    let mut entries = Vec::new();
-    for s in staged {
-        for (index, _) in s.target.match_indices('/').skip(1) {
-            trusted_directory(&s.target[..index], false)?;
-        }
-        let old = identify(&s.target)?.ok_or_else(denied)?;
-        let new = identify(&s.temporary)?.ok_or_else(denied)?;
-        if old.node != s.original || new.node != s.node {
+impl Staging {
+    pub(crate) fn file(&mut self, target: &str, data: &[u8], mode: u64) -> Result<(), Error> {
+        // Preserve the standard creation mask for existing packages.
+        let mode = if self.mutation == PackageMutation::Install {
+            mode & !0o022
+        } else {
+            mode
+        };
+        if mode & 0o022 != 0 {
+            diagnostic(&alloc::format!(
+                "package.service: refusing group or world writable target mode={mode:o}"
+            ));
             return Err(denied());
         }
-        entries.push(Entry {
-            target: s.target.clone(),
+        for (index, _) in target.match_indices('/').skip(1) {
+            let parent = &target[..index];
+            if self.mutation == PackageMutation::Install {
+                match posix_io::create_dir(parent, FILE_MODE_755) {
+                    Err(err) if err.raw() == posix::STATUS_EEXIST as i64 => {}
+                    result => result?,
+                }
+            }
+            trusted_directory(parent, false)?;
+        }
+        let old = match self.mutation {
+            PackageMutation::Install => {
+                require_path_absent(target)?;
+                None
+            }
+            PackageMutation::Update => Some(identify(target)?.ok_or_else(denied)?),
+        };
+        let temporary = new_path(self.entries.len());
+        let node = write_file(&temporary, data, mode)?;
+        let new = identify(&temporary)?.ok_or_else(denied)?;
+        if new.node != node
+            || new.size != data.len() as u64
+            || new.digest[..] != Sha256::digest(data)[..]
+        {
+            return Err(denied());
+        }
+        self.entries.push(Entry {
+            target: target.into(),
             old,
             new: Some(new),
         });
+        Ok(())
     }
-    Ok(entries)
 }
 
-fn publish(entries: &[Entry]) -> Result<(), Error> {
+fn publish(
+    entries: &[Entry],
+    before_refresh: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
     let data = journal::encode(entries).ok_or_else(denied)?;
     if journal::decode(&data).as_deref() != Some(entries) {
         return Err(denied());
+    }
+    for entry in entries {
+        if entry.old.is_none() && regular(&entry.target)?.is_some() {
+            return Err(Error::from_raw(posix::STATUS_EEXIST as i64));
+        }
     }
     write_file(DRAFT, &data, 0o600)?;
     posix_io::link_backup(DRAFT, PENDING)?;
     barrier(DRAFT)?;
     for (i, entry) in entries.iter().enumerate() {
+        let Some(old) = entry.old else { continue };
         let backup = old_path(i);
         posix_io::link_backup(&entry.target, &backup)?;
-        if posix_io::regular_revision(&backup)?.node_id != entry.old.node {
+        if posix_io::regular_revision(&backup)?.node_id != old.node {
             return Err(denied());
         }
     }
     barrier(DRAFT)?;
     for (i, entry) in entries.iter().enumerate() {
-        match entry.new {
-            Some(new) => {
-                posix_io::replace_regular(&new_path(i), new.node, &entry.target, entry.old.node)?
+        match (entry.old, entry.new) {
+            (Some(old), Some(new)) => {
+                posix_io::replace_regular(&new_path(i), new.node, &entry.target, old.node)?
             }
-            None => posix_io::remove_created(&entry.target, entry.old.node)?,
+            (Some(old), None) => posix_io::remove_created(&entry.target, old.node)?,
+            (None, Some(new)) => {
+                posix_io::link_backup(&new_path(i), &entry.target)?;
+                if posix_io::regular_revision(&entry.target)?.node_id != new.node {
+                    return Err(denied());
+                }
+            }
+            (None, None) => return Err(denied()),
         }
     }
     barrier(DRAFT)?;
+    before_refresh()?;
     notify_package_index_changed()?;
-    posix_io::link_backup(DRAFT, COMMITTED)?;
-    barrier(DRAFT)
+    posix_io::link_backup(DRAFT, COMMITTED)
 }
 
-pub(crate) fn update(
-    prepare: impl FnOnce(&mut Vec<StagedUpdate>) -> Result<(), Error>,
+pub(crate) fn install(
+    mutation: PackageMutation,
+    prepare: impl FnOnce(&mut Staging) -> Result<(), Error>,
+    before_refresh: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     begin()?;
-    let mut staged = Vec::new();
-    finish(prepare(&mut staged).and_then(|_| replacements(&staged)))
+    let mut staged = Staging {
+        mutation,
+        entries: Vec::new(),
+    };
+    finish(prepare(&mut staged).and_then(|_| publish(&staged.entries, before_refresh)))
 }
 
 pub(crate) fn remove(id: &str, mut targets: Vec<String>) -> Result<(), Error> {
@@ -296,20 +335,24 @@ pub(crate) fn remove(id: &str, mut targets: Vec<String>) -> Result<(), Error> {
             let old = identify(&target)?.ok_or_else(denied)?;
             Ok(Entry {
                 target,
-                old,
+                old: Some(old),
                 new: None,
             })
         })
-        .collect();
-    finish(entries)
+        .collect::<Result<Vec<_>, Error>>()?;
+    finish(publish(&entries, || Ok(())))
 }
 
-fn finish(entries: Result<Vec<Entry>, Error>) -> Result<(), Error> {
-    let result = entries.and_then(|entries| publish(&entries));
-    journal::finish_update(result, recover, |error| {
-        let _ = platform::logger::write_status_fmt(format_args!(
-            "package.service: transaction cleanup deferred errno={}\n",
-            error.raw()
-        ));
-    })
+fn finish(result: Result<(), Error>) -> Result<(), Error> {
+    journal::finish_update(
+        result,
+        || barrier(DRAFT),
+        recover,
+        |error| {
+            let _ = platform::logger::write_status_fmt(format_args!(
+                "package.service: transaction cleanup deferred errno={}\n",
+                error.raw()
+            ));
+        },
+    )
 }
