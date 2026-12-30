@@ -168,6 +168,17 @@ fn real_pty_children_receive_input_signals_pipeline_and_stop_resume_without_shel
     std::fs::remove_file(err).unwrap();
     std::fs::remove_dir(dir).unwrap();
 
+    for (pipeline, expected) in [
+        ("/bin/false | /bin/true", "1 0"),
+        ("/bin/sh -c 'sleep 0.1; exit 7' | /bin/false | /bin/true", "7 1 0"),
+        ("/bin/sh -c 'kill -TERM $$' | /bin/true", "143 0"),
+    ] {
+        writeln!(master, "{pipeline}").unwrap();
+        until(&mut master, "msh311$ ");
+        master.write_all(b"echo stages=${PIPESTATUS[@]} last=$?\n").unwrap();
+        let output = until(&mut master, "msh311$ ");
+        assert!(output.contains(&format!("\r\nstages={expected} last=0\r\n")), "{output}");
+    }
     for (command, expected) in [
         ("/bin/false", 1),
         ("/bin/false | /bin/true", 0),
