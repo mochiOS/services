@@ -46,7 +46,7 @@ struct Runtime {
     session_processes: alloc::collections::BTreeMap<u64, NativeProcess>,
     consent_domain: Option<crate::consent_session::LaunchDomain>,
     unpublished_session_roots: alloc::vec::Vec<u64>,
-    trial: Option<crate::shell_recovery::TrialWindow>,
+    defer_update: bool,
     failed_session_cleanup: Option<PendingSessionCleanup>,
 }
 
@@ -251,7 +251,7 @@ impl Runtime {
             session_processes: alloc::collections::BTreeMap::new(),
             consent_domain: None,
             unpublished_session_roots: alloc::vec::Vec::new(),
-            trial: None,
+            defer_update: false,
             failed_session_cleanup: None,
         })
     }
@@ -499,9 +499,7 @@ impl BootstrapOperations for Runtime {
         if platform::boot::system_slot().is_ok_and(|slot| {
             slot == u64::from(BOOT_SYSTEM_SLOT_A) || slot == u64::from(BOOT_SYSTEM_SLOT_B)
         }) {
-            self.trial = Some(crate::shell_recovery::TrialWindow::new(
-                platform::time::monotonic_milliseconds().ok(),
-            ));
+            self.defer_update = true;
             return None;
         }
         self.launch_update(false)
@@ -1357,6 +1355,9 @@ fn resident(
         }
     }
     let boot_session = active_session.filter(|_| initial_publication.is_ok());
+    let mut trial = runtime.as_ref().filter(|runtime| runtime.defer_update).map(|_| {
+        crate::shell_recovery::TrialWindow::new(platform::time::monotonic_milliseconds().ok())
+    });
     let mut recovery = crate::shell_recovery::ShellRecovery::default();
     let mut pending_logout: Option<PendingLogout> = None;
     boot_status!("service-manager.service: resident requests enabled");
@@ -1371,7 +1372,7 @@ fn resident(
             runtime.retry_failed_session_cleanup();
             // Leave the one-shot storage relay intact while a failed launch
             // is still being reclaimed. Recheck the desktop when it clears.
-            if let Some(window) = &runtime.trial
+            if let Some(window) = &trial
                 && !service_launcher::has_failed_launch_cleanup()
             {
                 let same_session = boot_session.is_some() && active_session == boot_session
@@ -1385,7 +1386,7 @@ fn resident(
                         })
                     }),
                 ) {
-                    runtime.trial = None;
+                    trial = None;
                     outcome.children.update = runtime.launch_update(verified);
                 }
             }
@@ -1514,6 +1515,19 @@ fn resident(
         let Some(message) = request_bytes.get(..length) else {
             continue;
         };
+        if let Ok((session_id, completed)) = platform::session_control::decode_desktop_progress(message) {
+            if let Some(window) = trial.as_mut()
+                && let Some(session) = boot_session
+                && session.id == session_id
+                && active_session == boot_session
+                && pending_logout.is_none()
+                && platform::ipc::endpoint_owner_process(sender).ok() == Some(session.binder_pid)
+                && let Ok(now) = platform::time::monotonic_milliseconds()
+            {
+                window.record_progress(completed, now);
+            }
+            continue;
+        }
         if message.starts_with(platform::storage::management::MAGIC) {
             let result = match (runtime.as_mut(), active_session, pending_logout.is_none()) {
                 (Some(runtime), Some(session), true) => crate::portal::manage_storage(
