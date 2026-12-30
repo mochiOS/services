@@ -47,8 +47,7 @@ fn print_prompt() -> io::Result<()> {
     print!("msh311$ ");
     io::stdout().flush()
 }
-fn run_command(line: &str, _: Option<()>) -> io::Result<bool> {
-    let parsed = syntax::parse_pipeline(line).unwrap();
+fn run_parsed(parsed: &syntax::Pipeline, _: Option<()>) -> io::Result<bool> {
     let argv = &parsed.commands[0].argv;
     match argv[0].as_str() {
         "exit" => Ok(false),
@@ -156,6 +155,19 @@ fn real_pty_children_receive_input_signals_pipeline_and_stop_resume_without_shel
         .unwrap();
     let output = until(&mut master, "msh311$ ");
     assert!(output.contains("\r\npipeline311\r\n"), "{output}");
+    for (command, expected) in [
+        ("/bin/false", 1),
+        ("/bin/false | /bin/true", 0),
+        ("/bin/sh -c 'sleep 0.1' | /bin/sh -c 'exit 42'", 42),
+        ("/bin/sh -c 'kill -TERM $$'", 128 + libc::SIGTERM),
+        ("echo incomplete |", 2),
+    ] {
+        writeln!(master, "{command}").unwrap();
+        until(&mut master, "msh311$ ");
+        master.write_all(b"echo status=$?\n").unwrap();
+        let output = until(&mut master, "msh311$ ");
+        assert!(output.contains(&format!("\r\nstatus={expected}\r\n")), "{output}");
+    }
     master.write_all(b"export MSH_SDK='local tools'\n").unwrap();
     until(&mut master, "msh311$ ");
     master.write_all(b"unset MSH_PARENT\n").unwrap();
