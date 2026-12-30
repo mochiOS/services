@@ -164,6 +164,14 @@ fn real_pty_children_receive_input_signals_pipeline_and_stop_resume_without_shel
     until(&mut master, "msh311$ ");
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "ok\n");
     assert_eq!(std::fs::read_to_string(&err).unwrap(), "first\nsecond\n");
+    writeln!(master, "/bin/sh -c 'echo out; echo err >&2; exit 5' |& /bin/cat > '{}'", out.display()).unwrap();
+    until(&mut master, "msh311$ ");
+    master.write_all(b"echo stages=${PIPESTATUS[@]}\n").unwrap();
+    assert!(until(&mut master, "msh311$ ").contains("\r\nstages=5 0\r\n"));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "out\nerr\n");
+    writeln!(master, "/bin/echo file > '{}' | /bin/cat", out.display()).unwrap();
+    until(&mut master, "msh311$ ");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "file\n");
     std::fs::remove_file(out).unwrap();
     std::fs::remove_file(err).unwrap();
     std::fs::remove_dir(dir).unwrap();
