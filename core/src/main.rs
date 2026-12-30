@@ -322,6 +322,13 @@ fn spawn_capability_service(
         platform::handle::HANDLE_RIGHT_SEND
     ));
     storage.append(&mut args);
+    // Only the capability broker may attenuate this grant for application launch.
+    let key = platform::domain::PROTECTED;
+    if let Ok(handle) = platform::handle::inherited(key) {
+        let rights = platform::handle::HANDLE_RIGHT_SEND | platform::handle::HANDLE_RIGHT_TRANSFER;
+        let prefix = mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX;
+        args.push(alloc::format!("{prefix}{key}:{handle}:{rights}"));
+    }
     let _devices = platform::plugkit::forward(&mut args, mochios_posix_client::launch_arguments::INHERITED_HANDLE_PREFIX);
     native_bootstrap::spawn(CAPABILITY_SERVICE_PATH, &identity, &caps, &args)
 }

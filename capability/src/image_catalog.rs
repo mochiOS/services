@@ -459,6 +459,12 @@ impl Catalog {
         Ok(bytes)
     }
 
+    pub(crate) fn requests_protected_domain(&self) -> bool {
+        self.executable_owner.as_ref()
+            .and_then(|(verified, path)| verified.manifest.binary(path))
+            .is_some_and(|binary| binary.protected_domain)
+    }
+
     pub(crate) fn executable_owner(&self) -> Option<(VerifiedManifest, String)> {
         self.executable_owner.clone()
     }

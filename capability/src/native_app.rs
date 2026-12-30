@@ -64,6 +64,7 @@ fn metadata_impl<'a>(
         mapped,
         None,
         None,
+        None,
     )
 }
 
@@ -88,6 +89,7 @@ pub(crate) fn metadata_for_vectors(
         None,
         Some(stdio),
         None,
+        None,
     )
 }
 
@@ -104,6 +106,7 @@ fn metadata_vectors<'a>(
     )>,
     stdio: Option<&crate::app_stdio::Stdio>,
     resources: Option<&crate::resource_tokens::Token>,
+    protected: Option<u32>,
 ) -> Result<Vec<u8>, Error> {
     use mnu_abi::process_create::{self, HandleGrant};
     let mut startup = vec![0; process_create::MAX_REQUEST_BYTES];
@@ -155,6 +158,14 @@ fn metadata_vectors<'a>(
             | mnu_abi::HANDLE_RIGHT_DUPLICATE
             | mnu_abi::HANDLE_RIGHT_TRANSFER,
     }];
+    if let Some(source) = protected {
+        handles.push(HandleGrant {
+            key: platform::domain::PROTECTED,
+            source,
+            target: 0,
+            rights: mnu_abi::HANDLE_RIGHT_SEND,
+        });
+    }
     if let Some(resources) = resources { handles.extend(resources.handles()); }
     let mut values = Vec::new();
     if let Some(stdio) = stdio {
@@ -353,6 +364,11 @@ pub(crate) fn launch_captured(
         Some((&mut metadata_owner, &mechanisms)),
         stdio,
         resources.as_ref(),
+        if catalog.requests_protected_domain() {
+            platform::handle::inherited(platform::domain::PROTECTED).ok()
+        } else {
+            None
+        },
     )?;
     crate::resolver::authorize_image_digest(
         0,
