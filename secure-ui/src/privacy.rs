@@ -77,6 +77,8 @@ impl Draft {
 }
 
 pub(crate) struct PrivacySetup {
+    pages: [viewkit::accessibility::AccessibilityIdentity; TITLES.len()],
+    document: TextEditorInteractionState,
     documents: Rc<Result<Documents, String>>,
     draft: State<Draft>,
     details: State<bool>,
@@ -101,6 +103,8 @@ impl PrivacySetup {
     }
     pub(crate) fn new() -> Self {
         Self {
+            pages: Default::default(),
+            document: TextEditorInteractionState::new(),
             documents: Rc::new(Documents::load(Path::new(LEGAL_ROOT)).map_err(|_| "Privacy documents could not be loaded. No new data sharing permission will be saved.".to_owned())),
             draft: State::new(Draft::new(ConsentStore::system().load().unwrap_or_default())), details: State::new(false), status: State::new(String::new()), finished: State::new(!Self::needed()),
         }
@@ -163,8 +167,25 @@ impl PrivacySetup {
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             };
-            content =
-                content.child(Scroll::vertical(Text::body(body).width(500.0)).frame(520.0, 220.0));
+            if page == 6 {
+                content = content.child(Text::body(body).width(500.0));
+            } else {
+                // Preserve the reading position on redraw, but open each new document at the top.
+                let body = body.replace("\r\n", "\n").replace('\r', "\n");
+                if self.document.with_value(|current| current != body) {
+                    self.document.set_value(body);
+                    self.document.set_selection(0..0);
+                }
+                content = content.child(
+                    TextEditor::with_interaction(self.document.clone())
+                        .placeholder(TITLES[page])
+                        .bordered(true)
+                        .read_only(true)
+                        .monospaced(false)
+                        .line_wrap(true)
+                        .frame(520.0, 220.0),
+                ).child(Text::caption("Page Up / Down to scroll · Tab / Shift+Tab to move between controls"));
+            }
             if (3..=5).contains(&page) {
                 let category = DataCategory::ALL[page - 3];
                 let details = self.details.clone();
@@ -246,7 +267,7 @@ impl PrivacySetup {
                 .style(ButtonStyle::Ghost)
                 .on_click(move || finished.set(true)),
         );
-        Box::new(Dialog::new().content(content))
+        Box::new(Dialog::new().scope_identity(self.pages[page]).content(content))
     }
 }
 

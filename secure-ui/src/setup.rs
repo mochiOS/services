@@ -79,16 +79,23 @@ impl AccountSetup {
         next_request_id: Rc<Cell<u64>>,
         login_target: Option<mochi_user_platform::service_ready::Target>,
     ) -> Box<dyn View + 'static> {
-        match self.page.get() {
+        let content = match self.page.get() {
             0 => self.welcome_page(),
             1 => self.terms_page(),
             2 => self.network_page(),
             3 => self.account_page(next_request_id),
             _ if self.consent_prompt.get() && !self.privacy_setup.finished.get() => {
-                self.privacy_setup.body()
+                // The privacy flow owns its own modal focus scope.
+                return self.privacy_setup.body();
             }
             _ => self.completed_page(login_target),
-        }
+        };
+        Box::new(
+            Dialog::new()
+                .in_window()
+                .accessibility_label("Set up mochiOS")
+                .content(content),
+        )
     }
 
     fn page_header(title: &'static str, subtitle: &'static str) -> impl View + 'static {
