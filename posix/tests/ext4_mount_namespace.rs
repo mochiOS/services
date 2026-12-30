@@ -69,12 +69,15 @@ impl Ext4Write for Image {
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path =
-            std::env::temp_dir().join(format!("mochios-mount-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("mochios-mount-{}-{nonce}-{sequence}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -5460,5 +5463,53 @@ fn volume_access_replacement_keeps_name_across_every_write() {
             assert_eq!(reopened.read("/saved").unwrap(), expected);
             assert_eq!(failed.image.0.lock().unwrap()[1024 + 0x3a], 0);
         }
+    }
+}
+
+#[test]
+fn volume_access_allocation_reads_bitmap_in_bulk() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReader(Image, Arc<AtomicUsize>);
+    impl Ext4Read for CountingReader {
+        fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+            if dst.len() == 1 {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+            self.0.read(offset, dst)
+        }
+    }
+
+    let fixture = Fixture::new();
+    let tree = fixture.0.join("files");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("data"), []).unwrap();
+    for size in [1024usize, 4096] {
+        let path = fixture.0.join(format!("bitmap-{size}"));
+        let output = Command::new("mke2fs")
+            .args(["-q", "-t", "ext4", "-F", "-O", "^has_journal", "-b"])
+            .arg(size.to_string())
+            .arg("-d").arg(&tree).arg(&path).arg("8192k")
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let image = Image(Arc::new(Mutex::new(fs::read(path).unwrap())));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader(image.clone(), reads.clone());
+        let volume = Ext4::load_with_writer(Box::new(reader), Some(Box::new(image.clone()))).unwrap();
+        let mut file = volume.open("/data").unwrap();
+        reads.store(0, Ordering::Relaxed);
+        let blocks = 32;
+        let data: Vec<_> = (0..blocks).flat_map(|i| vec![i as u8; size]).collect();
+        for (index, bytes) in data.chunks_exact(size).enumerate() {
+            assert_eq!(file.write_bytes_at(bytes, (index * size) as u64).unwrap(), size);
+        }
+        let single = reads.load(Ordering::Relaxed);
+        // Individual bit updates are allowed. Searching an occupied prefix
+        // must not perform a separate device read per bitmap byte.
+        assert!(single <= blocks * 4, "{single} single-byte reads for {blocks} blocks");
+        drop(file);
+        drop(volume);
+        let reopened = Ext4::load_with_writer(Box::new(image), None).unwrap();
+        assert_eq!(reopened.read("/data").unwrap(), data);
     }
 }

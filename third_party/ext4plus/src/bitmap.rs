@@ -97,39 +97,7 @@ impl BitmapHandle {
         range: impl RangeBounds<u32>,
         ext4: &Ext4,
     ) -> Result<Option<u32>, Ext4Error> {
-        let mut dst = [0; 1];
-        for byte_index in 0..ext4.0.superblock.block_size().to_u32() {
-            ext4.read_from_block(self.block, byte_index, &mut dst)
-                .await?;
-            if value {
-                // Look for a bit with value 1.
-                if dst[0] != 0 {
-                    for bit_index in 0..8 {
-                        if (dst[0] & (1 << bit_index)) != 0 {
-                            let index = calc_index(byte_index, bit_index);
-                            if !range.contains(&(index)) {
-                                continue;
-                            }
-                            return Ok(Some(index));
-                        }
-                    }
-                }
-            } else {
-                // Look for a bit with value 0.
-                if dst[0] != 0xFF {
-                    for bit_index in 0..8 {
-                        if (dst[0] & (1 << bit_index)) == 0 {
-                            let index = calc_index(byte_index, bit_index);
-                            if !range.contains(&(index)) {
-                                continue;
-                            }
-                            return Ok(Some(index));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(None)
+        self.find_first_n(1, value, range, ext4).await
     }
 
     /// Find the first `n` bits in the bitmap with value `value`, and return the initial index.
@@ -142,13 +110,19 @@ impl BitmapHandle {
         range: impl RangeBounds<u32>,
         ext4: &Ext4,
     ) -> Result<Option<u32>, Ext4Error> {
-        let mut dst = [0; 1];
+        // Allocation scans often cross a long occupied prefix. Use one
+        // block read per search, never a cached copy across transactions.
+        let mut bitmap = vec![0; ext4.0.superblock.block_size().to_usize()];
+        ext4.read_from_block(self.block, 0, &mut bitmap).await?;
         let mut count: u32 = 0;
-        for byte_index in 0..ext4.0.superblock.block_size().to_u32() {
-            ext4.read_from_block(self.block, byte_index, &mut dst)
-                .await?;
+        let no_match = if value { 0 } else { u8::MAX };
+        for (byte_index, byte) in (0u32..).zip(bitmap) {
+            if byte == no_match {
+                count = 0;
+                continue;
+            }
             for bit_index in 0..8 {
-                if ((dst[0] & (1 << bit_index)) != 0) == value {
+                if ((byte & (1 << bit_index)) != 0) == value {
                     let index = calc_index(byte_index, bit_index);
 
                     if !range.contains(&(index)) {
