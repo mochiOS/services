@@ -136,3 +136,13 @@ fn virtio_touch_requires_the_builtin_bundle_and_its_input_class() {
     assert_eq!(matcher("org.mochios.ps2.i8042", "virtio-touch"), MatchResult::PackageIdMismatch);
     assert_eq!(matcher("org.mochios.input.virtio-touch", "i8042"), MatchResult::MatchClassMismatch);
 }
+
+#[test]
+fn network_requires_the_authorized_package_and_transport() {
+    let check = |package, bus| driver_matcher::matches(
+        DriverSearchRoot::Network, package, Some("network"), Some(bus), Some("network"),
+    );
+    assert_eq!(check("org.mochios.network.virtio-net", "pci"), MatchResult::Matched);
+    assert_eq!(check("org.mochios.network.virtio-net", "usb"), MatchResult::MatchBusMismatch);
+    assert_eq!(check("org.mochios.network.unknown", "pci"), MatchResult::PackageIdMismatch);
+}

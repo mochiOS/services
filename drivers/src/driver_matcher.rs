@@ -1,6 +1,9 @@
-const QEMU_USB_DRIVER_ID: &str = "org.mochios.usb.qemu";
+#[path = "network_providers.rs"]
+mod network_providers;
+
+// Stable built-in package ID. Hardware matching uses the PCI class.
+const XHCI_DRIVER_ID: &str = "org.mochios.usb.qemu";
 const I8042_DRIVER_ID: &str = "org.mochios.ps2.i8042";
-const VIRTIO_NET_DRIVER_ID: &str = "org.mochios.network.virtio-net";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriverSearchRoot {
@@ -50,9 +53,15 @@ pub(crate) fn matches(
     match_class: Option<&str>,
 ) -> MatchResult {
     let (expected_package_id, expected_driver_class, expected_bus, expected_class) = match root {
-        DriverSearchRoot::Usb => (QEMU_USB_DRIVER_ID, "usb", "pci", "usb"),
+        DriverSearchRoot::Usb => (XHCI_DRIVER_ID, "usb", "pci", "usb"),
         DriverSearchRoot::Ps2 => (I8042_DRIVER_ID, "input", "platform", "i8042"),
-        DriverSearchRoot::Network => (VIRTIO_NET_DRIVER_ID, "network", "pci", "network"),
+        DriverSearchRoot::Network => {
+            let Some(provider) = network_providers::PROVIDERS.iter()
+                .find(|p| p.package == package_id && !p.process.is_empty()) else {
+                return MatchResult::PackageIdMismatch;
+            };
+            (provider.package, "network", "pci", "network")
+        }
         DriverSearchRoot::VirtioTouch => ("org.mochios.input.virtio-touch", "input", "pci", "virtio-touch"),
     };
 

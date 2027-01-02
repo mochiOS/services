@@ -32,7 +32,7 @@ pub(crate) fn run() -> ! {
         Ok(driver) => driver,
         Err(errno) => {
             let _ = platform::logger::write_status_fmt(format_args!(
-                "network.service: virtio-net driver unavailable errno={}\n",
+                "network.service: network driver unavailable errno={}\n",
                 errno
             ));
             unavailable(ready, errno, authority, streams, dns_objects)

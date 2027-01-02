@@ -6,20 +6,23 @@ use mochios_net_device_protocol::{
     decode_status, encode_empty, encode_frame,
 };
 
-const DRIVER_NAME: &str = "virtio-net.driver";
+#[path = "../../drivers/src/network_providers.rs"]
+mod network_providers;
+use network_providers::{PROVIDERS, Provider};
 const REQUEST_MAX: usize = HEADER_LEN + 4 + MAX_FRAME_LEN;
 pub(crate) struct DriverClient {
     thread: u64,
+    provider: &'static Provider,
     peer: platform::execution_peer::MeasuredPeer,
     next_request: u64,
 }
 
-fn trusted_peer(thread: u64) -> Result<platform::execution_peer::MeasuredPeer, u64> {
+fn trusted_peer(thread: u64, provider: &Provider) -> Result<platform::execution_peer::MeasuredPeer, u64> {
     let peer = platform::execution_peer::capture(thread).map_err(|error| error.raw() as u64)?;
     let c = &peer.context;
     if c.provenance != 1
         || c.subject_key_id != [0; 32]
-        || c.package_id.get(..c.package_id_len as usize) != Some(b"org.mochios.network.virtio-net")
+        || c.package_id.get(..c.package_id_len as usize) != Some(provider.package.as_bytes())
         || c.developer_id.get(..c.developer_id_len as usize) != Some(b"org.mochios.system")
     {
         return Err(mochi_user_syscall::EACCES);
@@ -29,16 +32,11 @@ fn trusted_peer(thread: u64) -> Result<platform::execution_peer::MeasuredPeer, u
 impl DriverClient {
     pub(crate) fn connect(deadline: u64) -> Result<Self, u64> {
         loop {
-            match platform::process::find_by_name(DRIVER_NAME) {
-                Ok(thread) if thread != 0 => {
-                    let peer = trusted_peer(thread)?;
-                    return Ok(Self {
-                        thread,
-                        peer,
-                        next_request: 1,
-                    });
-                }
-                Ok(_) | Err(_) => {}
+            for provider in PROVIDERS {
+                let Ok(thread) = platform::process::find_by_name(provider.process) else { continue };
+                if thread == 0 { continue; }
+                let peer = trusted_peer(thread, provider)?;
+                return Ok(Self { thread, provider, peer, next_request: 1 });
             }
             let now = platform::time::ticks().map_err(|e| e.raw() as u64)?;
             if now >= deadline {
@@ -65,7 +63,7 @@ impl DriverClient {
         }
     }
     fn current(&self) -> Result<(), u64> {
-        let current = trusted_peer(self.thread)?;
+        let current = trusted_peer(self.thread, self.provider)?;
         if current.image != self.peer.image
             || current.context != self.peer.context
             || !platform::handle::same_object(current.process.0, self.peer.process.0)
