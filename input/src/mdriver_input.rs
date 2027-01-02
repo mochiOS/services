@@ -98,9 +98,69 @@ impl Keys {
     }
 }
 
+// 通常入力の疎通確認。キー番号、座標、受信時刻は保存しない。
+#[derive(Default)]
+pub(crate) struct Reception {
+    key_pair: bool,
+    moved: bool,
+    clicked: bool,
+    buttons: i32,
+}
+
+impl Reception {
+    fn complete(&self) -> bool {
+        self.key_pair && self.moved && self.clicked
+    }
+
+    pub(crate) fn observe(&mut self, event: &Event) -> bool {
+        if self.complete() {
+            return false;
+        }
+
+        match *event {
+            // Keys が押下済みのキーの解放だけを返す。欠落時の補完は数えない。
+            Event::Key(key) => self.key_pair |= key.released,
+            Event::Pointer([dx, dy, _, buttons]) => {
+                self.moved |= dx != 0 || dy != 0;
+                self.clicked |= self.buttons & !buttons != 0;
+                self.buttons = buttons;
+            }
+            Event::Lost => *self = Self::default(),
+        }
+        self.complete()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reception_requires_live_key_and_button_releases_and_motion_only_once() {
+        let mut keys = Keys::default();
+        let mut reception = Reception::default();
+        let press = [2, (1 << 32) | 30, 0, 0];
+        let release = [2, 30, 0, 0];
+        let down = [1, 0, 1 << 32, 0];
+        let up = [1, 0, 0, 0];
+        let motion = [1, 1, 0, 0];
+
+        assert_eq!(keys.decode(release), Ok(None));
+        for record in [down, press, motion] {
+            assert!(!reception.observe(&keys.decode(record).unwrap().unwrap()));
+        }
+        assert!(!reception.observe(&Event::Lost));
+        assert!(keys.release_next().unwrap().released);
+
+        for record in [up, press, release, motion, down] {
+            assert!(!reception.observe(&keys.decode(record).unwrap().unwrap()));
+        }
+        assert!(reception.observe(&keys.decode(up).unwrap().unwrap()));
+        assert!(!reception.observe(&Event::Lost));
+        for record in [press, release, down, up, motion] {
+            assert!(!reception.observe(&keys.decode(record).unwrap().unwrap()));
+        }
+    }
 
     #[test]
     fn accepts_linux_signed_deltas_and_all_three_buttons() {

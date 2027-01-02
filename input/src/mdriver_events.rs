@@ -24,6 +24,7 @@ enum Route {
 pub(super) struct Source {
     route: Route,
     keys: Keys,
+    reception: mdriver_input::Reception,
     keyboard: KeyboardState,
 }
 
@@ -92,6 +93,15 @@ impl Source {
             platform::logln!("input.service: mDriver input unavailable");
             Some(Event::Lost)
         });
+
+        if self.route == Route::Shared
+            && let Some(record) = &event
+            && self.reception.observe(record)
+        {
+            let _ = platform::logger::write_status_fmt(format_args!(
+                "input.service: shared input received key pair, motion and click (ordinary only)\n"
+            ));
+        }
 
         match event {
             Some(Event::Pointer(report)) => {
