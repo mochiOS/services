@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 
-use crate::codec::{decode_hex, decode_rle32};
+use crate::codec::decode_hex;
 
 const AGENT_NAME: &str = "mboot-agent.service";
 const FRAME_CHUNK_BYTES: u64 = 1536;
@@ -663,10 +663,6 @@ fn trusted_agent(endpoint: u64) -> Result<platform::execution_peer::MeasuredPeer
         return Err(HostError::Unavailable);
     }
     Ok(peer)
-}
-
-pub(crate) fn decode_frame(encoded: &[u8], expected: usize) -> Result<Vec<u8>, HostError> {
-    decode_rle32(encoded, expected).map_err(|_| HostError::InvalidReply)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

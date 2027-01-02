@@ -7,11 +7,12 @@ use mochios_linux_gui_protocol::{
 
 use crate::compositor::Surface;
 use crate::error::launch_status as host_status;
-use crate::host::{HostClient, HostError, decode_frame};
+use crate::frame_clock::FrameClock;
+use crate::frames::{Frame, Frames};
+use crate::host::{HostClient, HostError};
 use crate::input::{button_event, surface_event, x11_keycode, EVENT_POINTER_BUTTON};
 
-const FRAME_INTERVAL_MS: u64 = 100;
-const DISCOVERY_INTERVAL_MS: u64 = 25;
+const DISCOVERY_INTERVAL_MS: u64 = 50;
 const EVENT_BUFFER_LEN: usize = 256;
 const MAX_INSTANCES: usize = 16;
 const EVENT_POINTER_MOTION: u32 = 4;
@@ -34,20 +35,10 @@ struct LinuxInstance {
 struct ActiveWindow {
     host_window: u32,
     surface: Option<Surface>,
-    next_update: u64,
-    last_generation: u64,
+    clock: FrameClock,
+    frames: Frames,
     closing: bool,
     title: String,
-    pending_frame: Option<PendingFrame>,
-}
-
-struct PendingFrame {
-    width: u16,
-    height: u16,
-    generation: u64,
-    frame_size: usize,
-    encoded_size: usize,
-    encoded: Vec<u8>,
 }
 
 pub(crate) fn run() -> ! {
@@ -99,13 +90,20 @@ pub(crate) fn run() -> ! {
             Err(_) => {}
         }
 
-        if !instances.is_empty() {
-            let now = platform::time::ticks().unwrap_or_default();
-            instances.retain_mut(|instance| update_instance(instance, &mut host, now));
+        let mut transferring = false;
+        if !instances.is_empty()
+            && let Ok(now) = platform::time::monotonic_milliseconds()
+        {
+            instances.retain_mut(|instance| {
+                update_instance(instance, &mut host, now, &mut transferring)
+            });
         }
-        // Keep polling live surfaces, but don't spin between deadlines.
-        if idle && platform::thread::sleep_milliseconds(1).is_err() {
-            platform::thread::yield_now();
+        // A chunk is synchronous IPC. Yield between rounds for fairness, but
+        // do not add a timer sleep for every 1536 bytes of a pending frame.
+        if idle {
+            if transferring || platform::thread::sleep_milliseconds(1).is_err() {
+                platform::thread::yield_now();
+            }
         }
     }
 }
@@ -391,7 +389,12 @@ fn allocate_instance(next: &mut u64) -> u64 {
     instance
 }
 
-fn update_instance(instance: &mut LinuxInstance, host: &mut HostClient, now: u64) -> bool {
+fn update_instance(
+    instance: &mut LinuxInstance,
+    host: &mut HostClient,
+    now: u64,
+    transferring: &mut bool,
+) -> bool {
     if now >= instance.next_discovery {
         instance.next_discovery = now.saturating_add(DISCOVERY_INTERVAL_MS);
         let host_windows = match host.windows(instance.id) {
@@ -418,11 +421,10 @@ fn update_instance(instance: &mut LinuxInstance, host: &mut HostClient, now: u64
                 instance.windows.push(ActiveWindow {
                     host_window,
                     surface: None,
-                    next_update: 0,
-                    last_generation: 0,
+                    clock: FrameClock::default(),
+                    frames: Frames::default(),
                     closing: false,
                     title: String::new(),
-                    pending_frame: None,
                 });
             }
         }
@@ -430,6 +432,7 @@ fn update_instance(instance: &mut LinuxInstance, host: &mut HostClient, now: u64
 
     for window in &mut instance.windows {
         update_window(instance.id, window, host, now);
+        *transferring |= window.frames.pending();
     }
     true
 }
@@ -438,14 +441,13 @@ fn update_window(instance: u64, active: &mut ActiveWindow, host: &mut HostClient
     if active.closing {
         return;
     }
-    if active.pending_frame.is_some() {
-        advance_pending_frame(instance, active, host, now);
+    if active.frames.pending() {
+        advance_pending_frame(instance, active, host);
         return;
     }
-    if now < active.next_update {
+    if !active.clock.begin(now) {
         return;
     }
-    active.next_update = now.saturating_add(FRAME_INTERVAL_MS);
     let Ok(info) = host.window_info(instance, active.host_window) else {
         return;
     };
@@ -455,70 +457,37 @@ fn update_window(instance: u64, active: &mut ActiveWindow, host: &mut HostClient
     if active.surface.is_none() {
         active.surface = Surface::create(info.width, info.height).ok();
     }
-    if active.title != info.title {
-        if let Some(surface) = active.surface.as_ref() {
-            let _ = surface.set_title(&info.title);
-        }
-        active.title = info.title.clone();
-    }
-    if info.generation == active.last_generation {
+    let Some(surface) = active.surface.as_ref() else {
         return;
+    };
+    if active.title != info.title && surface.set_title(&info.title).is_ok() {
+        active.title = info.title;
     }
-    let mut encoded = Vec::new();
-    if encoded.try_reserve_exact(info.encoded_size).is_err() {
-        return;
-    }
-    active.pending_frame = Some(PendingFrame {
+    let frame = Frame {
         width: info.width,
         height: info.height,
         generation: info.generation,
-        frame_size: info.frame_size,
-        encoded_size: info.encoded_size,
-        encoded,
-    });
-    advance_pending_frame(instance, active, host, now);
+    };
+    let changed = active.frames.begin(frame, info.encoded_size);
+    active.clock.observed(now, changed);
+    if changed {
+        advance_pending_frame(instance, active, host);
+    }
 }
 
-fn advance_pending_frame(
-    instance: u64,
-    active: &mut ActiveWindow,
-    host: &mut HostClient,
-    now: u64,
-) {
-    let Some(pending) = active.pending_frame.as_mut() else {
-        return;
-    };
-    let offset = pending.encoded.len();
-    let Ok(chunk) = host.frame_chunk(instance, active.host_window, pending.generation, offset)
-    else {
-        active.pending_frame = None;
-        active.next_update = now.saturating_add(FRAME_INTERVAL_MS);
-        return;
-    };
-    if chunk.total != pending.encoded_size
-        || offset.saturating_add(chunk.bytes.len()) > pending.encoded_size
-    {
-        active.pending_frame = None;
-        return;
-    }
-    pending.encoded.extend_from_slice(&chunk.bytes);
-    if pending.encoded.len() != pending.encoded_size {
-        return;
-    }
-
-    let Some(pending) = active.pending_frame.take() else {
-        return;
-    };
-    let Ok(frame) = decode_frame(&pending.encoded, pending.frame_size) else {
-        return;
-    };
-    if let Some(surface) = active.surface.as_mut()
-        && surface
-            .present(pending.width, pending.height, &frame)
-            .is_ok()
-    {
-        active.last_generation = pending.generation;
-    }
+fn advance_pending_frame(instance: u64, active: &mut ActiveWindow, host: &mut HostClient) {
+    let window = active.host_window;
+    active.frames.advance(
+        |generation, offset| {
+            let chunk = host.frame_chunk(instance, window, generation, offset).ok()?;
+            Some((chunk.total, chunk.bytes))
+        },
+        |frame, pixels| {
+            active.surface.as_mut().is_some_and(|surface| {
+                surface.present(frame.width, frame.height, pixels).is_ok()
+            })
+        },
+    );
 }
 
 fn handle_event(event: &[u8], sender: u64, instances: &mut [LinuxInstance], host: &mut HostClient) {
@@ -613,16 +582,24 @@ fn handle_event(event: &[u8], sender: u64, instances: &mut [LinuxInstance], host
         }
         EVENT_CONFIGURE => {
             if let (Ok(width), Ok(height)) = (u16::try_from(a), u16::try_from(b)) {
-                let _ = host.configure(instance, active.host_window, width, height);
-                active.next_update = 0;
+                if host.configure(instance, active.host_window, width, height).is_err() {
+                    return;
+                }
+                // Never commit a partially fetched frame from the old geometry.
+                active.frames.reset();
             }
         }
         EVENT_CLOSE_REQUESTED => {
             let _ = host.close(instance, active.host_window);
             active.surface = None;
+            active.frames.reset();
             active.closing = true;
+            return;
         }
-        _ => {}
+        _ => return,
+    }
+    if let Ok(now) = platform::time::monotonic_milliseconds() {
+        active.clock.input(now);
     }
 }
 

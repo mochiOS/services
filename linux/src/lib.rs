@@ -5,6 +5,10 @@ mod compositor;
 mod error;
 #[cfg(target_os = "mochios")]
 mod host;
+#[cfg(any(test, target_os = "mochios"))]
+mod frame_clock;
+#[cfg(any(test, target_os = "mochios"))]
+mod frames;
 mod input;
 #[cfg(target_os = "mochios")]
 mod manifest_io;
